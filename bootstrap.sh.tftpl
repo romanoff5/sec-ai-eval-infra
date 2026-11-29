@@ -150,6 +150,7 @@ deadline=$(( SECONDS + 840 ))
 while (( SECONDS < deadline )); do
   if curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:8080/health |
       python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("status") == "ok" else 1)' 2>/dev/null; then
+    touch /run/local-llm-ready
     logger -t local-llm 'Inference ready'
     exit 0
   fi
@@ -189,7 +190,8 @@ if (( now >= deadline )); then
   exit 0
 fi
 # Readiness is independently monitored even when idle shutdown is disabled.
-if systemctl is-active --quiet local-llm.service; then
+unit_state=$(systemctl show -p ActiveState --value local-llm.service) || exit 1
+if [[ "$unit_state" == active ]]; then
   if curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:8080/health |
       python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("status") == "ok" else 1)' 2>/dev/null; then
     rm -f "$state/health-failures"
@@ -207,6 +209,10 @@ if systemctl is-active --quiet local-llm.service; then
   fi
 else
   rm -f "$state/health-failures" "$state/idle-since" "$state/last-counters"
+  if [[ -e /run/local-llm-ready && ( "$unit_state" == inactive || "$unit_state" == failed ) ]]; then
+    logger -t local-llm 'Previously ready inference is no longer running'
+    systemctl --no-block start local-llm-terminate.service
+  fi
   exit 0
 fi
 # Do not count bootstrap or unknown metrics as idle.
@@ -262,7 +268,11 @@ cat > /opt/local-llm/spot-check.sh <<'SPOT'
 #!/bin/bash
 set -euo pipefail
 # No AWS credentials or API permissions; IMDSv2 only, no proxy.
-[[ ! -e /run/local-llm-spot-notice ]] || exit 0
+if [[ -e /run/local-llm-spot-notice ]]; then
+  # Retry termination if the prior poweroff request did not complete.
+  systemctl --no-block start local-llm-terminate.service
+  exit 0
+fi
 base=http://169.254.169.254/latest
 token=$(curl --noproxy '*' -fsS --connect-timeout 1 --max-time 2 -X PUT \
   -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' "$base/api/token") || exit 1
@@ -274,7 +284,7 @@ code=$(curl --noproxy '*' -sS --connect-timeout 1 --max-time 2 \
 [[ "$code" != 404 ]] || exit 0
 [[ "$code" == 200 ]] || exit 1
 # A valid interruption notice requires action and time.
-action=$(python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("action") in ("terminate","stop","hibernate") and d.get("time"); print(d["action"])' < "$body") || exit 1
+action=$(python3 -c 'import json,sys; d=json.load(sys.stdin); a=d.get("action"); sys.exit(1) if a not in ("terminate","stop","hibernate") or not d.get("time") else print(a)' < "$body") || exit 1
 touch /run/local-llm-spot-notice
 logger -t local-llm "Spot interruption: $action; stopping workload"
 # Best effort only: no force detach, no new compute. Stop both units before syncing.
