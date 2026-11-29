@@ -24,7 +24,7 @@ def render():
     # Only the simple interpolations in this template are supported here.
     pattern = r"(?<!\$)\$\{([a-z_0-9]+)\}"
     rendered = re.sub(pattern, lambda m: VALUES[m.group(1)], template)
-    return rendered.replace("$" + "$" + "{", "$" + "{")
+    return rendered.replace("$" + "$" + "{", "$" + "{").replace("%%{", "%{")
 
 
 class BootstrapTests(unittest.TestCase):
@@ -41,7 +41,7 @@ class BootstrapTests(unittest.TestCase):
         self.assertIsNotNone(bash, "Bash is required for offline validation")
         rendered = render()
         scripts = [rendered]
-        for marker in ("PREPARE", "WATCHDOG"):
+        for marker in ("PREPARE", "READY", "WATCHDOG", "SPOT"):
             scripts.append(re.search(
                 rf"<<'{marker}'\n(.*?)\n{marker}\n", rendered, re.S
             ).group(1))
@@ -56,6 +56,12 @@ class BootstrapTests(unittest.TestCase):
         self.assertIn("sha256sum --check --status", rendered)
         self.assertIn("127.0.0.1:8080:8080", rendered)
         self.assertIn("idle_limit=30", rendered)
+        self.assertIn("TimeoutStartSec=15min", rendered)
+        self.assertIn("OnUnitInactiveSec=5s", rendered)
+        self.assertIn("e2fsck -p", rendered)
+        self.assertIn("Wrong volume mounted at /models", rendered)
+        self.assertIn("X-aws-ec2-metadata-token", rendered)
+        self.assertLess(len(rendered.encode("utf-8")), 16384)
 
 
 if __name__ == "__main__":
