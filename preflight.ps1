@@ -9,6 +9,9 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ModelSha256,
     [Parameter(Mandatory)][ValidatePattern('^ghcr\.io/ggml-org/llama\.cpp@sha256:[a-f0-9]{64}$')][string]$Image,
     [ValidatePattern('^(g[0-9][a-z0-9]*|vt[0-9][a-z0-9]*)[.]')][string]$InstanceType = 'g7.4xlarge',
+    [Parameter(Mandatory)][ValidateRange(1,1099511627776)][long]$ModelSizeBytes,
+    [Parameter(Mandatory)][ValidateRange(1,1048576)][int]$MinHostRamMib,
+    [Parameter(Mandatory)][ValidateRange(1,1048576)][int]$MinGpuVramMib,
     [ValidateRange(40,1024)][int]$ModelsDiskGiB = 200,
     [ValidateRange(0.001,200)][double]$SpotMaxPrice = 0.60,
     [ValidateRange(1,24)][int]$MaxRuntimeHours = 8,
@@ -43,9 +46,13 @@ try {
 if (($checks | Where-Object name -eq 'account').status -eq 'PASS') {
     Test-Check instance {
         $spec = (Invoke-AwsJson @('ec2','describe-instance-types','--instance-types',$InstanceType)).InstanceTypes[0]
-        if ($spec.ProcessorInfo.SupportedArchitectures -contains 'x86_64' -and $spec.GpuInfo.Gpus.Count -gt 0) {
-            Add-Check instance PASS 'x86_64 GPU instance type'
-        } else { Add-Check instance FAIL 'Incompatible GPU instance type' }
+        $gpus = @($spec.GpuInfo.Gpus | Where-Object { $_ })
+        if ($spec.ProcessorInfo.SupportedArchitectures -contains 'x86_64' -and $gpus.Count -eq 1 -and $gpus[0].Count -eq 1 -and $gpus[0].Manufacturer -eq 'NVIDIA') {
+            Add-Check instance PASS 'Single NVIDIA GPU x86_64 instance type'
+            if ($spec.MemoryInfo.SizeInMiB -ge $MinHostRamMib -and $gpus[0].MemoryInfo.SizeInMiB -ge $MinGpuVramMib) {
+                Add-Check memory PASS 'Nominal hardware meets reviewed thresholds; guest checks actual available memory'
+            } else { Add-Check memory FAIL 'Nominal RAM/VRAM below reviewed sizing thresholds' }
+        } else { Add-Check instance FAIL 'Unsupported GPU count, manufacturer or architecture' }
     }
     Test-Check offering {
         $offering = Invoke-AwsJson @('ec2','describe-instance-type-offerings','--location-type','availability-zone','--filters',"Name=location,Values=eu-north-1a","Name=instance-type,Values=$InstanceType")
@@ -109,9 +116,11 @@ Test-Check model {
     $r = Invoke-WebRequest -Method Head -Uri $ModelUrl -TimeoutSec 30 -MaximumRedirection 5
     $length = [long]($r.Headers['Content-Length'] | Select-Object -First 1)
     if ($length -le 0) { Add-Check model UNKNOWN 'Model length unavailable' }
-    elseif ($length -gt ($ModelsDiskGiB * 1GB * 0.90)) { Add-Check model FAIL 'Model exceeds conservative disk capacity' }
-    else { Add-Check model PASS 'Pinned URL reachable and reported size fits; checksum verified during bootstrap' }
+    elseif ($length -ne $ModelSizeBytes) { Add-Check model FAIL 'Reported model length differs from trusted manifest' }
+    else { Add-Check model PASS 'Pinned URL reachable and exact reported size matches; checksum verified during bootstrap' }
 }
+if ($ModelSizeBytes + 4GB -gt $ModelsDiskGiB * 1GB) { Add-Check disk FAIL 'Model plus reserve exceeds nominal EBS capacity' }
+else { Add-Check disk PASS 'Nominal disk size sufficient; actual free space checked in guest' }
 if ($SpotMaxPrice * $MaxRuntimeHours -gt $SessionComputeCapUsd) { Add-Check cost FAIL 'Session compute allowance exceeded' }
 else { Add-Check cost PASS 'Estimated maximum session compute cost within allowance; other AWS costs excluded' }
 $checks | Format-Table -AutoSize | Out-Host
@@ -119,7 +128,7 @@ if ($ReportPath) {
     $checks | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $ReportPath -Encoding utf8
 }
 if ($checks.status -contains 'FAIL') { exit 1 }
-$mandatory = @('account','instance','offering','quota','subnet','ami','profile')
+$mandatory = @('account','instance','memory','offering','quota','subnet','ami','profile')
 foreach ($name in $mandatory) {
     if (-not ($checks | Where-Object { $_.name -eq $name -and $_.status -eq 'PASS' })) {
         Write-Warning "Mandatory check did not pass: $name"
