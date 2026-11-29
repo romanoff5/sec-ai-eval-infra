@@ -1,5 +1,6 @@
 #!/bin/bash
-set -euo pipefail
+set -Eeuo pipefail
+trap 'logger -t local-llm "Cloud-init failed"; systemctl --no-block poweroff || true' ERR
 install -d -m 0755 /opt/local-llm /models
 install -d -m 0700 /var/lib/local-llm
 # Persist initial deadline across guest reboots.
@@ -37,19 +38,39 @@ for attempt in $(seq 1 180); do
   sleep 5
 done
 [[ -b "$dev" ]] || { echo 'Expected EBS model volume not found'; exit 1; }
-if ! mountpoint -q /models; then
-  fs=$(blkid -o value -s TYPE "$dev" || true)
-  if [[ -z "$fs" ]]; then
-    [[ $(lsblk -nrpo NAME "$dev" | wc -l) -eq 1 ]] || { echo 'Unexpected partitions'; exit 1; }
-    [[ -z $(wipefs -n "$dev" --noheadings) ]] || { echo 'Unknown disk signatures'; exit 1; }
+# Verify exact device identity before any model writes.
+dev_mm=$(lsblk -dnro MAJ:MIN "$dev")
+[[ "$dev_mm" =~ ^[0-9]+:[0-9]+$ ]] || exit 1
+[[ ! -L /models ]] || { echo 'Unexpected mountpoint symlink'; exit 1; }
+if mountpoint -q /models; then
+  [[ $(findmnt -rn -M /models -o MAJ:MIN) == "$dev_mm" ]] || { echo 'Wrong volume mounted at /models'; exit 1; }
+  [[ $(findmnt -rn -M /models -o FSTYPE) == ext4 ]] || exit 1
+else
+  mounted_devices=$(findmnt -rn -o MAJ:MIN)
+  if grep -Fxq "$dev_mm" <<< "$mounted_devices"; then
+    echo 'Expected EBS is already mounted elsewhere'; exit 1
+  fi
+  [[ $(lsblk -nrpo NAME "$dev" | wc -l) -eq 1 ]] || { echo 'Unexpected partitions'; exit 1; }
+  fs=''
+  probe_rc=0
+  fs=$(blkid -p -o value -s TYPE "$dev") || probe_rc=$?
+  if (( probe_rc == 2 )); then
+    signatures=$(wipefs -n "$dev" --noheadings)
+    [[ -z "$signatures" ]] || { echo 'Unknown disk signatures'; exit 1; }
     mkfs.ext4 -L llm-models "$dev"
-  elif [[ "$fs" != ext4 ]]; then
-    echo 'Unexpected filesystem'; exit 1
+  elif (( probe_rc != 0 )) || [[ "$fs" != ext4 ]]; then
+    echo 'Unknown or unsupported filesystem'; exit 1
+  else
+    fsck_rc=0
+    e2fsck -p "$dev" || fsck_rc=$?
+    (( fsck_rc <= 1 )) || { echo "EBS filesystem requires operator review: $fsck_rc"; exit 1; }
   fi
   mount -o nodev,nosuid,noexec "$dev" /models
 fi
+[[ $(findmnt -rn -M /models -o MAJ:MIN) == "$dev_mm" ]] || exit 1
+printf '%s\n' "$dev_mm" > /var/lib/local-llm/model-device
 apt-get update
-apt-get install -y ca-certificates curl gnupg
+apt-get install -y ca-certificates curl gnupg python3 e2fsprogs
 if ! command -v docker >/dev/null; then
   apt-get install -y docker.io
 fi
@@ -69,8 +90,14 @@ verify_model() {
   [[ -s "$1" && $(head -c 4 "$1") == GGUF ]] &&
     echo "$sha  $1" | sha256sum --check --status -
 }
+for p in "$model" "$model.part" "$model.part.sha256"; do
+  [[ ! -L "$p" && ( ! -e "$p" || -f "$p" ) ]] || { echo 'Unexpected model path type'; exit 1; }
+done
 if [[ -e "$model" ]] && ! verify_model "$model"; then
-  echo 'Cached model integrity failure; remove or quarantine manually via approved maintenance workflow'
+  quarantine="$model.corrupt.$(date -u +%Y%m%dT%H%M%SZ).$"
+  mv -n -- "$model" "$quarantine"
+  [[ ! -e "$model" ]] || exit 1
+  echo 'Cached model quarantined; operator review required before relaunch'
   exit 1
 fi
 if [[ ! -s "$model" ]]; then
@@ -81,15 +108,24 @@ if [[ ! -s "$model" ]]; then
   printf '%s\n' "$sha" > "$model.part.sha256"
   # A previous interrupted launch may already have downloaded the complete file.
   if ! verify_model "$model.part"; then
-    curl --fail --location --proto '=https' --proto-redir '=https' --connect-timeout 30 --max-time 4800 --retry 3 --retry-delay 5 --continue-at - --output "$model.part" '${model_url}'
+    download_rc=0
+    http_code=$(curl --fail --location --proto '=https' --proto-redir '=https' --connect-timeout 30 --max-time 3600 --retry 2 --retry-delay 5 --continue-at - --output "$model.part" --write-out '%%{http_code}' '${model_url}') || download_rc=$?
+    if (( download_rc == 33 )) || [[ "$http_code" == 416 ]]; then
+      rm -f -- "$model.part"
+      curl --fail --location --proto '=https' --proto-redir '=https' --connect-timeout 30 --max-time 3600 --retry 1 --output "$model.part" '${model_url}'
+    elif (( download_rc != 0 )); then
+      exit "$download_rc"
+    fi
   fi
   if ! verify_model "$model.part"; then
     rm -f -- "$model.part" "$model.part.sha256"
     echo 'Downloaded model failed integrity check'
     exit 1
   fi
+  sync -f "$model.part"
   mv "$model.part" "$model"
   rm -f -- "$model.part.sha256"
+  sync -f /models
 fi
 docker image inspect '${image}' >/dev/null 2>&1 || docker pull '${image}'
 PREPARE
@@ -106,6 +142,23 @@ RemainAfterExit=yes
 TimeoutStartSec=90min
 ExecStart=/opt/local-llm/prepare.sh
 UNIT
+cat > /opt/local-llm/ready.sh <<'READY'
+#!/bin/bash
+set -euo pipefail
+# Use monotonic SECONDS; HTTP 200 alone does not establish readiness.
+deadline=$(( SECONDS + 840 ))
+while (( SECONDS < deadline )); do
+  if curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:8080/health |
+      python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("status") == "ok" else 1)' 2>/dev/null; then
+    logger -t local-llm 'Inference ready'
+    exit 0
+  fi
+  sleep 5
+done
+echo 'Inference readiness timeout'
+exit 1
+READY
+chmod 0755 /opt/local-llm/ready.sh
 cat > /etc/systemd/system/local-llm.service <<'UNIT'
 [Unit]
 Description=Local llama.cpp inference server
@@ -114,12 +167,13 @@ After=local-llm-prepare.service docker.service
 OnFailure=local-llm-terminate.service
 [Service]
 Type=simple
-TimeoutStartSec=60s
+TimeoutStartSec=15min
 TimeoutStopSec=45s
 Restart=no
 ExecStartPre=-/usr/bin/docker rm -f local-llm
 ExecStart=/usr/bin/docker run --rm --name local-llm --gpus all --security-opt no-new-privileges --cap-drop ALL -p 127.0.0.1:8080:8080 -v /models:/models:ro ${image} -m /models/${model_filename} --alias local-qwen --host 0.0.0.0 --port 8080 --ctx-size ${context_size} --parallel 1 --n-gpu-layers ${gpu_layers} --metrics --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --jinja
-ExecStop=/usr/bin/docker stop -t 30 local-llm
+ExecStartPost=/opt/local-llm/ready.sh
+ExecStop=-/usr/bin/docker stop -t 30 local-llm
 [Install]
 WantedBy=multi-user.target
 UNIT
@@ -134,10 +188,31 @@ if (( now >= deadline )); then
   systemctl --no-block start local-llm-terminate.service
   exit 0
 fi
+# Readiness is independently monitored even when idle shutdown is disabled.
+if systemctl is-active --quiet local-llm.service; then
+  if curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:8080/health |
+      python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("status") == "ok" else 1)' 2>/dev/null; then
+    rm -f "$state/health-failures"
+  else
+    failures=$(cat "$state/health-failures" 2>/dev/null || echo 0)
+    [[ "$failures" =~ ^[0-9]+$ ]] || failures=0
+    failures=$(( failures + 1 ))
+    echo "$failures" > "$state/health-failures"
+    rm -f "$state/idle-since" "$state/last-counters"
+    if (( failures >= 5 )); then
+      logger -t local-llm 'Repeated inference health failures'
+      systemctl --no-block start local-llm-terminate.service
+    fi
+    exit 0
+  fi
+else
+  rm -f "$state/health-failures" "$state/idle-since" "$state/last-counters"
+  exit 0
+fi
 # Do not count bootstrap or unknown metrics as idle.
 idle_limit=${idle_timeout_minutes}
 (( idle_limit > 0 )) || exit 0
-if ! metrics=$(curl -fsS --max-time 8 http://127.0.0.1:8080/metrics); then
+if ! metrics=$(curl --noproxy '*' -fsS --max-time 8 http://127.0.0.1:8080/metrics); then
   rm -f "$state/idle-since" "$state/last-counters"
   exit 0
 fi
@@ -183,6 +258,53 @@ AccuracySec=5s
 [Install]
 WantedBy=timers.target
 UNIT
+cat > /opt/local-llm/spot-check.sh <<'SPOT'
+#!/bin/bash
+set -euo pipefail
+# No AWS credentials or API permissions; IMDSv2 only, no proxy.
+[[ ! -e /run/local-llm-spot-notice ]] || exit 0
+base=http://169.254.169.254/latest
+token=$(curl --noproxy '*' -fsS --connect-timeout 1 --max-time 2 -X PUT \
+  -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' "$base/api/token") || exit 1
+[[ -n "$token" ]] || exit 1
+body=$(mktemp)
+trap 'rm -f -- "$body"' EXIT
+code=$(curl --noproxy '*' -sS --connect-timeout 1 --max-time 2 \
+  -H "X-aws-ec2-metadata-token: $token" -o "$body" -w '%%{http_code}' "$base/meta-data/spot/instance-action") || exit 1
+[[ "$code" != 404 ]] || exit 0
+[[ "$code" == 200 ]] || exit 1
+# A valid interruption notice requires action and time.
+action=$(python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("action") in ("terminate","stop","hibernate") and d.get("time"); print(d["action"])' < "$body") || exit 1
+touch /run/local-llm-spot-notice
+logger -t local-llm "Spot interruption: $action; stopping workload"
+# Best effort only: no force detach, no new compute. Stop both units before syncing.
+timeout 55s systemctl stop local-llm.service local-llm-prepare.service || true
+if mountpoint -q /models; then
+  timeout 10s sync -f /models || true
+fi
+systemctl --no-block start local-llm-terminate.service
+SPOT
+chmod 0755 /opt/local-llm/spot-check.sh
+cat > /etc/systemd/system/local-llm-spot.service <<'UNIT'
+[Unit]
+Description=Poll EC2 Spot interruption notice
+[Service]
+Type=oneshot
+TimeoutStartSec=80s
+ExecStart=/opt/local-llm/spot-check.sh
+UNIT
+cat > /etc/systemd/system/local-llm-spot.timer <<'UNIT'
+[Unit]
+Description=Poll Spot interruption every five seconds
+[Timer]
+OnBootSec=5s
+OnUnitInactiveSec=5s
+AccuracySec=1s
+Unit=local-llm-spot.service
+[Install]
+WantedBy=timers.target
+UNIT
 systemctl daemon-reload
+systemctl enable --now local-llm-spot.timer
 systemctl enable --now local-llm-watchdog.timer
 systemctl enable --now --no-block local-llm.service
