@@ -1,6 +1,30 @@
 #!/bin/bash
 set -euo pipefail
 install -d -m 0755 /opt/local-llm /models
+install -d -m 0700 /var/lib/local-llm
+# Persist initial deadline across guest reboots.
+if [[ ! -s /var/lib/local-llm/deadline ]]; then
+  echo "$(( $(date +%s) + ${max_runtime_hours} * 3600 ))" > /var/lib/local-llm/deadline
+fi
+cat > /etc/systemd/system/local-llm-terminate.service <<'UNIT'
+[Unit]
+Description=Terminate evaluation EC2 by guest poweroff
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl --no-block poweroff
+UNIT
+cat > /etc/systemd/system/local-llm-deadline.timer <<'UNIT'
+[Unit]
+Description=Independent guest runtime deadline timer
+[Timer]
+OnBootSec=${max_runtime_hours}h
+AccuracySec=1s
+Unit=local-llm-terminate.service
+[Install]
+WantedBy=timers.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now local-llm-deadline.timer
 cat > /opt/local-llm/prepare.sh <<'PREPARE'
 #!/bin/bash
 set -euo pipefail
@@ -22,7 +46,7 @@ if ! mountpoint -q /models; then
   elif [[ "$fs" != ext4 ]]; then
     echo 'Unexpected filesystem'; exit 1
   fi
-  mount -o nodev,nosuid "$dev" /models
+  mount -o nodev,nosuid,noexec "$dev" /models
 fi
 apt-get update
 apt-get install -y ca-certificates curl gnupg
@@ -41,33 +65,124 @@ systemctl enable docker
 systemctl restart docker
 model='/models/${model_filename}'
 sha='${model_sha256}'
-if [[ ! -s "$model" ]]; then
-  curl --fail --location --retry 5 --retry-delay 5 --continue-at - --output "$model.part" '${model_url}'
-  if [[ -n "$sha" ]]; then echo "$sha  $model.part" | sha256sum --check -; fi
-  [[ $(head -c 4 "$model.part") == GGUF ]] || { echo 'Not a GGUF file'; exit 1; }
-  mv "$model.part" "$model"
+verify_model() {
+  [[ -s "$1" && $(head -c 4 "$1") == GGUF ]] &&
+    echo "$sha  $1" | sha256sum --check --status -
+}
+if [[ -e "$model" ]] && ! verify_model "$model"; then
+  echo 'Cached model integrity failure; remove or quarantine manually via approved maintenance workflow'
+  exit 1
 fi
-[[ $(head -c 4 "$model") == GGUF ]] || exit 1
-if [[ -n "$sha" ]]; then echo "$sha  $model" | sha256sum --check -; fi
+if [[ ! -s "$model" ]]; then
+  # Only resume a partial file associated with this exact checksum.
+  if [[ -e "$model.part" ]] && [[ $(cat "$model.part.sha256" 2>/dev/null || true) != "$sha" ]]; then
+    rm -f -- "$model.part"
+  fi
+  printf '%s\n' "$sha" > "$model.part.sha256"
+  # A previous interrupted launch may already have downloaded the complete file.
+  if ! verify_model "$model.part"; then
+    curl --fail --location --proto '=https' --proto-redir '=https' --connect-timeout 30 --max-time 4800 --retry 3 --retry-delay 5 --continue-at - --output "$model.part" '${model_url}'
+  fi
+  if ! verify_model "$model.part"; then
+    rm -f -- "$model.part" "$model.part.sha256"
+    echo 'Downloaded model failed integrity check'
+    exit 1
+  fi
+  mv "$model.part" "$model"
+  rm -f -- "$model.part.sha256"
+fi
 docker image inspect '${image}' >/dev/null 2>&1 || docker pull '${image}'
 PREPARE
 chmod 0755 /opt/local-llm/prepare.sh
+cat > /etc/systemd/system/local-llm-prepare.service <<'UNIT'
+[Unit]
+Description=Prepare immutable evaluation runtime
+Wants=network-online.target
+After=network-online.target
+OnFailure=local-llm-terminate.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=90min
+ExecStart=/opt/local-llm/prepare.sh
+UNIT
 cat > /etc/systemd/system/local-llm.service <<'UNIT'
 [Unit]
 Description=Local llama.cpp inference server
-After=network-online.target docker.service
-Wants=network-online.target docker.service
+Requires=local-llm-prepare.service
+After=local-llm-prepare.service docker.service
+OnFailure=local-llm-terminate.service
 [Service]
 Type=simple
-TimeoutStartSec=0
-Restart=on-failure
-RestartSec=30
-ExecStartPre=/opt/local-llm/prepare.sh
+TimeoutStartSec=60s
+TimeoutStopSec=45s
+Restart=no
 ExecStartPre=-/usr/bin/docker rm -f local-llm
-ExecStart=/usr/bin/docker run --rm --name local-llm --gpus all --security-opt no-new-privileges --cap-drop ALL -p 127.0.0.1:8080:8080 -v /models:/models:ro ${image} -m /models/${model_filename} --alias local-qwen --host 0.0.0.0 --port 8080 --ctx-size ${context_size} --parallel 1 --n-gpu-layers ${gpu_layers} --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --jinja
+ExecStart=/usr/bin/docker run --rm --name local-llm --gpus all --security-opt no-new-privileges --cap-drop ALL -p 127.0.0.1:8080:8080 -v /models:/models:ro ${image} -m /models/${model_filename} --alias local-qwen --host 0.0.0.0 --port 8080 --ctx-size ${context_size} --parallel 1 --n-gpu-layers ${gpu_layers} --metrics --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --jinja
 ExecStop=/usr/bin/docker stop -t 30 local-llm
 [Install]
 WantedBy=multi-user.target
 UNIT
+cat > /opt/local-llm/watchdog.sh <<'WATCHDOG'
+#!/bin/bash
+set -euo pipefail
+state=/var/lib/local-llm
+now=$(date +%s)
+deadline=$(cat "$state/deadline")
+if (( now >= deadline )); then
+  logger -t local-llm 'Runtime deadline reached'
+  systemctl --no-block start local-llm-terminate.service
+  exit 0
+fi
+# Do not count bootstrap or unknown metrics as idle.
+idle_limit=${idle_timeout_minutes}
+(( idle_limit > 0 )) || exit 0
+if ! metrics=$(curl -fsS --max-time 8 http://127.0.0.1:8080/metrics); then
+  rm -f "$state/idle-since" "$state/last-counters"
+  exit 0
+fi
+# Both gauges and cumulative token counters must be present.
+sample=$(awk '
+  $1=="llamacpp:requests_processing" {p=$2}
+  $1=="llamacpp:requests_deferred" {d=$2}
+  $1=="llamacpp:prompt_tokens_total" {a=$2}
+  $1=="llamacpp:tokens_predicted_total" {b=$2}
+  END {
+    if (p !~ /^[0-9]+([.][0-9]+)?$/ || d !~ /^[0-9]+([.][0-9]+)?$/ ||
+        a !~ /^[0-9]+([.][0-9]+)?$/ || b !~ /^[0-9]+([.][0-9]+)?$/) exit 1
+    print (p+d>0 ? "busy" : "idle"), a, b
+  }' <<< "$metrics") || { rm -f "$state/idle-since" "$state/last-counters"; exit 0; }
+previous=$(cat "$state/last-counters" 2>/dev/null || true)
+printf '%s\n' "$sample" > "$state/last-counters"
+if [[ "$sample" != idle\ * || "$sample" != "$previous" || ! -s "$state/idle-since" ]]; then
+  echo "$now" > "$state/idle-since"
+  exit 0
+fi
+since=$(cat "$state/idle-since")
+if (( now - since >= idle_limit * 60 )); then
+  logger -t local-llm 'Idle timeout reached'
+  systemctl --no-block start local-llm-terminate.service
+fi
+WATCHDOG
+chmod 0755 /opt/local-llm/watchdog.sh
+cat > /etc/systemd/system/local-llm-watchdog.service <<'UNIT'
+[Unit]
+Description=Check model activity and persisted deadline
+[Service]
+Type=oneshot
+TimeoutStartSec=20s
+ExecStart=/opt/local-llm/watchdog.sh
+UNIT
+cat > /etc/systemd/system/local-llm-watchdog.timer <<'UNIT'
+[Unit]
+Description=Periodic inference cost watchdog
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=5s
+[Install]
+WantedBy=timers.target
+UNIT
 systemctl daemon-reload
+systemctl enable --now local-llm-watchdog.timer
 systemctl enable --now --no-block local-llm.service
