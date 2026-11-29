@@ -85,7 +85,7 @@ resource "aws_instance" "llm" {
     gpu_layers     = var.gpu_layers
   })
   user_data_replace_on_change = true
-  tags = { Name = "sec-ai-eval-spot" }
+  tags                        = { Name = "sec-ai-eval-spot" }
   lifecycle {
     precondition {
       condition     = data.aws_subnet.selected.availability_zone == "eu-north-1a"
