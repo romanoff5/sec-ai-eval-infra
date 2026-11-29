@@ -29,14 +29,14 @@ def match(obj, key, pattern):
 
 
 def validate(m):
-    require(isinstance(m, dict) and m.get("schema_version") == 1, "Unsupported manifest schema")
+    require(isinstance(m, dict) and type(m.get("schema_version")) is int and m["schema_version"] == 1, "Unsupported manifest schema")
     match(m, "model_id", r"[a-z0-9][a-z0-9._-]{0,79}")
     match(m, "quantization", r"[A-Z0-9_]{2,20}")
     repo = match(m, "repo", r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
     require(all(x not in (".", "..") for x in repo.split("/")), "Invalid repository path")
     match(m, "revision", r"[a-fA-F0-9]{40}")
     match(m, "sha256", r"[a-fA-F0-9]{64}")
-    match(m, "filename", r"[A-Za-z0-9][A-Za-z0-9._-]{0,149}[.]gguf")
+    match(m, "filename", r"[A-Za-z0-9][A-Za-z0-9._-]{1,149}[.]gguf")
     require(not re.search(r"-\d{5}-of-\d{5}[.]gguf$", m["filename"]), "Split GGUF unsupported")
     match(m, "image", r"ghcr[.]io/ggml-org/llama[.]cpp@sha256:[a-f0-9]{64}")
     integer(m, "size_bytes", 1, 1024 * GIB)
