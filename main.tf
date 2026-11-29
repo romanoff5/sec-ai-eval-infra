@@ -76,7 +76,10 @@ resource "aws_instance" "llm" {
   user_data = templatefile("${path.module}/bootstrap.sh.tftpl", {
     volume_id            = aws_ebs_volume.models.id
     model_url            = var.model_url
-    model_filename       = var.model_filename
+    model_filename       = "${lower(var.model_sha256)}.gguf"
+    model_size_bytes     = var.model_size_bytes
+    min_host_ram_mib     = var.min_host_ram_mib
+    min_gpu_vram_mib     = var.min_gpu_vram_mib
     model_sha256         = var.model_sha256
     image                = var.llama_image
     context_size         = var.context_size
@@ -94,6 +97,10 @@ resource "aws_instance" "llm" {
     precondition {
       condition     = var.ami_id != null && var.model_url != "" && var.model_sha256 != "" && var.llama_image != ""
       error_message = "Compute requires an explicitly pinned AMI, model revision, SHA256 and image digest."
+    }
+    precondition {
+      condition     = var.model_size_bytes > 0 && var.min_host_ram_mib > 0 && var.min_gpu_vram_mib > 0 && var.model_size_bytes + 4 * 1073741824 <= var.models_disk_gib * 1073741824
+      error_message = "Compute requires reviewed model sizing and sufficient EBS capacity (including 4 GiB reserve)."
     }
     precondition {
       condition     = tonumber(var.spot_max_price) * var.max_runtime_hours <= var.session_compute_cap_usd
@@ -119,4 +126,17 @@ output "models_volume_id" {
 }
 output "aws_profile" {
   value = var.aws_profile != null ? var.aws_profile : ""
+}
+
+output "model_id" {
+  value = var.compute_enabled ? var.model_id : null
+}
+output "model_cache_filename" {
+  value = var.compute_enabled ? "${lower(var.model_sha256)}.gguf" : null
+}
+output "model_source_filename" {
+  value = var.compute_enabled ? var.model_filename : null
+}
+output "model_context_size" {
+  value = var.compute_enabled ? var.context_size : null
 }
