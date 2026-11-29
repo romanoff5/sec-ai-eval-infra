@@ -1,0 +1,29 @@
+# v0.3 infrastructure reliability
+
+## Lifecycle
+Storage only -> explicit approved launch -> EBS verification -> runtime preparation -> inference loading -> ready -> shutdown / interruption -> reconcile -> explicit approved launch.
+
+Guest preparation is bounded to 90 minutes; llama.cpp readiness has a separate 15-minute startup budget. The readiness check requires a JSON status of "ok", not just an open port. After readiness, five consecutive sampled health failures trigger termination; missing metrics disable idle detection only. The runtime deadline remains independent of inference. These checks are best effort; a hung OS, lost AWS control plane access, or failure before guest timers are armed still requires an external operator or approved cloud-side watchdog.
+
+## Spot interruption
+The guest polls the EC2 IMDSv2 spot/instance-action endpoint every five seconds after each completed poll. HTTP 404 is normal; other errors are unknown, not an interruption. A valid action causes best-effort service stop and filesystem sync, then guest poweroff. No new IAM permissions, force detach, or auto-relaunch. AWS can interrupt before this completes; an in-flight inference response may be lost. Partial downloads remain resumable when the revision/checksum match. No prompt or generated text is intentionally persisted by the interruption handler. Root logs are disposable; inspect journal before termination where possible. AWS notice reference: https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/spot-instance-termination-notices.html
+
+## EBS and cache recovery
+The bootstrap verifies the EBS serial and actual mount major/minor, refuses other mount devices or partitions, and distinguishes blkid no-signature from errors. Only an unmounted disk with no recognized signatures is eligible for formatting. Existing ext4 is checked offline with e2fsck -p; return code >1 fails closed. Never manually run filesystem repair against a mounted disk. The verified model is promoted atomically from a checksum-bound .part after fsync; interrupted or transient downloads are retained. A rejected HTTP range triggers one fresh download; corrupt final files are renamed to a quarantine name, then preparation fails. Review quarantined files, disk free space, and trusted model reference before a new launch. A failed checksum never becomes a usable model. Quarantine consumes storage; remove only after approved review.
+
+## Operator recovery (no automatic apply)
+1. Use the same approved AWS profile and private configuration. Run status.ps1 -ExpectedAccountId APPROVED_ACCOUNT_ID. The script checks actual AWS state against Terraform outputs and returns STORAGE_ONLY, SSM_READY, WAIT, RECONCILE_REQUIRED, UNSAFE, or UNKNOWN. SSM_READY is not inference readiness.
+2. On interruption, wait for the instance to be terminated and the disk to be available. Missing or inaccessible resources remain UNKNOWN. Inspect AWS console/state; do not force detach or manually create a replacement.
+3. Set compute_enabled=false in private tfvars. Review terraform plan -out=reconcile.tfplan. Ensure the intended disk is retained and no new EC2 or replacement EBS is proposed. Only apply the reviewed plan after explicit approval.
+4. Run status again; verify STORAGE_ONLY. Run v0.2 preflight with the exact intended launch configuration and re-check credits, quota, price and capacity.
+5. Obtain fresh launch approval, set compute_enabled=true, review plan and apply. Use the same AZ and volume. Never retry a failed apply blindly.
+6. Once status is SSM_READY, start connect.ps1 and run wait-ready.ps1 in another PowerShell (PowerShell 7+). Validate model identity and compatibility separately before processing any client data.
+
+## Live acceptance tests (not executed automatically)
+- Verify original EBS survives Spot interruption and is reattached without formatting.
+- Check normal launch, slow model loading, persistent health failure and missing metrics.
+- Check interrupted model download, incorrect checksum, rejected range, wrong mount identity and ext4 failure.
+- Exercise AWS FIS Spot interruption only after separate authorization and budget approval; inspect actual state and confirm no relaunch.
+- Verify manual reconciliation with compute=false and that existing EBS is retained.
+
+Run ci-local.ps1 first. Unit tests use fake commands and do not touch IMDS, AWS, Docker or real disks. Live GPU, cloud shutdown and SSM behavior remain unverified.
