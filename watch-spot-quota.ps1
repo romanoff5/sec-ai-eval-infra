@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory)][string]$Profile,
     [string]$Region = 'eu-north-1',
-    [string]$InstanceType = 'g7.4xlarge',
+    [ValidatePattern('^(g[0-9][a-z0-9]*|vt[0-9][a-z0-9]*)[.]')][string]$InstanceType = 'g7.4xlarge',
     [string]$AvailabilityZone = 'eu-north-1a',
     [ValidateRange(1,10000)][int]$TargetVcpu = 16,
     [ValidateRange(1,1440)][int]$IntervalMinutes = 15,
