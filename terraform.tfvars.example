@@ -16,3 +16,9 @@ spot_max_price          = "0.60"
 max_runtime_hours       = 8
 idle_timeout_minutes    = 30
 session_compute_cap_usd = 5
+
+# v0.4 model settings are normally generated in a separate private model.tfvars.json.
+# model_id         = "local-model"
+# model_size_bytes = 0 # replace with verified bytes before compute
+# min_host_ram_mib = 0 # replace with reviewed sizing
+# min_gpu_vram_mib = 0 # replace with reviewed sizing
