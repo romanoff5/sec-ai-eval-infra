@@ -1,0 +1,82 @@
+# Terraform >= 1.7. Mocked provider; never calls AWS.
+mock_provider "aws" {
+  mock_data "aws_subnet" {
+    defaults = {
+      vpc_id            = "vpc-0123456789abcdef0"
+      availability_zone = "eu-north-1a"
+    }
+  }
+}
+
+variables {
+  expected_account_id  = "123456789012"
+  subnet_id            = "subnet-0123456789abcdef0"
+  ssm_instance_profile = "mock-ssm"
+  ami_id               = "ami-0123456789abcdef0"
+  model_url            = "https://huggingface.co/example/mock/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/model.gguf"
+  model_filename       = "model.gguf"
+  model_sha256         = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  llama_image          = "ghcr.io/ggml-org/llama.cpp@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}
+
+run "storage_only" {
+  command = plan
+  assert {
+    condition     = length(aws_instance.llm) == 0 && length(aws_volume_attachment.models) == 0
+    error_message = "Compute-disabled plan must not launch or attach compute."
+  }
+}
+
+run "pinned_compute" {
+  command = plan
+  variables {
+    compute_enabled = true
+  }
+  assert {
+    condition     = length(aws_instance.llm) == 1 && aws_instance.llm[0].instance_initiated_shutdown_behavior == "terminate"
+    error_message = "Pinned compute must use terminate on guest poweroff."
+  }
+}
+
+run "missing_checksum" {
+  command = plan
+  variables {
+    compute_enabled = true
+    model_sha256    = ""
+  }
+  expect_failures = [aws_instance.llm]
+}
+
+run "moving_model_revision" {
+  command = plan
+  variables {
+    model_url = "https://huggingface.co/example/mock/resolve/main/model.gguf"
+  }
+  expect_failures = [var.model_url]
+}
+
+run "moving_container_tag" {
+  command = plan
+  variables {
+    llama_image = "ghcr.io/ggml-org/llama.cpp:server-cuda"
+  }
+  expect_failures = [var.llama_image]
+}
+
+run "session_cost_exceeded" {
+  command = plan
+  variables {
+    compute_enabled         = true
+    session_compute_cap_usd = 1
+  }
+  expect_failures = [aws_instance.llm]
+}
+
+run "wrong_quota_family" {
+  command = plan
+  variables {
+    compute_enabled = true
+    instance_type   = "p5.48xlarge"
+  }
+  expect_failures = [aws_instance.llm]
+}
