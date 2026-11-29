@@ -97,6 +97,14 @@ if (($checks | Where-Object name -eq 'account').status -eq 'PASS') {
     Add-Check iam_permissions UNKNOWN 'Verify EC2 trust, SSM-only permissions, iam:PassRole, SCP and session restrictions with AWS administrator'
     Add-Check capacity UNKNOWN 'Spot availability and billing credits cannot be guaranteed by preflight'
 }
+# Do not mistake a syntactically valid digest for a verified manifest.
+if (Get-Command docker -ErrorAction SilentlyContinue) {
+    Test-Check container {
+        docker manifest inspect $Image 1>$null
+        if ($LASTEXITCODE -eq 0) { Add-Check container PASS 'Pinned container manifest reachable; GPU compatibility not proven' }
+        else { Add-Check container UNKNOWN 'Could not retrieve pinned container manifest' }
+    }
+} else { Add-Check container UNKNOWN 'Docker unavailable locally; verify container digest separately' }
 Test-Check model {
     $r = Invoke-WebRequest -Method Head -Uri $ModelUrl -TimeoutSec 30 -MaximumRedirection 5
     $length = [long]($r.Headers['Content-Length'] | Select-Object -First 1)
@@ -111,6 +119,13 @@ if ($ReportPath) {
     $checks | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $ReportPath -Encoding utf8
 }
 if ($checks.status -contains 'FAIL') { exit 1 }
+$mandatory = @('account','instance','offering','quota','subnet','ami','profile')
+foreach ($name in $mandatory) {
+    if (-not ($checks | Where-Object { $_.name -eq $name -and $_.status -eq 'PASS' })) {
+        Write-Warning "Mandatory check did not pass: $name"
+        exit 1
+    }
+}
 if ($checks.status -contains 'UNKNOWN' -and -not $AcknowledgeUnverifiedChecks) {
     Write-Warning 'Review UNKNOWN checks before using -AcknowledgeUnverifiedChecks.'
     exit 2
