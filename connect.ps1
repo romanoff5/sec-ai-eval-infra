@@ -9,3 +9,4 @@ if (-not $Profile) {
 $awsArgs = @('ssm','start-session','--target',$id,'--document-name','AWS-StartPortForwardingSession','--parameters','portNumber=8080,localPortNumber=8080','--region','eu-north-1')
 if ($Profile) { $awsArgs += @('--profile',$Profile) }
 aws @awsArgs
+if ($LASTEXITCODE -ne 0) { throw 'SSM session failed or disconnected; check EC2 state and credentials.' }
