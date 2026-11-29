@@ -1,27 +1,118 @@
+[CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Profile,
+    [Parameter(Mandatory)][ValidatePattern('^[0-9]{12}$')][string]$ExpectedAccountId,
     [Parameter(Mandatory)][string]$SubnetId,
-    [string]$InstanceProfile,
-    [string]$InstanceType = 'g7.4xlarge'
+    [Parameter(Mandatory)][string]$InstanceProfile,
+    [Parameter(Mandatory)][ValidatePattern('^ami-[a-f0-9]{8,17}$')][string]$AmiId,
+    [Parameter(Mandatory)][ValidatePattern('^https://huggingface\.co/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/resolve/[a-fA-F0-9]{40}/[A-Za-z0-9._/-]+[.]gguf$')][string]$ModelUrl,
+    [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ModelSha256,
+    [Parameter(Mandatory)][ValidatePattern('^ghcr\.io/ggml-org/llama\.cpp@sha256:[a-f0-9]{64}$')][string]$Image,
+    [ValidatePattern('^(g[0-9][a-z0-9]*|vt[0-9][a-z0-9]*)[.]')][string]$InstanceType = 'g7.4xlarge',
+    [ValidateRange(40,1024)][int]$ModelsDiskGiB = 200,
+    [ValidateRange(0.001,200)][double]$SpotMaxPrice = 0.60,
+    [ValidateRange(1,24)][int]$MaxRuntimeHours = 8,
+    [ValidateRange(0.001,200)][double]$SessionComputeCapUsd = 5,
+    [switch]$AssociatePublicIp,
+    [switch]$AcknowledgeUnverifiedChecks,
+    [string]$ReportPath
 )
 $ErrorActionPreference = 'Stop'
-function Invoke-AwsJson {
-    param([string[]]$Arguments)
-    $response = aws @Arguments --region eu-north-1 --profile $Profile --output json
-    if ($LASTEXITCODE -ne 0) { throw 'AWS preflight command failed' }
+$checks = [System.Collections.Generic.List[object]]::new()
+function Add-Check([string]$Name,[string]$Status,[string]$Detail) {
+    $checks.Add([pscustomobject]@{name=$Name; status=$Status; detail=$Detail})
+}
+function Invoke-AwsJson([string[]]$Arguments) {
+    $response = aws @Arguments --region eu-north-1 --profile $Profile --output json --no-cli-pager
+    if ($LASTEXITCODE -ne 0) { throw 'AWS CLI request failed' }
     $response | ConvertFrom-Json
 }
-$identity = Invoke-AwsJson -Arguments @('sts','get-caller-identity')
-$spec = Invoke-AwsJson -Arguments @('ec2','describe-instance-types','--instance-types',$InstanceType)
-$required = $spec.InstanceTypes[0].VCpuInfo.DefaultVCpus
-$quota = Invoke-AwsJson -Arguments @('service-quotas','get-service-quota','--service-code','ec2','--quota-code','L-3819A6DF')
-$subnet = Invoke-AwsJson -Arguments @('ec2','describe-subnets','--subnet-ids',$SubnetId)
-if ($subnet.Subnets[0].AvailabilityZone -ne 'eu-north-1a') { throw 'Subnet must be in eu-north-1a' }
-Write-Host "Required vCPUs: $required; regional quota: $($quota.Quota.Value)"
-if ($quota.Quota.Value -lt $required) { throw 'Insufficient regional Spot quota. Request an approved increase before deployment.' }
-if ($InstanceProfile) {
-    $null = Invoke-AwsJson -Arguments @('iam','get-instance-profile','--instance-profile-name',$InstanceProfile)
-} else {
-    Write-Warning 'Approved SSM instance profile still required.'
+function Test-Check([string]$Name,[scriptblock]$Test) {
+    try { & $Test } catch { Add-Check $Name UNKNOWN 'Check could not be completed; inspect permissions and connectivity privately.' }
 }
-Write-Host 'Basic checks passed. Remaining quota usage, capacity, IAM/SCP, network egress and credits still require review.'
+foreach ($tool in @('aws','terraform','session-manager-plugin')) {
+    if (Get-Command $tool -ErrorAction SilentlyContinue) { Add-Check "tool:$tool" PASS 'Available' }
+    else { Add-Check "tool:$tool" FAIL 'Required local tool not found' }
+}
+try {
+    $identity = Invoke-AwsJson @('sts','get-caller-identity')
+    if ($identity.Account -eq $ExpectedAccountId) { Add-Check account PASS 'Approved account matches' }
+    else { Add-Check account FAIL 'AWS account mismatch' }
+} catch { Add-Check account FAIL 'AWS identity could not be verified' }
+# No resource queries in an unapproved or unidentified account.
+if (($checks | Where-Object name -eq 'account').status -eq 'PASS') {
+    Test-Check instance {
+        $spec = (Invoke-AwsJson @('ec2','describe-instance-types','--instance-types',$InstanceType)).InstanceTypes[0]
+        if ($spec.ProcessorInfo.SupportedArchitectures -contains 'x86_64' -and $spec.GpuInfo.Gpus.Count -gt 0) {
+            Add-Check instance PASS 'x86_64 GPU instance type'
+        } else { Add-Check instance FAIL 'Incompatible GPU instance type' }
+    }
+    Test-Check offering {
+        $offering = Invoke-AwsJson @('ec2','describe-instance-type-offerings','--location-type','availability-zone','--filters',"Name=location,Values=eu-north-1a","Name=instance-type,Values=$InstanceType")
+        if ($offering.InstanceTypeOfferings.Count -gt 0) { Add-Check offering PASS 'Instance offered in AZ; capacity not guaranteed' }
+        else { Add-Check offering FAIL 'Instance type not offered in selected AZ' }
+    }
+    Test-Check quota {
+        $spec = (Invoke-AwsJson @('ec2','describe-instance-types','--instance-types',$InstanceType)).InstanceTypes[0]
+        $quota = (Invoke-AwsJson @('service-quotas','get-service-quota','--service-code','ec2','--quota-code','L-3819A6DF')).Quota
+        $required = [double]$spec.VCpuInfo.DefaultVCpus
+        if ([double]$quota.Value -lt $required) { Add-Check quota FAIL 'Total regional Spot quota too low'; return }
+        Add-Check quota PASS 'Total regional quota sufficient'
+        $m = $quota.UsageMetric
+        if (-not $m.MetricNamespace -or -not $m.MetricDimensions) { Add-Check quota_remaining UNKNOWN 'Usage metric unavailable'; return }
+        $dimensions = @($m.MetricDimensions.PSObject.Properties | ForEach-Object { "Name=$($_.Name),Value=$($_.Value)" })
+        $end = (Get-Date).ToUniversalTime()
+        try {
+            $usage = Invoke-AwsJson (@('cloudwatch','get-metric-statistics','--namespace',$m.MetricNamespace,'--metric-name',$m.MetricName,'--dimensions') + $dimensions + @('--start-time',$end.AddMinutes(-15).ToString('o'),'--end-time',$end.ToString('o'),'--period','300','--statistics','Maximum'))
+            $latest = $usage.Datapoints | Sort-Object Timestamp -Descending | Select-Object -First 1
+            if (-not $latest -or ([datetime]$latest.Timestamp).ToUniversalTime() -lt $end.AddMinutes(-10)) { Add-Check quota_remaining UNKNOWN 'No recent usage datapoint' }
+            elseif ([double]$quota.Value - [double]$latest.Maximum -lt $required) { Add-Check quota_remaining FAIL 'Insufficient remaining Spot quota' }
+            else { Add-Check quota_remaining PASS 'Recent usage leaves estimated quota; concurrent requests may change it' }
+        } catch { Add-Check quota_remaining UNKNOWN 'Usage metric query failed' }
+    }
+    Test-Check subnet {
+        $subnet = (Invoke-AwsJson @('ec2','describe-subnets','--subnet-ids',$SubnetId)).Subnets[0]
+        if ($subnet.AvailabilityZone -ne 'eu-north-1a' -or $subnet.State -ne 'available') { Add-Check subnet FAIL 'Subnet AZ or state invalid'; return }
+        if ($subnet.AvailableIpAddressCount -lt 1) { Add-Check subnet FAIL 'No available IPv4 address'; return }
+        Add-Check subnet PASS 'Subnet available in expected AZ'
+        try {
+            $tables = (Invoke-AwsJson @('ec2','describe-route-tables','--filters',"Name=association.subnet-id,Values=$SubnetId")).RouteTables
+            if (-not $tables) { $tables = (Invoke-AwsJson @('ec2','describe-route-tables','--filters',"Name=vpc-id,Values=$($subnet.VpcId)",'Name=association.main,Values=true')).RouteTables }
+            $route = $tables.Routes | Where-Object { $_.DestinationCidrBlock -eq '0.0.0.0/0' -and $_.State -eq 'active' } | Select-Object -First 1
+            if (-not $route) { Add-Check egress UNKNOWN 'No active default IPv4 route; verify approved proxy or private connectivity' }
+            elseif ($route.GatewayId -like 'igw-*' -and -not $AssociatePublicIp) { Add-Check egress FAIL 'IGW-only route requires an approved public IP or alternate egress' }
+            else { Add-Check egress UNKNOWN 'Default route exists; verify actual DNS, NACL, firewall, SSM and package egress' }
+        } catch { Add-Check egress UNKNOWN 'Route inspection failed' }
+    }
+    Test-Check ami {
+        $ami = (Invoke-AwsJson @('ec2','describe-images','--image-ids',$AmiId)).Images[0]
+        if ($ami.State -eq 'available' -and $ami.Architecture -eq 'x86_64' -and $ami.RootDeviceType -eq 'ebs') { Add-Check ami PASS 'AMI available; verify publisher and NVIDIA driver separately' }
+        else { Add-Check ami FAIL 'AMI missing or incompatible' }
+    }
+    Test-Check profile {
+        $p = (Invoke-AwsJson @('iam','get-instance-profile','--instance-profile-name',$InstanceProfile)).InstanceProfile
+        if ($p.Roles.Count -eq 1) { Add-Check profile PASS 'Instance profile has one role' }
+        else { Add-Check profile FAIL 'Instance profile missing required role' }
+    }
+    Add-Check iam_permissions UNKNOWN 'Verify EC2 trust, SSM-only permissions, iam:PassRole, SCP and session restrictions with AWS administrator'
+    Add-Check capacity UNKNOWN 'Spot availability and billing credits cannot be guaranteed by preflight'
+}
+Test-Check model {
+    $r = Invoke-WebRequest -Method Head -Uri $ModelUrl -TimeoutSec 30 -MaximumRedirection 5
+    $length = [long]($r.Headers['Content-Length'] | Select-Object -First 1)
+    if ($length -le 0) { Add-Check model UNKNOWN 'Model length unavailable' }
+    elseif ($length -gt ($ModelsDiskGiB * 1GB * 0.90)) { Add-Check model FAIL 'Model exceeds conservative disk capacity' }
+    else { Add-Check model PASS 'Pinned URL reachable and reported size fits; checksum verified during bootstrap' }
+}
+if ($SpotMaxPrice * $MaxRuntimeHours -gt $SessionComputeCapUsd) { Add-Check cost FAIL 'Session compute allowance exceeded' }
+else { Add-Check cost PASS 'Estimated maximum session compute cost within allowance; other AWS costs excluded' }
+$checks | Format-Table -AutoSize | Out-Host
+if ($ReportPath) {
+    $checks | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $ReportPath -Encoding utf8
+}
+if ($checks.status -contains 'FAIL') { exit 1 }
+if ($checks.status -contains 'UNKNOWN' -and -not $AcknowledgeUnverifiedChecks) {
+    Write-Warning 'Review UNKNOWN checks before using -AcknowledgeUnverifiedChecks.'
+    exit 2
+}
+exit 0
