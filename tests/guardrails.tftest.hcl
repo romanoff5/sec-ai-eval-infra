@@ -15,6 +15,9 @@ variables {
   ami_id               = "ami-0123456789abcdef0"
   model_url            = "https://huggingface.co/example/mock/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/model.gguf"
   model_filename       = "model.gguf"
+  model_size_bytes     = 29120000000
+  min_host_ram_mib     = 40960
+  min_gpu_vram_mib     = 4096
   model_sha256         = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   llama_image          = "ghcr.io/ggml-org/llama.cpp@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 }
@@ -79,4 +82,33 @@ run "wrong_quota_family" {
     instance_type   = "p5.48xlarge"
   }
   expect_failures = [aws_instance.llm]
+}
+
+run "missing_model_sizing" {
+  command = plan
+  variables {
+    compute_enabled  = true
+    model_size_bytes = 0
+  }
+  expect_failures = [aws_instance.llm]
+}
+
+run "insufficient_disk" {
+  command = plan
+  variables {
+    compute_enabled  = true
+    model_size_bytes = 214748364800
+  }
+  expect_failures = [aws_instance.llm]
+}
+
+run "content_addressed_cache" {
+  command = plan
+  variables {
+    compute_enabled = true
+  }
+  assert {
+    condition     = output.model_cache_filename == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.gguf"
+    error_message = "Cache path must use the full content checksum."
+  }
 }
