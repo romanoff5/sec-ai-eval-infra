@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "model_id": "replace-model-id",
+  "quantization": "Q8_0",
+  "repo": "OWNER/REPOSITORY",
+  "revision": "REPLACE_WITH_FULL_COMMIT_SHA",
+  "filename": "model.gguf",
+  "sha256": "REPLACE_WITH_VERIFIED_SHA256",
+  "size_bytes": 0,
+  "license": "REPLACE_WITH_VERIFIED_LICENSE",
+  "metadata_source": "REPLACE_WITH_VERIFIED_METADATA_REFERENCE",
+  "max_context": 32768,
+  "image": "ghcr.io/ggml-org/llama.cpp@sha256:REPLACE",
+  "kv": {
+    "kind": "manual",
+    "bytes_per_token": 0,
+    "fixed_bytes": 0
+  },
+  "notes": "Invalid placeholders intentionally prevent export. Use trusted actual metadata; manual KV estimate must be conservative and include recurrent state if relevant."
+}
