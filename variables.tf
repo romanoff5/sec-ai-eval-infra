@@ -131,3 +131,40 @@ variable "session_compute_cap_usd" {
     error_message = "Session compute allowance must be greater than zero and at most USD 200."
   }
 }
+
+variable "model_id" {
+  type        = string
+  default     = "local-model"
+  description = "Logical model ID; not proof of actual model identity."
+  validation {
+    condition     = can(regex("^[a-z0-9][a-z0-9._-]{0,79}$", var.model_id))
+    error_message = "Use a simple lowercase model ID."
+  }
+}
+variable "model_size_bytes" {
+  type        = number
+  default     = 0
+  description = "Trusted exact GGUF size; required for compute."
+  validation {
+    condition     = var.model_size_bytes >= 0 && var.model_size_bytes <= 1099511627776 && floor(var.model_size_bytes) == var.model_size_bytes
+    error_message = "Specify a nonnegative integer file size in bytes."
+  }
+}
+variable "min_host_ram_mib" {
+  type        = number
+  default     = 0
+  description = "Reviewed minimum available host memory estimate."
+  validation {
+    condition     = var.min_host_ram_mib >= 0 && var.min_host_ram_mib <= 1048576 && floor(var.min_host_ram_mib) == var.min_host_ram_mib
+    error_message = "Specify an integer memory requirement in MiB."
+  }
+}
+variable "min_gpu_vram_mib" {
+  type        = number
+  default     = 0
+  description = "Reviewed minimum free memory on the single GPU."
+  validation {
+    condition     = var.min_gpu_vram_mib >= 0 && var.min_gpu_vram_mib <= 1048576 && floor(var.min_gpu_vram_mib) == var.min_gpu_vram_mib
+    error_message = "Specify an integer GPU memory requirement in MiB."
+  }
+}
