@@ -74,14 +74,14 @@ resource "aws_instance" "llm" {
     delete_on_termination = true
   }
   user_data = templatefile("${path.module}/bootstrap.sh.tftpl", {
-    volume_id      = aws_ebs_volume.models.id
-    model_url      = var.model_url
-    model_filename = var.model_filename
-    model_sha256   = var.model_sha256
-    image          = var.llama_image
-    context_size   = var.context_size
-    gpu_layers     = var.gpu_layers
-    max_runtime_hours = var.max_runtime_hours
+    volume_id            = aws_ebs_volume.models.id
+    model_url            = var.model_url
+    model_filename       = var.model_filename
+    model_sha256         = var.model_sha256
+    image                = var.llama_image
+    context_size         = var.context_size
+    gpu_layers           = var.gpu_layers
+    max_runtime_hours    = var.max_runtime_hours
     idle_timeout_minutes = var.idle_timeout_minutes
   })
   user_data_replace_on_change = true
