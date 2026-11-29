@@ -8,7 +8,10 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 VALUES = {
     "volume_id": "vol-0123456789abcdef0",
-    "model_filename": "model.gguf",
+    "model_filename": "a" * 64 + ".gguf",
+    "model_size_bytes": "29120000000",
+    "min_host_ram_mib": "40960",
+    "min_gpu_vram_mib": "4096",
     "model_url": "https://huggingface.co/example/mock/resolve/" + "a" * 40 + "/model.gguf",
     "model_sha256": "a" * 64,
     "image": "ghcr.io/ggml-org/llama.cpp@sha256:" + "a" * 64,
@@ -61,6 +64,9 @@ class BootstrapTests(unittest.TestCase):
         self.assertIn("e2fsck -p", rendered)
         self.assertIn("Wrong volume mounted at /models", rendered)
         self.assertIn("X-aws-ec2-metadata-token", rendered)
+        self.assertIn("Actual available memory below reviewed sizing thresholds", rendered)
+        self.assertIn("Insufficient free model disk space", rendered)
+        self.assertIn("--alias local-model", rendered)
         self.assertLess(len(rendered.encode("utf-8")), 16384)
 
 
