@@ -12,7 +12,7 @@ Keep the public repository free of corporate identifiers, account-specific setti
 
 - Authenticate using the organization's approved AWS CLI login/SSO profile. Do not copy temporary credentials or long-lived access keys into GitHub.
 - Copy terraform.tfvars.example to terraform.tfvars (ignored), or keep the real file outside this repository and pass -var-file explicitly on every plan.
-- Required account-specific fields: aws_profile, subnet_id, ssm_instance_profile. VPC is derived from the subnet; no separate VPC ID is required.
+- Required account-specific fields: expected_account_id, aws_profile, subnet_id, ssm_instance_profile. VPC is derived from the subnet; no separate VPC ID is required.
 - Back up the private configuration in an approved password manager secure note, encrypted storage or an authorized private repository. Do not store AWS session caches in Git.
 - Keep Terraform state and plans in restricted, encrypted storage; back up state securely. For shared or repeatable deployments, use an approved private encrypted S3 backend with versioning and locking, configured outside the public source tree. Do not commit state even to a private repository.
 - GitHub Actions deployment is not enabled. If approved later, use AWS OIDC with a dedicated least-privilege role and restricted GitHub environment, not static AWS keys. Account-specific environment secrets and Terraform backend configuration should be managed separately; never expose them to untrusted pull request code.
@@ -24,16 +24,21 @@ Install Terraform, AWS CLI and Session Manager plugin. Use an approved account, 
 ~~~powershell
 aws login --profile YOUR_PROFILE
 aws iam list-instance-profiles --profile YOUR_PROFILE
-.\preflight.ps1 -Profile YOUR_PROFILE -SubnetId subnet-REPLACE -InstanceProfile APPROVED_PROFILE
 Copy-Item terraform.tfvars.example terraform.tfvars
 notepad terraform.tfvars
 ~~~
 
-At least 16 available regional G/VT Spot vCPUs are needed for the pilot, in addition to approval and capacity. The preflight checks total quota, not remaining usage. Do not apply with insufficient quota. Check actual billing credits and current Spot price. Pin AMI ID, model revision + trusted SHA256 and image digest for reproducibility. Default references are moving upstream versions for the pilot and must be verified before use.
+At least 16 available regional G/VT Spot vCPUs are needed for the pilot, in addition to approval and capacity. Preflight checks total quota and recent usage when the Service Quotas usage metric is available; absent/stale metrics are UNKNOWN. Do not apply with insufficient quota. Check actual billing credits and current Spot price. Pin AMI ID, model revision + trusted SHA256 and image digest for reproducibility. Compute now requires immutable AMI, model revision, SHA256 and container digest; no moving defaults are used.
 
 ## Provision
 
-Set compute_enabled=true only when authorized and ready.
+Set compute_enabled=true only when authorized and ready. Before enabling compute, run preflight with the exact values from private tfvars:
+
+~~~powershell
+.\preflight.ps1 -Profile YOUR_PROFILE -ExpectedAccountId APPROVED_ACCOUNT_ID -SubnetId subnet-REPLACE -InstanceProfile APPROVED_PROFILE -AmiId APPROVED_AMI -ModelUrl PINNED_URL -ModelSha256 VERIFIED_SHA256 -Image PINNED_IMAGE
+~~~
+
+For nondefault instance, storage, price, runtime or public IP settings, pass the corresponding options. Exit 1 = FAIL; exit 2 = UNKNOWN requiring review; exit 0 = checks passed or unknowns explicitly acknowledged. Only use -AcknowledgeUnverifiedChecks after independent review. This is a read-only check, not an authorization or capacity guarantee.
 
 ~~~powershell
 terraform init
@@ -43,7 +48,7 @@ terraform plan -out=launch.tfplan
 terraform apply launch.tfplan
 ~~~
 
-Review the plan before applying. With compute_enabled=false the security group and model storage are still created and storage is billable. No IAM role or VPC creation. The bootstrap waits for the precise EBS serial, refuses unexpected disk signatures and never formats an existing ext4 filesystem. It downloads the model once and starts the server under systemd. The optional checksum is enforced when supplied. Root and container cache are disposable.
+Review the plan before applying. With compute_enabled=false the security group and model storage are still created and storage is billable. No IAM role or VPC creation. The bootstrap waits for the precise EBS serial, refuses unexpected disk signatures and never formats an existing ext4 filesystem. It downloads the model once and starts the server under systemd. SHA256 is mandatory for compute and verified for both cached and newly downloaded models. Root and container cache are disposable.
 
 ## Connect and test
 
@@ -67,8 +72,8 @@ Run claude-local.ps1 from your local project directory with the tunnel running. 
 
 ## Pause, resume and upgrade
 
-Set compute_enabled=false, review plan and apply to remove compute and detach disk. The protected model disk remains billed. Set true and apply to resume. To change instance type, first disable compute and apply, then change instance_type and spot_max_price, enable compute and apply. Keep the same AZ/subnet. One-time Spot does not automatically resume after interruption. An ordinary destroy is deliberately blocked by the model volume's prevent_destroy; for final cleanup, snapshot if needed, explicitly remove the guard and review the destroy plan. Remove unused snapshots too. Spot price maximum is not a total budget cap. Configure budget alerts.
+Set compute_enabled=false, review plan and apply to remove compute and detach disk. The protected model disk remains billed. Set true and apply to resume. To change instance type, first disable compute and apply, then change instance_type and spot_max_price, enable compute and apply. Keep the same AZ/subnet. One-time Spot does not automatically resume after interruption. An ordinary destroy is deliberately blocked by the model volume's prevent_destroy; for final cleanup, snapshot if needed, explicitly remove the guard and review the destroy plan. Remove unused snapshots too. Spot price maximum is not a total budget cap. Configure budget alerts. v0.2 adds a per-launch estimated compute allowance and guest-side timers (8-hour runtime and 30-minute inference-idle timeout by default). Read [deployment safety](docs/deployment-safety.md) before launch. Termination does not automatically modify Terraform desired state; disable compute and reconcile before any subsequent apply.
 
 ## Validation status
 
-Starter configuration only; not yet validated against AWS, tested on GPU, or verified with Claude Code. Verify model URL, supported runtime, AMI and exact CLI behavior, then record immutable references and Terraform provider lockfile after successful validation. No live security testing or deployment is included.
+v0.2 implementation candidate. AWS launch, shutdown behavior, GPU runtime, metrics, and Claude Code compatibility require live validation. Terraform provider lockfile is retained. No live security testing or deployment is included. Run `./ci-local.ps1` with Terraform >= 1.7 and Bash for offline validation (initial provider installation requires registry access).
