@@ -1,3 +1,12 @@
+variable "expected_account_id" {
+  type        = string
+  description = "Approved AWS account ID; keep in private tfvars."
+  validation {
+    condition     = can(regex("^[0-9]{12}$", var.expected_account_id))
+    error_message = "Specify the approved 12-digit AWS account ID."
+  }
+}
+
 variable "aws_profile" {
   type        = string
   default     = null
@@ -22,6 +31,10 @@ variable "compute_enabled" {
 variable "ami_id" {
   type    = string
   default = null
+  validation {
+    condition     = var.ami_id == null ? true : can(regex("^ami-[a-f0-9]{8,17}$", var.ami_id))
+    error_message = "Specify an immutable AMI ID."
+  }
 }
 variable "instance_type" {
   type    = string
@@ -38,13 +51,17 @@ variable "spot_max_price" {
 variable "models_disk_gib" {
   type    = number
   default = 200
+  validation {
+    condition     = var.models_disk_gib >= 40 && var.models_disk_gib <= 1024 && floor(var.models_disk_gib) == var.models_disk_gib
+    error_message = "Model disk must be an integer between 40 and 1024 GiB."
+  }
 }
 variable "model_url" {
   type    = string
-  default = "https://huggingface.co/bartowski/Qwen3.8-27B-GGUF/resolve/main/Qwen3.8-27B-Q8_0.gguf"
+  default = ""
   validation {
-    condition     = can(regex("^https://huggingface\\.co/[A-Za-z0-9._/-]+$", var.model_url))
-    error_message = "Use an HTTPS Hugging Face model URL without shell metacharacters."
+    condition     = var.model_url == "" || can(regex("^https://huggingface\\.co/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/resolve/[a-fA-F0-9]{40}/[A-Za-z0-9._/-]+[.]gguf$", var.model_url))
+    error_message = "Use a Hugging Face GGUF URL pinned to a full 40-character commit SHA."
   }
 }
 variable "model_filename" {
@@ -58,7 +75,7 @@ variable "model_filename" {
 variable "model_sha256" {
   type        = string
   default     = ""
-  description = "Optional expected SHA256 from trusted model metadata; strongly recommended."
+  description = "Expected SHA256 from trusted model metadata; mandatory for compute."
   validation {
     condition     = var.model_sha256 == "" || can(regex("^[a-fA-F0-9]{64}$", var.model_sha256))
     error_message = "Use an empty string or 64 hex characters."
@@ -66,10 +83,10 @@ variable "model_sha256" {
 }
 variable "llama_image" {
   type    = string
-  default = "ghcr.io/ggml-org/llama.cpp:server-cuda"
+  default = ""
   validation {
-    condition     = can(regex("^ghcr\\.io/ggml-org/llama\\.cpp[:@][A-Za-z0-9:._-]+$", var.llama_image))
-    error_message = "Use the official llama.cpp container tag or digest."
+    condition     = var.llama_image == "" || can(regex("^ghcr\\.io/ggml-org/llama\\.cpp@sha256:[a-f0-9]{64}$", var.llama_image))
+    error_message = "Use the official llama.cpp container pinned by SHA256 digest."
   }
 }
 variable "context_size" {
@@ -86,5 +103,31 @@ variable "gpu_layers" {
   validation {
     condition     = can(regex("^(auto|all|[0-9]+)$", var.gpu_layers))
     error_message = "Use auto, all or a nonnegative layer count."
+  }
+}
+
+variable "max_runtime_hours" {
+  type    = number
+  default = 8
+  validation {
+    condition     = var.max_runtime_hours >= 1 && var.max_runtime_hours <= 24 && floor(var.max_runtime_hours) == var.max_runtime_hours
+    error_message = "Maximum runtime must be an integer from 1 to 24 hours."
+  }
+}
+variable "idle_timeout_minutes" {
+  type    = number
+  default = 30
+  validation {
+    condition     = var.idle_timeout_minutes >= 0 && var.idle_timeout_minutes <= 180 && floor(var.idle_timeout_minutes) == var.idle_timeout_minutes
+    error_message = "Use 0 to disable idle shutdown or an integer up to 180 minutes."
+  }
+}
+variable "session_compute_cap_usd" {
+  type        = number
+  default     = 5
+  description = "Estimated Spot compute allowance per launch, not an AWS billing cap."
+  validation {
+    condition     = var.session_compute_cap_usd > 0 && var.session_compute_cap_usd <= 200
+    error_message = "Session compute allowance must be greater than zero and at most USD 200."
   }
 }
