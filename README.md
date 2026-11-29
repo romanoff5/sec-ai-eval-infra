@@ -48,11 +48,17 @@ terraform plan -out=launch.tfplan
 terraform apply launch.tfplan
 ~~~
 
-Review the plan before applying. With compute_enabled=false the security group and model storage are still created and storage is billable. No IAM role or VPC creation. The bootstrap waits for the precise EBS serial, refuses unexpected disk signatures and never formats an existing ext4 filesystem. It downloads the model once and starts the server under systemd. SHA256 is mandatory for compute and verified for both cached and newly downloaded models. Root and container cache are disposable.
+Review the plan before applying. With compute_enabled=false the security group and model storage are still created and storage is billable. No IAM role or VPC creation. The bootstrap verifies the EBS serial and actual mounted device, checks existing ext4 offline, refuses unexpected disk signatures and never formats an existing ext4 filesystem. It downloads the model once and starts the server under systemd. SHA256 is mandatory for compute and verified for both cached and newly downloaded models. Root and container cache are disposable.
 
 ## Connect and test
 
-In the Terraform directory run:
+Check the actual EC2, EBS attachment and SSM status first (read-only):
+
+~~~powershell
+.\status.ps1 -ExpectedAccountId APPROVED_ACCOUNT_ID
+~~~
+
+Once status is SSM_READY, in the Terraform directory run:
 
 ~~~powershell
 .\connect.ps1
@@ -61,6 +67,7 @@ In the Terraform directory run:
 The script uses the AWS profile from Terraform state unless -Profile is specified. Keep the tunnel open and in another PowerShell:
 
 ~~~powershell
+.\wait-ready.ps1
 Invoke-RestMethod http://127.0.0.1:8080/health
 $body = @{model='local-qwen'; max_tokens=128; messages=@(@{role='user';content='Reply with the word READY and nothing else.'})} | ConvertTo-Json -Depth 8
 Invoke-RestMethod -Uri http://127.0.0.1:8080/v1/messages -Method Post -Headers @{'anthropic-version'='2023-06-01'} -ContentType 'application/json' -Body $body
@@ -72,8 +79,8 @@ Run claude-local.ps1 from your local project directory with the tunnel running. 
 
 ## Pause, resume and upgrade
 
-Set compute_enabled=false, review plan and apply to remove compute and detach disk. The protected model disk remains billed. Set true and apply to resume. To change instance type, first disable compute and apply, then change instance_type and spot_max_price, enable compute and apply. Keep the same AZ/subnet. One-time Spot does not automatically resume after interruption. An ordinary destroy is deliberately blocked by the model volume's prevent_destroy; for final cleanup, snapshot if needed, explicitly remove the guard and review the destroy plan. Remove unused snapshots too. Spot price maximum is not a total budget cap. Configure budget alerts. v0.2 adds a per-launch estimated compute allowance and guest-side timers (8-hour runtime and 30-minute inference-idle timeout by default). Read [deployment safety](docs/deployment-safety.md) before launch. Termination does not automatically modify Terraform desired state; disable compute and reconcile before any subsequent apply.
+Set compute_enabled=false, review plan and apply to remove compute and detach disk. The protected model disk remains billed. Set true and apply to resume. To change instance type, first disable compute and apply, then change instance_type and spot_max_price, enable compute and apply. Keep the same AZ/subnet. One-time Spot does not automatically resume after interruption. v0.3 polls IMDSv2 for interruption notices, stops services and syncs EBS on a best-effort basis; use the [reliability and recovery runbook](docs/reliability.md) before reconciling and relaunching. An ordinary destroy is deliberately blocked by the model volume's prevent_destroy; for final cleanup, snapshot if needed, explicitly remove the guard and review the destroy plan. Remove unused snapshots too. Spot price maximum is not a total budget cap. Configure budget alerts. v0.2 adds a per-launch estimated compute allowance and guest-side timers (8-hour runtime and 30-minute inference-idle timeout by default). Read [deployment safety](docs/deployment-safety.md) before launch. Termination does not automatically modify Terraform desired state; disable compute and reconcile before any subsequent apply.
 
 ## Validation status
 
-v0.2 implementation candidate. AWS launch, shutdown behavior, GPU runtime, metrics, and Claude Code compatibility require live validation. Terraform provider lockfile is retained. No live security testing or deployment is included. Run `./ci-local.ps1` with Terraform >= 1.7 and Bash for offline validation (initial provider installation requires registry access).
+v0.3 implementation candidate (includes unmerged v0.2 changes). AWS launch, shutdown behavior, GPU runtime, metrics, and Claude Code compatibility require live validation. Terraform provider lockfile is retained. No live security testing or deployment is included. Run `./ci-local.ps1` with Terraform >= 1.7, Python and Bash for offline validation (initial provider installation requires registry access).
