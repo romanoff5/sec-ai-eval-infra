@@ -81,13 +81,19 @@ if ! command -v nvidia-ctk >/dev/null; then
   apt-get install -y nvidia-container-toolkit
 fi
 nvidia-smi
+# Fail before model download if observed capacity is below the reviewed estimate.
+ram_mib=$(awk '/^MemAvailable:/ {print int($2/1024); exit}' /proc/meminfo)
+gpu_free=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits)
+[[ "$ram_mib" =~ ^[0-9]+$ && "$gpu_free" =~ ^[0-9]+$ ]] || { echo 'Single GPU and numeric RAM/VRAM required'; exit 1; }
+(( ram_mib >= ${min_host_ram_mib} && gpu_free >= ${min_gpu_vram_mib} )) || { echo 'Actual available memory below reviewed sizing thresholds'; exit 1; }
 nvidia-ctk runtime configure --runtime=docker
 systemctl enable docker
 systemctl restart docker
 model='/models/${model_filename}'
 sha='${model_sha256}'
+expected_size=${model_size_bytes}
 verify_model() {
-  [[ -s "$1" && $(head -c 4 "$1") == GGUF ]] &&
+  [[ -s "$1" && $(stat -c %s "$1") == "$expected_size" && $(head -c 4 "$1") == GGUF ]] &&
     echo "$sha  $1" | sha256sum --check --status -
 }
 for p in "$model" "$model.part" "$model.part.sha256"; do
@@ -105,6 +111,15 @@ if [[ ! -s "$model" ]]; then
   if [[ -e "$model.part" ]] && [[ $(cat "$model.part.sha256" 2>/dev/null || true) != "$sha" ]]; then
     rm -f -- "$model.part"
   fi
+  partial_size=0
+  if [[ -f "$model.part" ]]; then partial_size=$(stat -c %s "$model.part"); fi
+  if (( partial_size > expected_size )); then
+    rm -f -- "$model.part"
+    partial_size=0
+  fi
+  free_bytes=$(df -PB1 /models | awk 'NR==2 {print $4}')
+  [[ "$free_bytes" =~ ^[0-9]+$ ]] || exit 1
+  (( free_bytes >= expected_size - partial_size + 4294967296 )) || { echo 'Insufficient free model disk space'; exit 1; }
   printf '%s\n' "$sha" > "$model.part.sha256"
   # A previous interrupted launch may already have downloaded the complete file.
   if ! verify_model "$model.part"; then
@@ -172,7 +187,7 @@ TimeoutStartSec=15min
 TimeoutStopSec=45s
 Restart=no
 ExecStartPre=-/usr/bin/docker rm -f local-llm
-ExecStart=/usr/bin/docker run --rm --name local-llm --gpus all --security-opt no-new-privileges --cap-drop ALL -p 127.0.0.1:8080:8080 -v /models:/models:ro ${image} -m /models/${model_filename} --alias local-qwen --host 0.0.0.0 --port 8080 --ctx-size ${context_size} --parallel 1 --n-gpu-layers ${gpu_layers} --metrics --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --jinja
+ExecStart=/usr/bin/docker run --rm --name local-llm --gpus all --security-opt no-new-privileges --cap-drop ALL -p 127.0.0.1:8080:8080 -v /models:/models:ro ${image} -m /models/${model_filename} --alias local-model --host 0.0.0.0 --port 8080 --ctx-size ${context_size} --parallel 1 --n-gpu-layers ${gpu_layers} --metrics --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --jinja
 ExecStartPost=/opt/local-llm/ready.sh
 ExecStop=-/usr/bin/docker stop -t 30 local-llm
 [Install]
