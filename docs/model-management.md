@@ -16,6 +16,13 @@ Quantization describes model weights, not the KV cache. All profiles retain q8_0
 
 ## Private workflow (PowerShell)
 1. Use the approved AWS account/profile and obtain actual nominal instance specs from EC2 describe-instance-types. Allow headroom for OS, driver and existing workloads; the CLI takes operator-supplied available hardware assumptions in MiB (RAM/VRAM) and GiB (disk).
+For example, after verifying the account with STS (read-only):
+
+~~~powershell
+aws sts get-caller-identity --profile YOUR_PROFILE
+aws ec2 describe-instance-types --profile YOUR_PROFILE --region eu-north-1 --instance-types g7.4xlarge --query "InstanceTypes[0].{RAMMiB:MemoryInfo.SizeInMiB,GPUs:GpuInfo.Gpus}" --output json
+~~~
+
 2. Create private/ and copy models/manifest.example.json to private/model.manifest.json. Fill trusted metadata. For standard dense GQA, use kv.kind=dense-gqa with layers, kv_heads, head_dim_k, head_dim_v. For hybrid, recurrent or MLA architectures, use kv.kind=manual with a conservative bytes_per_token and fixed_bytes derived from trusted runtime/model metadata. Do not apply a dense formula to an unsupported architecture.
 3. List and estimate (numbers below are illustrative planning inputs, not verified instance specs):
 
@@ -51,6 +58,9 @@ Review the plan before applying. Do not run apply merely to test sizing. With di
 
 ## Model cache and switching
 The cache path is /models/<full-lowercase-sha256>.gguf. Different hashes coexist on retained EBS; identical content can be reused across profiles without downloading again. Legacy descriptive filenames are left untouched and are not automatically migrated. Review actual disk usage; no automatic eviction or deletion of verified files. Corrupt artifacts are quarantined. Switch only after compute=false reconciliation (see reliability.md), verify STORAGE_ONLY, select a new reviewed variable file, preflight and get fresh approval. Changes to user data otherwise cause compute replacement. The API alias is now local-model for all artifacts; it is not proof of actual model identity. claude-local.ps1 reads configured context from local Terraform state and requests a 75% compaction window; actual compatibility and identity checks remain v0.5 work.
+
+## Validation record
+The 14 model manager Python unit tests ran successfully in an offline environment. The local copies of model_manager.py, models/registry.json and tests/test_model_manager.py were verified against their GitHub blob SHA1 values. 13 structural source checks passed; example rendered user data was 13,989 bytes (limit 16,384). Terraform, PowerShell, guest integration and live GPU tests were not run in that environment. Run the full local CI before merge.
 
 ## Acceptance checks
 Run ci-local.ps1. Offline tests exercise manifest validation, context limits, estimate classifications, export safety and Terraform preconditions. On a separately approved synthetic GPU launch, verify exact pins, model load, runtime memory, actual tokens/sec, API identity, and switching/reuse after termination. No cloud-side resource was created by this implementation.
