@@ -1,0 +1,56 @@
+# v0.4 model management
+
+## Scope and trust boundary
+The public catalog (models/registry.json) lists planning candidates and runtime profiles; none is a verified artifact or a recommendation to deploy. Use any single-file GGUF from an approved Hugging Face repository with a compatible pinned official llama.cpp CUDA image. The operator must independently verify repository revision, artifact SHA256, exact bytes, license, model limits, architecture metadata and image support. The local CLI validates syntax and consistency, not authenticity. No downloads, AWS calls, credentials or automatic deploys from the CLI.
+
+Current scope: one NVIDIA GPU, x86_64, single-file GGUF, one inference slot, q8_0 K/V cache. Multi-GPU tensor splitting, split GGUF, vLLM and other engines are deferred. The example manifest intentionally contains invalid placeholders. Do not treat Qwen candidate names as verified file listings.
+
+## Profiles
+- quality-16k: Q8_0, 16384 tokens
+- quality-32k: Q8_0, 32768 tokens
+- balanced-32k: Q6_K, 32768 tokens
+- performance-32k: Q4_K_M, 32768 tokens
+- long-context-64k: Q4_K_M, 65536 tokens
+
+Quantization describes model weights, not the KV cache. All profiles retain q8_0 K/V. The declared model context limit must cover the selected profile.
+
+## Private workflow (PowerShell)
+1. Use the approved AWS account/profile and obtain actual nominal instance specs from EC2 describe-instance-types. Allow headroom for OS, driver and existing workloads; the CLI takes operator-supplied available hardware assumptions in MiB (RAM/VRAM) and GiB (disk).
+2. Create private/ and copy models/manifest.example.json to private/model.manifest.json. Fill trusted metadata. For standard dense GQA, use kv.kind=dense-gqa with layers, kv_heads, head_dim_k, head_dim_v. For hybrid, recurrent or MLA architectures, use kv.kind=manual with a conservative bytes_per_token and fixed_bytes derived from trusted runtime/model metadata. Do not apply a dense formula to an unsupported architecture.
+3. List and estimate (numbers below are illustrative planning inputs, not verified instance specs):
+
+~~~powershell
+New-Item -ItemType Directory -Force private | Out-Null
+Copy-Item models/manifest.example.json private/model.manifest.json
+# Edit the private manifest before proceeding.
+python model_manager.py list
+python model_manager.py estimate --manifest private/model.manifest.json --profile quality-32k --ram-mib 60000 --vram-mib 30000 --disk-gib 200
+~~~
+
+4. Export only after reviewing the estimate:
+
+~~~powershell
+python model_manager.py export --manifest private/model.manifest.json --profile quality-32k --ram-mib 60000 --vram-mib 30000 --disk-gib 200 --out private/model.tfvars.json
+~~~
+
+FULL_GPU_ESTIMATE selects gpu_layers=all. HYBRID_REVIEW selects gpu_layers=auto only after explicit --allow-hybrid during export. REJECT never exports. A hybrid estimate does not establish a viable layer placement or performance. The output cannot overwrite an existing file, cannot be an auto-loaded tfvars file and never sets compute_enabled or account fields. Use a fresh output filename for a different profile.
+
+## Sizing method
+Weights use exact GGUF bytes. For dense GQA, q8_0 stores 34 bytes per 32 values; approximate K/V allocation = context * layers * KV heads * (ceil(K head dimension/32) + ceil(V head dimension/32)) * 34. Manual metadata instead gives context * bytes_per_token + fixed_bytes. Estimate runtime overhead as max(2 GiB, 10% of weights+KV). Full-GPU estimate adds weights, KV and overhead; conservative host estimate adds weights, KV and max(8 GiB, overhead). The host estimate deliberately overestimates many full-offload cases. Hybrid GPU floor is 4 GiB, not a proof of fit. Disk minimum = model bytes + 4 GiB reserve; actual space for existing artifacts/partials is checked at boot. CUDA buffers, tensor alignment, runtime allocation and available device memory vary; measure with the pinned runtime.
+
+## Preflight and launch
+Use the exported exact model values in preflight (README example). Preflight checks AWS reported single NVIDIA GPU, nominal RAM/VRAM, reported model length and disk capacity. Guest bootstrap additionally checks actual MemAvailable and GPU free memory, verifies exact model size + GGUF header + SHA256, and checks remaining disk space before downloading. Terraform refuses compute without positive sizing thresholds and sufficient nominal disk. Thresholds are operator-reviewed estimates, not cryptographic evidence of fit. Direct tfvars remain possible but must provide the same verified metadata and thresholds.
+
+Keep compute_enabled=false until reviewed, approved and ready. Use the explicit file in every relevant plan:
+
+~~~powershell
+terraform plan -var-file=private/model.tfvars.json -out=launch.tfplan
+~~~
+
+Review the plan before applying. Do not run apply merely to test sizing. With different hardware/storage settings pass matching preflight arguments. Do not reuse stale estimates after changing model, profile or hardware.
+
+## Model cache and switching
+The cache path is /models/<full-lowercase-sha256>.gguf. Different hashes coexist on retained EBS; identical content can be reused across profiles without downloading again. Legacy descriptive filenames are left untouched and are not automatically migrated. Review actual disk usage; no automatic eviction or deletion of verified files. Corrupt artifacts are quarantined. Switch only after compute=false reconciliation (see reliability.md), verify STORAGE_ONLY, select a new reviewed variable file, preflight and get fresh approval. Changes to user data otherwise cause compute replacement. The API alias is now local-model for all artifacts; it is not proof of actual model identity. claude-local.ps1 reads configured context from local Terraform state and requests a 75% compaction window; actual compatibility and identity checks remain v0.5 work.
+
+## Acceptance checks
+Run ci-local.ps1. Offline tests exercise manifest validation, context limits, estimate classifications, export safety and Terraform preconditions. On a separately approved synthetic GPU launch, verify exact pins, model load, runtime memory, actual tokens/sec, API identity, and switching/reuse after termination. No cloud-side resource was created by this implementation.
