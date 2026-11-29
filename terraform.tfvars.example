@@ -1,0 +1,10 @@
+# Copy to terraform.tfvars (ignored) or use a file outside the repository.
+aws_profile          = "sec-ai-eval"
+subnet_id            = "subnet-REPLACE"
+ssm_instance_profile = "REPLACE"
+associate_public_ip  = false
+compute_enabled      = false
+# ami_id       = "ami-..."
+# llama_image  = "ghcr.io/ggml-org/llama.cpp@sha256:..."
+# model_url    = "https://huggingface.co/bartowski/Qwen3.8-27B-GGUF/resolve/COMMIT/Qwen3.8-27B-Q8_0.gguf"
+# model_sha256 = "..."
