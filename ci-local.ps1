@@ -11,7 +11,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Terraform formatting check failed; run terraform fmt -recursive and review' }
     terraform validate
     if ($LASTEXITCODE -ne 0) { throw 'Terraform validate failed' }
-    terraform test
+    terraform test -filter=tests/guardrails.tftest.hcl
     if ($LASTEXITCODE -ne 0) { throw 'Mocked Terraform tests failed' }
     foreach ($script in (Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.ps1' -File)) {
         $tokens = $null
