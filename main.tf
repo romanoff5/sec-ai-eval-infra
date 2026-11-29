@@ -8,18 +8,15 @@ terraform {
   }
 }
 provider "aws" {
-  region  = "eu-north-1"
-  profile = var.aws_profile
+  region              = "eu-north-1"
+  profile             = var.aws_profile
+  allowed_account_ids = [var.expected_account_id]
   default_tags {
     tags = { Project = "sec-ai-eval-infra", ManagedBy = "Terraform" }
   }
 }
 data "aws_subnet" "selected" {
   id = var.subnet_id
-}
-data "aws_ssm_parameter" "dlami" {
-  count = var.compute_enabled && var.ami_id == null ? 1 : 0
-  name  = "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-24.04/latest/ami-id"
 }
 resource "aws_security_group" "llm" {
   name_prefix = "sec-ai-eval-"
@@ -49,13 +46,14 @@ resource "aws_ebs_volume" "models" {
   }
 }
 resource "aws_instance" "llm" {
-  count                       = var.compute_enabled ? 1 : 0
-  ami                         = var.ami_id != null ? var.ami_id : data.aws_ssm_parameter.dlami[0].value
-  instance_type               = var.instance_type
-  subnet_id                   = var.subnet_id
-  associate_public_ip_address = var.associate_public_ip
-  vpc_security_group_ids      = [aws_security_group.llm.id]
-  iam_instance_profile        = var.ssm_instance_profile
+  count                                = var.compute_enabled ? 1 : 0
+  ami                                  = var.ami_id
+  instance_type                        = var.instance_type
+  subnet_id                            = var.subnet_id
+  associate_public_ip_address          = var.associate_public_ip
+  vpc_security_group_ids               = [aws_security_group.llm.id]
+  iam_instance_profile                 = var.ssm_instance_profile
+  instance_initiated_shutdown_behavior = "terminate"
   instance_market_options {
     market_type = "spot"
     spot_options {
@@ -83,6 +81,8 @@ resource "aws_instance" "llm" {
     image          = var.llama_image
     context_size   = var.context_size
     gpu_layers     = var.gpu_layers
+    max_runtime_hours = var.max_runtime_hours
+    idle_timeout_minutes = var.idle_timeout_minutes
   })
   user_data_replace_on_change = true
   tags                        = { Name = "sec-ai-eval-spot" }
@@ -91,7 +91,18 @@ resource "aws_instance" "llm" {
       condition     = data.aws_subnet.selected.availability_zone == "eu-north-1a"
       error_message = "Select an authorized subnet in eu-north-1a."
     }
-    ignore_changes = [ami]
+    precondition {
+      condition     = var.ami_id != null && var.model_url != "" && var.model_sha256 != "" && var.llama_image != ""
+      error_message = "Compute requires an explicitly pinned AMI, model revision, SHA256 and image digest."
+    }
+    precondition {
+      condition     = tonumber(var.spot_max_price) * var.max_runtime_hours <= var.session_compute_cap_usd
+      error_message = "Spot price multiplied by runtime exceeds per-session compute allowance."
+    }
+    precondition {
+      condition     = can(regex("^(g[0-9][a-z0-9]*|vt[0-9][a-z0-9]*)[.]", var.instance_type))
+      error_message = "This pilot supports only G/VT Spot instances."
+    }
   }
 }
 resource "aws_volume_attachment" "models" {
