@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "description": "Unverified planning candidates and runtime profiles. No model artifact is approved or pinned by this catalog.",
+  "candidates": [
+    {
+      "id": "qwen3.8-27b-q8",
+      "family": "Qwen3.8-27B",
+      "quantization": "Q8_0",
+      "status": "unverified"
+    },
+    {
+      "id": "qwen3.8-27b-q6",
+      "family": "Qwen3.8-27B",
+      "quantization": "Q6_K",
+      "status": "unverified"
+    },
+    {
+      "id": "qwen3.8-27b-q4",
+      "family": "Qwen3.8-27B",
+      "quantization": "Q4_K_M",
+      "status": "unverified"
+    }
+  ],
+  "profiles": {
+    "quality-16k": {
+      "quantization": "Q8_0",
+      "context_size": 16384,
+      "gpu_layers": "auto"
+    },
+    "quality-32k": {
+      "quantization": "Q8_0",
+      "context_size": 32768,
+      "gpu_layers": "auto"
+    },
+    "balanced-32k": {
+      "quantization": "Q6_K",
+      "context_size": 32768,
+      "gpu_layers": "auto"
+    },
+    "performance-32k": {
+      "quantization": "Q4_K_M",
+      "context_size": 32768,
+      "gpu_layers": "auto"
+    },
+    "long-context-64k": {
+      "quantization": "Q4_K_M",
+      "context_size": 65536,
+      "gpu_layers": "auto"
+    }
+  }
+}
