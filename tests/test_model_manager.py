@@ -1,0 +1,114 @@
+"""Offline tests for the model selection, sizing and immutable export contract."""
+import copy
+import json
+import pathlib
+import tempfile
+import unittest
+
+from model_manager import GIB, MIB, estimate, kv_bytes, main, terraform_vars, validate
+
+
+def manifest():
+    return {
+        "schema_version": 1, "model_id": "synthetic-27b-q8", "quantization": "Q8_0",
+        "repo": "example/mock", "revision": "a" * 40, "filename": "model.gguf",
+        "sha256": "b" * 64, "size_bytes": 28 * GIB, "license": "synthetic fixture",
+        "metadata_source": "synthetic fixture", "max_context": 65536,
+        "image": "ghcr.io/ggml-org/llama.cpp@sha256:" + "c" * 64,
+        "kv": {"kind": "dense-gqa", "layers": 32, "kv_heads": 8, "head_dim_k": 128, "head_dim_v": 128}
+    }
+
+
+PROFILE = {"quantization": "Q8_0", "context_size": 32768, "gpu_layers": "auto"}
+
+
+class ModelTests(unittest.TestCase):
+    def test_exact_q8_block_estimate(self):
+        m = validate(manifest())
+        self.assertEqual(kv_bytes(m, 32768), 32 * 8 * 2 * 136 * 32768)
+
+    def test_manual_kv_state(self):
+        m = manifest()
+        m["kv"] = {"kind": "manual", "bytes_per_token": 65536, "fixed_bytes": MIB}
+        self.assertEqual(kv_bytes(validate(m), 2048), 2048 * 65536 + MIB)
+
+    def test_full_gpu(self):
+        r = estimate(manifest(), PROFILE, 65536, 49152, 200)
+        self.assertEqual(r["status"], "FULL_GPU_ESTIMATE")
+        self.assertEqual(r["gpu_layers"], "all")
+
+    def test_hybrid_requires_acknowledgement(self):
+        m = manifest()
+        r = estimate(m, PROFILE, 65536, 32768, 200)
+        self.assertEqual(r["status"], "HYBRID_REVIEW")
+        with self.assertRaises(ValueError):
+            terraform_vars(m, r)
+        self.assertEqual(terraform_vars(m, r, True)["gpu_layers"], "auto")
+
+    def test_insufficient_ram(self):
+        self.assertEqual(estimate(manifest(), PROFILE, 16384, 49152, 200)["status"], "REJECT")
+
+    def test_insufficient_disk(self):
+        self.assertEqual(estimate(manifest(), PROFILE, 65536, 49152, 30)["status"], "REJECT")
+
+    def test_insufficient_gpu(self):
+        self.assertEqual(estimate(manifest(), PROFILE, 65536, 2048, 200)["status"], "REJECT")
+
+    def test_multi_gpu_unsupported(self):
+        with self.assertRaises(ValueError):
+            estimate(manifest(), PROFILE, 65536, 49152, 200, 2)
+
+    def test_context_limit(self):
+        m = manifest()
+        m["max_context"] = 16384
+        with self.assertRaises(ValueError):
+            estimate(m, PROFILE, 65536, 49152, 200)
+
+    def test_quantization_mismatch(self):
+        with self.assertRaises(ValueError):
+            estimate(manifest(), dict(PROFILE, quantization="Q4_K_M"), 65536, 49152, 200)
+
+    def test_invalid_manifest_inputs(self):
+        for key, value in (("revision", "main"), ("sha256", "bad"), ("image", "latest"),
+                           ("filename", "../model.gguf"), ("filename", "x-00001-of-00002.gguf"),
+                           ("repo", "../example"), ("size_bytes", True), ("license", "")):
+            with self.subTest(key=key, value=value):
+                m = manifest()
+                m[key] = value
+                with self.assertRaises(ValueError):
+                    validate(m)
+
+    def test_unsupported_kv_layout(self):
+        m = manifest()
+        m["kv"] = {"kind": "hybrid"}
+        with self.assertRaises(ValueError):
+            validate(m)
+
+    def test_export_only_model_settings(self):
+        m = manifest()
+        r = estimate(m, PROFILE, 65536, 49152, 200)
+        data = terraform_vars(m, r)
+        self.assertNotIn("compute_enabled", data)
+        self.assertNotIn("aws_profile", data)
+        self.assertEqual(data["model_sha256"], "b" * 64)
+        self.assertEqual(data["model_size_bytes"], 28 * GIB)
+
+    def test_export_refuses_overwrite_and_auto_tfvars(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            src = root / "manifest.json"
+            src.write_text(json.dumps(manifest()), encoding="utf-8")
+            args = ["export", "--manifest", str(src), "--profile", "quality-32k",
+                    "--ram-mib", "65536", "--vram-mib", "49152", "--disk-gib", "200", "--out"]
+            dest = root / "model.tfvars.json"
+            self.assertEqual(main(args + [str(dest)]), 0)
+            first = dest.read_bytes()
+            self.assertEqual(main(args + [str(dest)]), 1)
+            self.assertEqual(dest.read_bytes(), first)
+            auto = root / "model.auto.tfvars.json"
+            self.assertEqual(main(args + [str(auto)]), 1)
+            self.assertFalse(auto.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
