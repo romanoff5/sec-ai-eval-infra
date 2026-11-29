@@ -30,21 +30,26 @@ notepad terraform.tfvars
 
 At least 16 available regional G/VT Spot vCPUs are needed for the pilot, in addition to approval and capacity. Preflight checks total quota and recent usage when the Service Quotas usage metric is available; absent/stale metrics are UNKNOWN. Do not apply with insufficient quota. Check actual billing credits and current Spot price. Pin AMI ID, model revision + trusted SHA256 and image digest for reproducibility. Compute now requires immutable AMI, model revision, SHA256 and container digest; no moving defaults are used.
 
+## Model selection (v0.4)
+
+Use [Model Management](docs/model-management.md) to create a private manifest from independently verified metadata, estimate memory and export a non-auto model.tfvars.json. The public catalog contains unverified candidates and profiles, not deployable pins. Compute now requires exact model bytes and reviewed RAM/VRAM thresholds. Single NVIDIA GPU, single-file GGUF and Q8_0 KV cache only.
+
 ## Provision
 
 Set compute_enabled=true only when authorized and ready. Before enabling compute, run preflight with the exact values from private tfvars:
 
 ~~~powershell
-.\preflight.ps1 -Profile YOUR_PROFILE -ExpectedAccountId APPROVED_ACCOUNT_ID -SubnetId subnet-REPLACE -InstanceProfile APPROVED_PROFILE -AmiId APPROVED_AMI -ModelUrl PINNED_URL -ModelSha256 VERIFIED_SHA256 -Image PINNED_IMAGE
+$m = Get-Content .\private\model.tfvars.json -Raw | ConvertFrom-Json
+.\preflight.ps1 -Profile YOUR_PROFILE -ExpectedAccountId APPROVED_ACCOUNT_ID -SubnetId subnet-REPLACE -InstanceProfile APPROVED_PROFILE -AmiId APPROVED_AMI -ModelUrl $m.model_url -ModelSha256 $m.model_sha256 -Image $m.llama_image -ModelSizeBytes $m.model_size_bytes -MinHostRamMib $m.min_host_ram_mib -MinGpuVramMib $m.min_gpu_vram_mib
 ~~~
 
-For nondefault instance, storage, price, runtime or public IP settings, pass the corresponding options. Exit 1 = FAIL; exit 2 = UNKNOWN requiring review; exit 0 = checks passed or unknowns explicitly acknowledged. Account, instance type, offering, total quota, subnet, AMI and profile checks must pass even with -AcknowledgeUnverifiedChecks. Only use that switch after independent review of the remaining UNKNOWN checks. This is a read-only check, not an authorization or capacity guarantee.
+For nondefault instance, storage, price, runtime or public IP settings, pass the corresponding options. Exit 1 = FAIL; exit 2 = UNKNOWN requiring review; exit 0 = checks passed or unknowns explicitly acknowledged. Account, instance type, memory, offering, total quota, subnet, AMI and profile checks must pass even with -AcknowledgeUnverifiedChecks. Only use that switch after independent review of the remaining UNKNOWN checks. This is a read-only check, not an authorization or capacity guarantee.
 
 ~~~powershell
 terraform init
 terraform fmt -check
 terraform validate
-terraform plan -out=launch.tfplan
+terraform plan -var-file=private/model.tfvars.json -out=launch.tfplan
 terraform apply launch.tfplan
 ~~~
 
@@ -69,7 +74,7 @@ The script uses the AWS profile from Terraform state unless -Profile is specifie
 ~~~powershell
 .\wait-ready.ps1
 Invoke-RestMethod http://127.0.0.1:8080/health
-$body = @{model='local-qwen'; max_tokens=128; messages=@(@{role='user';content='Reply with the word READY and nothing else.'})} | ConvertTo-Json -Depth 8
+$body = @{model='local-model'; max_tokens=128; messages=@(@{role='user';content='Reply with the word READY and nothing else.'})} | ConvertTo-Json -Depth 8
 Invoke-RestMethod -Uri http://127.0.0.1:8080/v1/messages -Method Post -Headers @{'anthropic-version'='2023-06-01'} -ContentType 'application/json' -Body $body
 ~~~
 
@@ -79,8 +84,8 @@ Run claude-local.ps1 from your local project directory with the tunnel running. 
 
 ## Pause, resume and upgrade
 
-Set compute_enabled=false, review plan and apply to remove compute and detach disk. The protected model disk remains billed. Set true and apply to resume. To change instance type, first disable compute and apply, then change instance_type and spot_max_price, enable compute and apply. Keep the same AZ/subnet. One-time Spot does not automatically resume after interruption. v0.3 polls IMDSv2 for interruption notices, stops services and syncs EBS on a best-effort basis; use the [reliability and recovery runbook](docs/reliability.md) before reconciling and relaunching. An ordinary destroy is deliberately blocked by the model volume's prevent_destroy; for final cleanup, snapshot if needed, explicitly remove the guard and review the destroy plan. Remove unused snapshots too. Spot price maximum is not a total budget cap. Configure budget alerts. v0.2 adds a per-launch estimated compute allowance and guest-side timers (8-hour runtime and 30-minute inference-idle timeout by default). Read [deployment safety](docs/deployment-safety.md) before launch. Termination does not automatically modify Terraform desired state; disable compute and reconcile before any subsequent apply.
+Set compute_enabled=false, review plan and apply to remove compute and detach disk. The protected model disk remains billed. Select and validate the model configuration, set true and apply the reviewed plan to resume. To switch model/profile, first reconcile compute=false, then use an explicitly selected model variable file and fresh approval; retained content-addressed GGUF files are reused only when checksum and size match. To change instance type, first disable compute and apply, then change instance_type and spot_max_price, enable compute and apply. Keep the same AZ/subnet. One-time Spot does not automatically resume after interruption. v0.3 polls IMDSv2 for interruption notices, stops services and syncs EBS on a best-effort basis; use the [reliability and recovery runbook](docs/reliability.md) before reconciling and relaunching. An ordinary destroy is deliberately blocked by the model volume's prevent_destroy; for final cleanup, snapshot if needed, explicitly remove the guard and review the destroy plan. Remove unused snapshots too. Spot price maximum is not a total budget cap. Configure budget alerts. v0.2 adds a per-launch estimated compute allowance and guest-side timers (8-hour runtime and 30-minute inference-idle timeout by default). Read [deployment safety](docs/deployment-safety.md) before launch. Termination does not automatically modify Terraform desired state; disable compute and reconcile before any subsequent apply.
 
 ## Validation status
 
-v0.3 implementation candidate (includes unmerged v0.2 changes). AWS launch, shutdown behavior, GPU runtime, metrics, and Claude Code compatibility require live validation. Terraform provider lockfile is retained. No live security testing or deployment is included. Run `./ci-local.ps1` with Terraform >= 1.7, Python and Bash for offline validation (initial provider installation requires registry access).
+v0.4 implementation candidate (includes unmerged v0.2 and v0.3 changes). AWS launch, shutdown behavior, GPU runtime, metrics, and Claude Code compatibility require live validation. Terraform provider lockfile is retained. No live security testing or deployment is included. Run `./ci-local.ps1` with Terraform >= 1.7, Python and Bash for offline validation (initial provider installation requires registry access).
