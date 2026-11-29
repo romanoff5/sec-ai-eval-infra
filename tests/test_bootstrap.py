@@ -1,0 +1,62 @@
+"""Offline bootstrap template and watchdog tests; no AWS, Docker or root required."""
+import pathlib
+import re
+import shutil
+import subprocess
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+VALUES = {
+    "volume_id": "vol-0123456789abcdef0",
+    "model_filename": "model.gguf",
+    "model_url": "https://huggingface.co/example/mock/resolve/" + "a" * 40 + "/model.gguf",
+    "model_sha256": "a" * 64,
+    "image": "ghcr.io/ggml-org/llama.cpp@sha256:" + "a" * 64,
+    "context_size": "32768",
+    "gpu_layers": "auto",
+    "max_runtime_hours": "8",
+    "idle_timeout_minutes": "30",
+}
+
+
+def render():
+    template = (ROOT / "bootstrap.sh.tftpl").read_text(encoding="utf-8")
+    # Only the simple interpolations in this template are supported here.
+    pattern = r"(?<!\$)\$\{([a-z_0-9]+)\}"
+    rendered = re.sub(pattern, lambda m: VALUES[m.group(1)], template)
+    return rendered.replace("$" + "$" + "{", "$" + "{")
+
+
+class BootstrapTests(unittest.TestCase):
+    def test_template_binding(self):
+        template = (ROOT / "bootstrap.sh.tftpl").read_text(encoding="utf-8")
+        main = (ROOT / "main.tf").read_text(encoding="utf-8")
+        keys = set(re.findall(r"(?<!\$)\$\{([a-z_0-9]+)\}", template))
+        self.assertEqual(keys, set(VALUES))
+        for key in keys:
+            self.assertRegex(main, rf"\b{key}\s*=")
+
+    def test_shell_syntax(self):
+        bash = shutil.which("bash")
+        self.assertIsNotNone(bash, "Bash is required for offline validation")
+        rendered = render()
+        scripts = [rendered]
+        for marker in ("PREPARE", "WATCHDOG"):
+            scripts.append(re.search(
+                rf"<<'{marker}'\n(.*?)\n{marker}\n", rendered, re.S
+            ).group(1))
+        for script in scripts:
+            subprocess.run([bash, "-n"], input=script, text=True, check=True)
+
+    def test_guardrails_present(self):
+        rendered = render()
+        self.assertIn("OnBootSec=8h", rendered)
+        self.assertIn("TimeoutStartSec=90min", rendered)
+        self.assertIn("OnFailure=local-llm-terminate.service", rendered)
+        self.assertIn("sha256sum --check --status", rendered)
+        self.assertIn("127.0.0.1:8080:8080", rendered)
+        self.assertIn("idle_limit=30", rendered)
+
+
+if __name__ == "__main__":
+    unittest.main()
