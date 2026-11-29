@@ -83,7 +83,7 @@ fi
 nvidia-smi
 # Fail before model download if observed capacity is below the reviewed estimate.
 ram_mib=$(awk '/^MemAvailable:/ {print int($2/1024); exit}' /proc/meminfo)
-gpu_free=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits)
+gpu_free=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits | awk '{$1=$1;print}')
 [[ "$ram_mib" =~ ^[0-9]+$ && "$gpu_free" =~ ^[0-9]+$ ]] || { echo 'Single GPU and numeric RAM/VRAM required'; exit 1; }
 (( ram_mib >= ${min_host_ram_mib} && gpu_free >= ${min_gpu_vram_mib} )) || { echo 'Actual available memory below reviewed sizing thresholds'; exit 1; }
 nvidia-ctk runtime configure --runtime=docker
@@ -100,7 +100,7 @@ for p in "$model" "$model.part" "$model.part.sha256"; do
   [[ ! -L "$p" && ( ! -e "$p" || -f "$p" ) ]] || { echo 'Unexpected model path type'; exit 1; }
 done
 if [[ -e "$model" ]] && ! verify_model "$model"; then
-  quarantine="$model.corrupt.$(date -u +%Y%m%dT%H%M%SZ).$"
+  quarantine="$model.corrupt.$(date -u +%Y%m%dT%H%M%SZ).$$"
   mv -n -- "$model" "$quarantine"
   [[ ! -e "$model" ]] || exit 1
   echo 'Cached model quarantined; operator review required before relaunch'
