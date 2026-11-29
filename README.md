@@ -38,7 +38,7 @@ Set compute_enabled=true only when authorized and ready. Before enabling compute
 .\preflight.ps1 -Profile YOUR_PROFILE -ExpectedAccountId APPROVED_ACCOUNT_ID -SubnetId subnet-REPLACE -InstanceProfile APPROVED_PROFILE -AmiId APPROVED_AMI -ModelUrl PINNED_URL -ModelSha256 VERIFIED_SHA256 -Image PINNED_IMAGE
 ~~~
 
-For nondefault instance, storage, price, runtime or public IP settings, pass the corresponding options. Exit 1 = FAIL; exit 2 = UNKNOWN requiring review; exit 0 = checks passed or unknowns explicitly acknowledged. Only use -AcknowledgeUnverifiedChecks after independent review. This is a read-only check, not an authorization or capacity guarantee.
+For nondefault instance, storage, price, runtime or public IP settings, pass the corresponding options. Exit 1 = FAIL; exit 2 = UNKNOWN requiring review; exit 0 = checks passed or unknowns explicitly acknowledged. Account, instance type, offering, total quota, subnet, AMI and profile checks must pass even with -AcknowledgeUnverifiedChecks. Only use that switch after independent review of the remaining UNKNOWN checks. This is a read-only check, not an authorization or capacity guarantee.
 
 ~~~powershell
 terraform init
