@@ -1,5 +1,5 @@
 terraform {
-  required_version = ">= 1.6.0"
+  required_version = ">= 1.7.0"
   required_providers {
     aws = {
       source  = "hashicorp/aws"
@@ -43,10 +43,32 @@ resource "aws_ebs_volume" "models" {
   tags              = { Name = "sec-ai-eval-models" }
   lifecycle {
     prevent_destroy = true
+    precondition {
+      condition     = data.aws_subnet.selected.availability_zone == "eu-north-1a"
+      error_message = "Storage and compute require an authorized subnet in eu-north-1a."
+    }
   }
 }
 locals {
   model_api_alias = "local-${lower(var.model_sha256)}-c${var.context_size}"
+  bootstrap       = templatefile("${path.module}/bootstrap.sh.tftpl", {
+    volume_id            = aws_ebs_volume.models.id
+    model_url            = var.model_url
+    model_filename       = "${lower(var.model_sha256)}.gguf"
+    model_alias          = local.model_api_alias
+    model_size_bytes     = var.model_size_bytes
+    min_host_ram_mib     = var.min_host_ram_mib
+    min_gpu_vram_mib     = var.min_gpu_vram_mib
+    model_sha256         = lower(var.model_sha256)
+    image                = var.llama_image
+    context_size         = var.context_size
+    gpu_layers           = var.gpu_layers
+    max_runtime_hours    = var.max_runtime_hours
+    idle_timeout_minutes = var.idle_timeout_minutes
+  })
+  # Base64 length minus padding gives the exact UTF-8 byte count.
+  bootstrap_base64 = base64encode(local.bootstrap)
+  bootstrap_bytes  = floor(length(local.bootstrap_base64) * 3 / 4) - (endswith(local.bootstrap_base64, "==") ? 2 : endswith(local.bootstrap_base64, "=") ? 1 : 0)
 }
 resource "aws_instance" "llm" {
   count                                = var.compute_enabled ? 1 : 0
@@ -76,21 +98,7 @@ resource "aws_instance" "llm" {
     encrypted             = true
     delete_on_termination = true
   }
-  user_data = templatefile("${path.module}/bootstrap.sh.tftpl", {
-    volume_id            = aws_ebs_volume.models.id
-    model_url            = var.model_url
-    model_filename       = "${lower(var.model_sha256)}.gguf"
-    model_alias          = local.model_api_alias
-    model_size_bytes     = var.model_size_bytes
-    min_host_ram_mib     = var.min_host_ram_mib
-    min_gpu_vram_mib     = var.min_gpu_vram_mib
-    model_sha256         = var.model_sha256
-    image                = var.llama_image
-    context_size         = var.context_size
-    gpu_layers           = var.gpu_layers
-    max_runtime_hours    = var.max_runtime_hours
-    idle_timeout_minutes = var.idle_timeout_minutes
-  })
+  user_data                   = local.bootstrap
   user_data_replace_on_change = true
   tags                        = { Name = "sec-ai-eval-spot" }
   lifecycle {
@@ -105,6 +113,10 @@ resource "aws_instance" "llm" {
     precondition {
       condition     = var.model_size_bytes > 0 && var.min_host_ram_mib > 0 && var.min_gpu_vram_mib > 0 && var.model_size_bytes + 4 * 1073741824 <= var.models_disk_gib * 1073741824
       error_message = "Compute requires reviewed model sizing and sufficient EBS capacity (including 4 GiB reserve)."
+    }
+    precondition {
+      condition     = local.bootstrap_bytes <= 16384
+      error_message = "Rendered EC2 user data exceeds the 16 KiB raw byte limit."
     }
     precondition {
       condition     = tonumber(var.spot_max_price) * var.max_runtime_hours <= var.session_compute_cap_usd
