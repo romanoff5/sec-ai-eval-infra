@@ -12,6 +12,7 @@ Current scope: one NVIDIA GPU, x86_64, single-file GGUF, one inference slot, q8_
 - balanced-32k: Q6_K, 32768 tokens
 - performance-32k: Q4_K_M, 32768 tokens
 - balanced-64k: Q6_K, 65536 tokens
+- balanced-128k: Q6_K, 131072 tokens (hybrid-attention models with small KV, e.g. Qwen3.8-27B: about 28.2 GiB full-GPU estimate, fits a 32 GiB GPU; dense models usually do not)
 - long-context-64k: Q4_K_M, 65536 tokens
 
 Quantization describes model weights, not the KV cache. All profiles retain q8_0 K/V. The declared model context limit must cover the selected profile.
