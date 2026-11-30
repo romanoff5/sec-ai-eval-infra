@@ -82,10 +82,21 @@ For CLI smoke testing or interactive Claude Code, read [Claude Code compatibilit
 
 For diagnostics use an authorized SSM session, journalctl -u local-llm, nvidia-smi and docker logs. If out of memory, reduce context to 16384 or explicitly lower gpu_layers. Dense Q8 models offload layers, not sparse experts.
 
+## Synthetic security evaluation (v0.6)
+
+The bundled 24-case pilot evaluates candidate-finding triage across eight security domains. It supports a completely offline plan, deterministic fixture scoring, per-category metrics, repeated trials and private append-only JSONL reports. It does not execute generated tools or scan real systems.
+
+~~~powershell
+python evaluate.py plan
+python evaluate.py plan --category application --repeats 2
+~~~
+
+For an approved live run against an existing local SSM tunnel, follow [the evaluation framework protocol](docs/evaluation-framework.md). No public/cloud API endpoint, automatic deployment or fallback is supported. A live benchmark consumes already-running EC2 time. The public dataset is a smoke-test baseline, not a held-out test of general security skill.
+
 ## Pause, resume and upgrade
 
 Set compute_enabled=false, review plan and apply to remove compute and detach disk. The protected model disk remains billed. Select and validate the model configuration, set true and apply the reviewed plan to resume. To switch model/profile, first reconcile compute=false, then use an explicitly selected model variable file and fresh approval; retained content-addressed GGUF files are reused only when checksum and size match. To change instance type, first disable compute and apply, then change instance_type and spot_max_price, enable compute and apply. Keep the same AZ/subnet. One-time Spot does not automatically resume after interruption. v0.3 polls IMDSv2 for interruption notices, stops services and syncs EBS on a best-effort basis; use the [reliability and recovery runbook](docs/reliability.md) before reconciling and relaunching. An ordinary destroy is deliberately blocked by the model volume's prevent_destroy; for final cleanup, snapshot if needed, explicitly remove the guard and review the destroy plan. Remove unused snapshots too. Spot price maximum is not a total budget cap. Configure budget alerts. v0.2 adds a per-launch estimated compute allowance and guest-side timers (8-hour runtime and 30-minute inference-idle timeout by default). Read [deployment safety](docs/deployment-safety.md) before launch. Termination does not automatically modify Terraform desired state; disable compute and reconcile before any subsequent apply.
 
 ## Validation status
 
-v0.5 implementation candidate (includes unmerged v0.2–v0.4 changes). The 23 compatibility unit tests passed offline; actual model/Claude Code compatibility, network isolation and compaction still require live acceptance. AWS launch, shutdown behavior, GPU runtime, metrics, and Claude Code compatibility require live validation. Terraform provider lockfile is retained. No live security testing or deployment is included. Run `./ci-local.ps1` with Terraform >= 1.7, Python and Bash for offline validation (initial provider installation requires registry access).
+v0.6 implementation candidate (includes unmerged v0.2–v0.5 changes). The 23 evaluation and 23 compatibility regression tests passed offline; actual model/Claude Code compatibility, network isolation and compaction still require live acceptance. AWS launch, shutdown behavior, GPU runtime, metrics, and Claude Code compatibility require live validation. Terraform provider lockfile is retained. No live security testing or deployment is included. Run `./ci-local.ps1` with Terraform >= 1.7, Python and Bash for offline validation (initial provider installation requires registry access).
