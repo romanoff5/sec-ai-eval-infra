@@ -14,7 +14,7 @@ variable "aws_profile" {
 }
 variable "subnet_id" {
   type        = string
-  description = "Approved existing subnet in eu-north-1a with outbound connectivity."
+  description = "Approved existing subnet in the authorized AZ with outbound connectivity."
   validation {
     condition     = can(regex("^subnet-[a-f0-9]{8,17}$", var.subnet_id))
     error_message = "Specify the approved subnet ID."
@@ -183,5 +183,25 @@ variable "min_gpu_vram_mib" {
   validation {
     condition     = var.min_gpu_vram_mib >= 0 && var.min_gpu_vram_mib <= 1048576 && floor(var.min_gpu_vram_mib) == var.min_gpu_vram_mib
     error_message = "Specify an integer GPU memory requirement in MiB."
+  }
+}
+
+variable "authorized_az" {
+  type        = string
+  default     = "eu-north-1a"
+  description = "Explicitly approved Stockholm AZ; changing it does not authorize EBS replacement."
+  validation {
+    condition     = can(regex("^eu-north-1[a-z]$", var.authorized_az))
+    error_message = "Specify an approved eu-north-1 Availability Zone."
+  }
+}
+
+variable "instance_create_timeout_minutes" {
+  type        = number
+  default     = 5
+  description = "Provider create timeout; not an absolute billing or process deadline."
+  validation {
+    condition     = var.instance_create_timeout_minutes >= 2 && var.instance_create_timeout_minutes <= 30 && floor(var.instance_create_timeout_minutes) == var.instance_create_timeout_minutes
+    error_message = "Specify an integer instance creation timeout from 2 to 30 minutes."
   }
 }
