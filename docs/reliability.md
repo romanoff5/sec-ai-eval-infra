@@ -30,3 +30,14 @@ The attachment resource uses skip_destroy, so compute=false removes it from stat
 - Verify manual reconciliation with compute=false and that existing EBS is retained.
 
 Run ci-local.ps1 first (on Windows use Git Bash and PowerShell 7+). Unit tests use fake commands and do not touch IMDS, AWS, Docker or real disks. Live GPU, cloud shutdown and SSM behavior remain unverified.
+
+
+## Explicit AZ migration (manual, separately authorized)
+
+A model EBS volume is AZ-scoped. Changing subnet or authorized_az in an existing state is not a migration: preflight rejects a mismatched volume and Terraform prevent_destroy plus the reviewed-plan guard reject volume replacement. Do not remove these protections.
+
+1. Reconcile compute with the original configuration; confirm STORAGE_ONLY and record the original encrypted volume ID, state location, AZ and approved account. Back up the private state securely.
+2. Review alternative Spot quotes, quota, subnet/egress, IAM profile and expected storage/snapshot cost. Obtain separate approval for the new AZ and paid storage actions.
+3. Keep the old volume/state intact. Use a separate, isolated deployment state for the new AZ. For an empty cache, a fresh encrypted disk is sufficient. For a populated cache, take an encrypted EBS snapshot after the original is detached and available, then restore into the new AZ via an approved storage procedure; adoption/import of that restored volume requires a separate reviewed Terraform plan. No automatic snapshot, restore, state removal or import is implemented here.
+4. Verify the new plan, expected volume ID, encryption, AZ, no replacement of the old volume and model SHA256 after boot. Only launch compute after a new explicit START approval.
+5. Keep the original until the new deployment passes acceptance. Deleting the old volume or snapshots requires separate approval. Never force detach, disable prevent_destroy or reuse a stale plan merely to move zones.
