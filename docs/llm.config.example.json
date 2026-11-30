@@ -6,5 +6,7 @@
   "defaultModel": "qwen38-27b-q6k-64k",
   "amiId": "ami-REPLACE_WITH_REVIEWED_IMMUTABLE_ID",
   "localPort": 8080,
-  "routingEvidenceRef": ""
+  "routingEvidenceRef": "",
+  "autoCandidates": ["qwen38-27b-q6k-64k"],
+  "autoMinPlacementScore": 5
 }

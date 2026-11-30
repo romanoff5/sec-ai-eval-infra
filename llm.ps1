@@ -46,6 +46,9 @@ Daily workflow (from any directory):
 
 Other:
   llm.ps1 resume [-Model NAME]   Like start, but requires existing retained storage
+  -Model auto                    start/resume/preflight/plan: pick the cheapest eligible profile from
+                                 config autoCandidates (current Spot price <= profile max, placement
+                                 score >= autoMinPlacementScore, vCPUs within Spot quota)
   llm.ps1 preflight              Read-only AWS/model/cost checks for the selected model
   llm.ps1 plan -Compute on|off   Save and summarize a plan without applying it
   llm.ps1 wait                   Wait for inference readiness and runtime identity
@@ -71,6 +74,64 @@ function Get-Config {
     if (-not (Test-Path -LiteralPath $c.infraVarFile -PathType Leaf)) { Fail "infraVarFile not found: $($c.infraVarFile)" }
     if (-not $LocalPort) { $script:LocalPort = if ($c.localPort) { [int]$c.localPort } else { 8080 } }
     return $c
+}
+
+# Pure selection over operator-approved candidates (unit-tested offline). A row is eligible only
+# with a valid quote at or below its profile's max price, a known placement score at or above
+# the minimum, and vCPUs within the Spot quota. Cheapest wins; ties go to the higher score.
+function Select-AutoCandidate($Rows, [int]$MinScore) {
+    foreach ($r in $Rows) {
+        $r | Add-Member -NotePropertyName Reason -NotePropertyValue '' -Force
+        if ($null -eq $r.Price) { $r.Reason = 'no Spot quote' }
+        elseif ($r.Price -gt $r.MaxPrice) { $r.Reason = 'price above profile max' }
+        elseif ($null -eq $r.Score) { $r.Reason = 'placement score unavailable' }
+        elseif ($r.Score -lt $MinScore) { $r.Reason = "placement score below $MinScore" }
+        elseif ($r.VCpus -gt $r.QuotaVCpus) { $r.Reason = 'vCPUs exceed Spot quota' }
+        else { $r.Reason = 'eligible' }
+    }
+    return @($Rows | Where-Object Reason -eq 'eligible' | Sort-Object @{ Expression = 'Price' }, @{ Expression = 'Score'; Descending = $true }) | Select-Object -First 1
+}
+
+function Select-AutoModel($c) {
+    $names = @($c.autoCandidates | Where-Object { $_ })
+    if ($names.Count -eq 0) { Fail 'Config autoCandidates (approved model profile names) is required for -Model auto' }
+    $minScore = if ($c.autoMinPlacementScore) { [int]$c.autoMinPlacementScore } else { 5 }
+    $infra = Read-TfVars $c.infraVarFile
+    $az = if ($infra.ContainsKey('authorized_az')) { $infra['authorized_az'] } else { 'eu-north-1a' }
+    $aws = @('--region','eu-north-1','--profile',$c.profile,'--output','json','--no-cli-pager')
+    $identity = aws sts get-caller-identity @aws | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $identity.Account -ne $c.expectedAccountId) { Fail 'Cannot verify approved AWS account' }
+    $azId = ((aws ec2 describe-availability-zones --zone-names $az @aws | ConvertFrom-Json).AvailabilityZones | Select-Object -First 1).ZoneId
+    $quota = [int](aws service-quotas get-service-quota --service-code ec2 --quota-code L-3819A6DF @aws | ConvertFrom-Json).Quota.Value
+    $rows = foreach ($name in $names) {
+        $script:Model = $name
+        $m = Get-Content -LiteralPath (Get-ModelVarFile $c) -Raw | ConvertFrom-Json
+        [pscustomobject]@{ Profile = $name; Type = [string](Get-Setting $infra $m 'instance_type' 'g7.4xlarge')
+            MaxPrice = [double](Get-Setting $infra $m 'spot_max_price' 0.60); Price = $null; Score = $null; VCpus = 0; QuotaVCpus = $quota; Context = $m.context_size }
+    }
+    $script:Model = 'auto'
+    $types = @($rows.Type | Select-Object -Unique)
+    $vcpus = @{}; (aws ec2 describe-instance-types --instance-types $types @aws | ConvertFrom-Json).InstanceTypes | ForEach-Object { $vcpus[$_.InstanceType] = [int]$_.VCpuInfo.DefaultVCpus }
+    $now = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $history = (aws ec2 describe-spot-price-history --instance-types $types --availability-zone $az --product-descriptions Linux/UNIX --start-time $now @aws | ConvertFrom-Json).SpotPriceHistory
+    $scores = @{}
+    foreach ($t in $types) {
+        $PSNativeCommandUseErrorActionPreference = $false
+        $raw = aws ec2 get-spot-placement-scores --instance-types $t --target-capacity 1 --single-availability-zone --region-names eu-north-1 @aws 2>$null
+        if ($LASTEXITCODE -eq 0) { $s = ($raw | ConvertFrom-Json).SpotPlacementScores | Where-Object AvailabilityZoneId -eq $azId | Select-Object -First 1; if ($s) { $scores[$t] = [int]$s.Score } }
+    }
+    foreach ($r in $rows) {
+        $r.VCpus = $vcpus[$r.Type]
+        $q = $history | Where-Object InstanceType -eq $r.Type | Sort-Object { [datetimeoffset]$_.Timestamp } -Descending | Select-Object -First 1
+        if ($q) { $r.Price = [double]::Parse($q.SpotPrice, [Globalization.CultureInfo]::InvariantCulture) }
+        if ($scores.ContainsKey($r.Type)) { $r.Score = $scores[$r.Type] }
+    }
+    $pick = Select-AutoCandidate $rows $minScore
+    $rows | Format-Table Profile, Type, Context, Price, MaxPrice, Score, VCpus, Reason -AutoSize | Out-Host
+    Write-Host "Placement score is AWS's 1-10 likelihood estimate for $az, not a capacity guarantee; Spot quota $quota vCPU."
+    if (-not $pick) { Fail 'No eligible candidate now. Nothing launched; retry later or review autoCandidates.' }
+    Write-Host "Selected: $($pick.Profile) ($($pick.Type), USD $($pick.Price)/h, score $($pick.Score)). It is not replaced by another candidate if the launch fails." -ForegroundColor Green
+    return $pick.Profile
 }
 
 function Get-ModelVarFile($c) {
@@ -364,11 +425,13 @@ function Invoke-Diagnostics($c) {
     if ($Remote) {
         if ($s -ne 'SSM_READY') { Fail 'Remote diagnostics need SSM_READY' }
         Write-Step 'Guest diagnostics via SSM Run Command (read-only commands; requires ssm:SendCommand)'
-        $cmds = @('systemctl --no-pager --lines=0 status local-llm-prepare local-llm local-llm-watchdog.timer local-llm-deadline.timer || true',
-            'journalctl --no-pager -o short-iso -n 60 -u local-llm-prepare -u local-llm -t local-llm || true',
-            'nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv || true',
-            'df -h /models; ls -la /models | head -20',
-            'cat /var/lib/local-llm/deadline; date +%s')
+        # Output is filtered to ASCII on the guest: AWS CLI v2 on Windows truncated the JSON
+        # when systemctl printed non-ASCII status glyphs (live, 2026-11-30).
+        $cmds = @('systemctl --no-pager --lines=0 status local-llm-prepare local-llm local-llm-watchdog.timer local-llm-deadline.timer',
+            'journalctl --no-pager -o short-iso -n 60 -u local-llm-prepare -u local-llm -t local-llm',
+            'nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv',
+            'df -h /models; ls -la /models | head -20; free -m',
+            'cat /var/lib/local-llm/deadline; date +%s') | ForEach-Object { "{ $_ ; } 2>&1 | LC_ALL=C tr -cd '\11\12\40-\176' || true" }
         $paramJson = @{ commands = $cmds } | ConvertTo-Json -Compress
         $paramFile = Join-Path ([IO.Path]::GetTempPath()) ("llm-diag-" + [guid]::NewGuid().ToString('N') + '.json')
         Set-Content -LiteralPath $paramFile -Value $paramJson -Encoding utf8
@@ -391,6 +454,13 @@ function Invoke-Diagnostics($c) {
 
 if ($Command -eq 'help') { Show-Help; exit 0 }
 $cfg = Get-Config
+if ($Model -eq 'auto') {
+    # Read-only selection among operator-approved profiles; the selected profile then goes through
+    # the unchanged preflight, reviewed plan and typed START. No fallback to another candidate.
+    if ($Command -notin @('start','resume','preflight','plan')) { Fail '-Model auto applies only to start, resume, preflight and plan' }
+    Write-Step 'automatic candidate selection (read-only)'
+    $Model = Select-AutoModel $cfg
+}
 switch ($Command) {
     'status'      { $s = Invoke-Status $cfg; exit $(if ($s -in @('SSM_READY','STORAGE_ONLY','NO_STATE')) { 0 } elseif ($s -eq 'WAIT') { 2 } else { 1 }) }
     'preflight'   { exit (Invoke-Preflight $cfg (Get-ModelVarFile $cfg)) }

@@ -43,6 +43,10 @@ class PreflightTests(unittest.TestCase):
         # The stop/start plan review must treat the template as compute, not as unexpected deletion.
         self.assertIn("'aws_launch_template'", (ROOT / "llm.ps1").read_text(encoding="utf-8"))
 
+    def test_remote_diagnostics_output_is_ascii_filtered(self):
+        llm = (ROOT / "llm.ps1").read_text(encoding="utf-8")
+        self.assertIn("LC_ALL=C tr -cd '\\11\\12\\40-\\176'", llm)
+
     def test_dry_run_classifier(self):
         pwsh = shutil.which("pwsh")
         if not pwsh:
