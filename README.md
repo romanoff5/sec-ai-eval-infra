@@ -110,6 +110,17 @@ Start-Process private/dashboard-01.html
 
 Python 3.9+; no inference, AWS calls or web server. The importer validates the current bundled dataset, reconstructs metrics and separates comparison cohorts; incomplete results require explicit opt-in. See [Observability and Reporting](docs/observability-reporting.md) for recovery, latency, cost and interpretation limitations.
 
+## Release candidate and validation gates (v1.0)
+
+This is a release candidate, not a validated GA release. Review the [threat model](docs/threat-model.md) and [release validation runbook](docs/release-validation.md). Local CI now uses an isolated archive of the exact committed source, excludes private working-tree configuration/state, and creates commit-bound evidence only after every check passes. Python 3.9+, Terraform 1.7+, PowerShell 7+, Git and Bash are required.
+
+~~~powershell
+.\ci-local.ps1
+python release_gate.py --ci private/ci-REPLACE.json
+~~~
+
+Live acceptance remains mandatory for release review. Use docs/acceptance.example.json as the private checklist template. No automatic release, deployment or live test is triggered by the gate.
+
 ## Validation status
 
-v0.7 implementation candidate (includes unmerged v0.2–v0.6 changes). The 19 reporting, 23 evaluation and 23 compatibility tests passed offline (65 total); actual model/Claude Code compatibility, network isolation and compaction still require live acceptance. AWS launch, shutdown behavior, GPU runtime, metrics, and Claude Code compatibility require live validation. Terraform provider lockfile is retained. No live security testing or deployment is included. Run `./ci-local.ps1` with Terraform >= 1.7, Python and Bash for offline validation (initial provider installation requires registry access).
+v1.0 release candidate (includes unmerged v0.2–v0.7 changes). Nine release-gate unit tests passed locally. Earlier test reports are historical and do not establish validation of the current commit; actual model/Claude Code compatibility, network isolation and compaction still require live acceptance. AWS launch, shutdown behavior, GPU runtime, metrics, and Claude Code compatibility require live validation. Terraform provider lockfile is retained. No live security testing or deployment is included. Run `./ci-local.ps1` with Terraform >= 1.7, Python and Bash for offline validation (initial provider installation requires registry access).
