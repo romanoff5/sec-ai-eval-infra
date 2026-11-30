@@ -35,6 +35,7 @@ def validate(m):
     repo = match(m, "repo", r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
     require(all(x not in (".", "..") for x in repo.split("/")), "Invalid repository path")
     match(m, "revision", r"[a-fA-F0-9]{40}")
+    require(len(repo) <= 240, "Repository path exceeds supported URL budget")
     match(m, "sha256", r"[a-fA-F0-9]{64}")
     match(m, "filename", r"[A-Za-z0-9][A-Za-z0-9._-]{1,149}[.]gguf")
     require(not re.search(r"-\d{5}-of-\d{5}[.]gguf$", m["filename"]), "Split GGUF unsupported")
