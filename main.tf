@@ -164,6 +164,6 @@ output "model_artifact_sha256" {
   value = var.compute_enabled ? lower(var.model_sha256) : null
 }
 output "expected_account_id" {
-  value = var.expected_account_id
+  value     = var.expected_account_id
   sensitive = true
 }
