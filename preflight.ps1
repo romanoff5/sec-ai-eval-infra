@@ -2,8 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$Profile,
     [Parameter(Mandatory)][ValidatePattern('^[0-9]{12}$')][string]$ExpectedAccountId,
-    [Parameter(Mandatory)][string]$SubnetId,
-    [Parameter(Mandatory)][string]$InstanceProfile,
+    [Parameter(Mandatory)][ValidatePattern('^subnet-[a-f0-9]{8,17}$')][string]$SubnetId,
+    [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9_+=,.@-]{1,128}$')][string]$InstanceProfile,
     [Parameter(Mandatory)][ValidatePattern('^ami-[a-f0-9]{8,17}$')][string]$AmiId,
     [Parameter(Mandatory)][ValidatePattern('^https://huggingface\.co/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/resolve/[a-fA-F0-9]{40}/[A-Za-z0-9._/-]+[.]gguf$')][string]$ModelUrl,
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ModelSha256,
@@ -21,6 +21,7 @@ param(
     [string]$ReportPath
 )
 $ErrorActionPreference = 'Stop'
+if ($ExpectedAccountId -eq '000000000000' -or $InstanceProfile -eq 'REPLACE' -or $ModelUrl.Length -gt 512 -or $ModelUrl -match '(^|/)[.]{1,2}(/|$)') { throw 'Placeholder or unsupported configuration input' }
 $checks = [System.Collections.Generic.List[object]]::new()
 function Add-Check([string]$Name,[string]$Status,[string]$Detail) {
     $checks.Add([pscustomobject]@{name=$Name; status=$Status; detail=$Detail})
