@@ -1,3 +1,4 @@
+#Requires -Version 7.0
 # PowerShell 7+. Run in a separate terminal while the approved SSM tunnel is active.
 [CmdletBinding()]
 param(
