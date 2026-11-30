@@ -21,3 +21,9 @@ credentials*
 
 __pycache__/
 *.pyc
+
+# Local evaluation database and sidecars (also keep all reports in private/)
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
