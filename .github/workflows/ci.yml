@@ -100,11 +100,16 @@ jobs:
           grep -qE "^Success! ${expected} passed, 0 failed\.$" "$RUNNER_TEMP/tf-test.log"
 
   python:
-    name: Python and Bash regression tests
+    name: Python and Bash regression tests (${{ matrix.python }})
     needs: scope
     if: needs.scope.outputs.python == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.14 changed json recursion behavior; keep both supported runtimes covered.
+        python: ["3.13", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -112,6 +117,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
+      - name: Confirm interpreter matches the matrix
+        env:
+          EXPECTED: ${{ matrix.python }}
+        run: python -c "import os, sys; v = '%d.%d' % sys.version_info[:2]; print(v); sys.exit(v != os.environ['EXPECTED'])"
       - name: Offline Python suite (includes Bash syntax and mocked guest handlers)
         run: python -m unittest discover -s tests -p 'test_*.py' -v
 
