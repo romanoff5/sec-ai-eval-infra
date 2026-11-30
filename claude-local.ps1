@@ -23,6 +23,9 @@ param(
 $ErrorActionPreference = 'Stop'
 if (@($VerifyOnly, $SyntheticSmoke, $RoutingEvidence | Where-Object { $_ }).Count -gt 1) { throw 'Choose one of VerifyOnly, SyntheticSmoke or RoutingEvidence.' }
 if ($EnforceOutboundBlock -and -not $RoutingEvidence) { throw '-EnforceOutboundBlock applies only to -RoutingEvidence.' }
+if ($EnforceOutboundBlock -and -not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw '-EnforceOutboundBlock needs an elevated PowerShell (Run as administrator) to add the temporary firewall rule.'
+}
 # RoutingEvidence is the step that produces the routing evidence; it sends no tools and one fixed prompt.
 if (-not $VerifyOnly -and -not $RoutingEvidence -and (-not $ApprovedLocalRouting -or -not $NetworkIsolationVerified)) {
     throw 'Interactive/CLI smoke launch requires approved routing and independently verified outbound isolation. Read docs/claude-compatibility.md.'

@@ -94,6 +94,8 @@ $v = Get-RoutingVerdict @('127.0.0.1|8080','160.79.104.10|443') 8080 $true 12; $
         self.assertIn("@('--model', $alias, '--print', '--tools', '', '--max-turns', '1', 'Return exactly the word READY.')", local)
         self.assertIn("finally {\n        if ($rule) { Remove-NetFirewallRule -Name $rule", local)
         self.assertIn("-not $RoutingEvidence -and (-not $ApprovedLocalRouting -or -not $NetworkIsolationVerified)", local)
+        self.assertIn("-EnforceOutboundBlock needs an elevated PowerShell", local)
+        self.assertLess(local.index("needs an elevated PowerShell"), local.index("python @checkArgs"))
         self.assertIn("routingEvidenceRef report is not a PASS", llm)
         self.assertIn("Run llm.ps1 routing-check again.", llm)
 
