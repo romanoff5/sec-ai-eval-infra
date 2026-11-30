@@ -77,15 +77,28 @@ locals {
   bootstrap_base64 = base64encode(local.bootstrap)
   bootstrap_bytes  = floor(length(local.bootstrap_base64) * 3 / 4) - (endswith(local.bootstrap_base64, "==") ? 2 : endswith(local.bootstrap_base64, "=") ? 1 : 0)
 }
-resource "aws_instance" "llm" {
+# Guest poweroff must terminate (RunInstances default is stop). Setting
+# instance_initiated_shutdown_behavior on aws_instance makes provider 6.74 call
+# ModifyInstanceAttribute right after RunInstances, which EC2 rejects for Spot
+# (UnsupportedOperation) and leaves a running, tainted, unattached instance. The
+# launch template passes it in RunInstances only; the postcondition verifies it.
+resource "aws_launch_template" "llm" {
   count                                = var.compute_enabled ? 1 : 0
-  ami                                  = var.ami_id
-  instance_type                        = var.instance_type
-  subnet_id                            = var.subnet_id
-  associate_public_ip_address          = var.associate_public_ip
-  vpc_security_group_ids               = [aws_security_group.llm.id]
-  iam_instance_profile                 = var.ssm_instance_profile
+  name_prefix                          = "sec-ai-eval-"
   instance_initiated_shutdown_behavior = "terminate"
+}
+resource "aws_instance" "llm" {
+  count                       = var.compute_enabled ? 1 : 0
+  ami                         = var.ami_id
+  instance_type               = var.instance_type
+  subnet_id                   = var.subnet_id
+  associate_public_ip_address = var.associate_public_ip
+  vpc_security_group_ids      = [aws_security_group.llm.id]
+  iam_instance_profile        = var.ssm_instance_profile
+  launch_template {
+    id      = aws_launch_template.llm[0].id
+    version = aws_launch_template.llm[0].latest_version
+  }
   timeouts {
     create = "${var.instance_create_timeout_minutes}m"
   }
@@ -143,6 +156,10 @@ resource "aws_instance" "llm" {
     precondition {
       condition     = var.idle_timeout_minutes == 0 || var.connected_idle_timeout_minutes >= var.idle_timeout_minutes
       error_message = "connected_idle_timeout_minutes must be at least idle_timeout_minutes."
+    }
+    postcondition {
+      condition     = self.instance_initiated_shutdown_behavior == "terminate"
+      error_message = "Launched instance does not terminate on guest poweroff; run llm.ps1 stop immediately."
     }
   }
 }
