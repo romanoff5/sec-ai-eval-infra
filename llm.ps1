@@ -364,11 +364,13 @@ function Invoke-Diagnostics($c) {
     if ($Remote) {
         if ($s -ne 'SSM_READY') { Fail 'Remote diagnostics need SSM_READY' }
         Write-Step 'Guest diagnostics via SSM Run Command (read-only commands; requires ssm:SendCommand)'
-        $cmds = @('systemctl --no-pager --lines=0 status local-llm-prepare local-llm local-llm-watchdog.timer local-llm-deadline.timer || true',
-            'journalctl --no-pager -o short-iso -n 60 -u local-llm-prepare -u local-llm -t local-llm || true',
-            'nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv || true',
-            'df -h /models; ls -la /models | head -20',
-            'cat /var/lib/local-llm/deadline; date +%s')
+        # Output is filtered to ASCII on the guest: AWS CLI v2 on Windows truncated the JSON
+        # when systemctl printed non-ASCII status glyphs (live, 2026-11-30).
+        $cmds = @('systemctl --no-pager --lines=0 status local-llm-prepare local-llm local-llm-watchdog.timer local-llm-deadline.timer',
+            'journalctl --no-pager -o short-iso -n 60 -u local-llm-prepare -u local-llm -t local-llm',
+            'nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv',
+            'df -h /models; ls -la /models | head -20; free -m',
+            'cat /var/lib/local-llm/deadline; date +%s') | ForEach-Object { "{ $_ ; } 2>&1 | LC_ALL=C tr -cd '\11\12\40-\176' || true" }
         $paramJson = @{ commands = $cmds } | ConvertTo-Json -Compress
         $paramFile = Join-Path ([IO.Path]::GetTempPath()) ("llm-diag-" + [guid]::NewGuid().ToString('N') + '.json')
         Set-Content -LiteralPath $paramFile -Value $paramJson -Encoding utf8
