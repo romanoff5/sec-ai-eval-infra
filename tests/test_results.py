@@ -1,6 +1,8 @@
 """Offline SQLite and reporting tests using real v0.6 journal output."""
 import copy
 import json
+import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,7 +10,7 @@ from unittest.mock import patch
 
 import evaluate
 import results
-from evaluation.journal import parse_journal
+from evaluation.journal import latency_summary, parse_journal
 from evaluation.reporting import comparison_rows, dashboard
 from evaluation.runner import build_plan
 from evaluation.scoring import load_dataset
@@ -50,7 +52,7 @@ class ResultsTests(unittest.TestCase):
         self.assertEqual(s["computed"]["observed_usage"]["output_tokens"], 30)
 
     def test_import_idempotent(self):
-        with open_db(self.db) as c:
+        with closing(open_db(self.db)) as c:
             s = self.snapshot()
             self.assertEqual(import_snapshot(c, s), "imported")
             self.assertEqual(import_snapshot(c, s), "unchanged")
@@ -70,7 +72,7 @@ class ResultsTests(unittest.TestCase):
         self.journal.write_bytes(prefix + b'{"type":')
         s = self.snapshot(True)
         self.assertEqual(s["prefix"], prefix)
-        with open_db(self.db) as c:
+        with closing(open_db(self.db)) as c:
             self.assertEqual(import_snapshot(c, s), "imported")
             self.journal.write_bytes(self.raw)
             self.assertEqual(import_snapshot(c, self.snapshot()), "extended")
@@ -78,7 +80,7 @@ class ResultsTests(unittest.TestCase):
             self.assertEqual(len(trials(c, s["header"]["run_id"])), 1)
 
     def test_modified_run_rejected(self):
-        with open_db(self.db) as c:
+        with closing(open_db(self.db)) as c:
             import_snapshot(c, self.snapshot())
             altered = copy.deepcopy(self.records)
             altered[0]["artifact_sha256"] = "c" * 64
@@ -114,7 +116,7 @@ class ResultsTests(unittest.TestCase):
         self.records[0]["raw_prompt"] = "PRIVATE_SENTINEL"
         self.records[1]["raw_response"] = "PRIVATE_SENTINEL"
         self.write(self.records)
-        with open_db(self.db) as c:
+        with closing(open_db(self.db)) as c:
             import_snapshot(c, self.snapshot())
             row = runs(c)[0]
             self.assertNotIn("PRIVATE_SENTINEL", json.dumps(row))
@@ -133,7 +135,7 @@ class ResultsTests(unittest.TestCase):
         self.assertEqual(self.snapshot()["cohort_sha256"], original)
 
     def test_readonly_report_and_dashboard(self):
-        with open_db(self.db) as c:
+        with closing(open_db(self.db)) as c:
             import_snapshot(c, self.snapshot())
         c = open_db(self.db, readonly=True)
         self.addCleanup(c.close)
@@ -149,7 +151,7 @@ class ResultsTests(unittest.TestCase):
 
     def test_partial_not_eligible(self):
         self.write(self.records[:2])
-        with open_db(self.db) as c:
+        with closing(open_db(self.db)) as c:
             import_snapshot(c, self.snapshot(True))
             r = comparison_rows(runs(c))[0]
             self.assertFalse(r["eligible_for_complete_comparison"])
@@ -157,7 +159,7 @@ class ResultsTests(unittest.TestCase):
             self.assertIsNone(r["estimated_compute_usd_per_pass"])
 
     def test_html_escapes(self):
-        with open_db(self.db) as c:
+        with closing(open_db(self.db)) as c:
             import_snapshot(c, self.snapshot())
             row = runs(c)[0]
             row["header"]["instance_type_declared"] = "<script>alert(1)</script>"
@@ -176,6 +178,20 @@ class ResultsTests(unittest.TestCase):
             self.assertEqual(results.main(["--db", str(self.db), "dashboard", "--out",
                                           str(self.root / "outside.html")]), 1)
             self.assertFalse((self.root / "outside.html").exists())
+
+    def test_latency_nearest_rank_and_missing(self):
+        self.assertEqual(latency_summary([4, 1, 3, 2])["p50_seconds"], 2)
+        self.assertEqual(latency_summary([4, 1, 3, 2])["p95_seconds"], 4)
+        self.assertIsNone(latency_summary([])["p95_seconds"])
+        latency = self.snapshot()["computed"]["latency"]
+        self.assertEqual(latency["generation_requests_with_usage"]["samples"], 1)
+
+    def test_foreign_database_rejected(self):
+        with closing(sqlite3.connect(self.db)) as c:
+            c.execute("PRAGMA user_version=1")
+            c.commit()
+        with self.assertRaises(ValueError):
+            open_db(self.db)
 
     def test_readonly_missing_db_no_creation(self):
         with patch.object(results, "ROOT", self.root):
