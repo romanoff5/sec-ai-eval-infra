@@ -49,6 +49,8 @@ function Get-DryRunVerdict([string]$Output) {
 }
 # Select the newest observed price for each pool; do not treat an offering as capacity.
 function Get-SpotPriceVerdict($History, [string]$Type, [string]$Az, [decimal]$Limit) {
+    # A double limit binds as e.g. 1.19999... on PowerShell 7.7; Spot prices have 6 decimals.
+    $Limit = [decimal]::Round($Limit, 6)
     $row = $History | Where-Object { $_.InstanceType -eq $Type -and $_.AvailabilityZone -eq $Az } |
         Sort-Object { [datetimeoffset]$_.Timestamp } -Descending | Select-Object -First 1
     $price = [decimal]0
