@@ -1,3 +1,4 @@
+#Requires -Version 7.0
 # PowerShell 7+. Unified operator interface for the local agent -> SSM -> AWS GPU workflow.
 # Wraps the existing lifecycle scripts; adds no new AWS permissions and never retries a paid apply.
 [CmdletBinding(PositionalBinding = $false)]

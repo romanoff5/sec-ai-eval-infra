@@ -80,19 +80,30 @@ $v = Get-RoutingVerdict @('127.0.0.1|8080','160.79.104.10|443') 8080 $true 12; $
 (Get-RoutingVerdict @() 8080 $true 12).Reasons -join ';'
 (Get-RoutingVerdict @('127.0.0.1|8080') 8080 $false 12).Reasons -join ';'
 (Get-RoutingVerdict @('127.0.0.1|8080') 8080 $true 0).Reasons -join ';'
+(Get-RoutingVerdict @('127.0.0.1|8080') 8080 $false 100 $true).Reasons -join ';'
 """
         self.assertEqual(self.run_ps(script), [
             "PASS", "PASS", "FAIL", "160.79.104.10|443",
             "non-tunnel connection observed;no tunnel connection observed",
             "no tunnel connection observed",
             "synthetic reply mismatch",
-            "self-hosted server processed no prompt tokens"])
+            "self-hosted server processed no prompt tokens",
+            "Claude CLI timed out;synthetic reply mismatch"])
 
     def test_routing_capture_is_tool_less_and_cleans_up(self):
         local = (ROOT / "claude-local.ps1").read_text(encoding="utf-8")
         llm = (ROOT / "llm.ps1").read_text(encoding="utf-8")
-        self.assertIn("@('--model', $alias, '--print', '--tools', '', '--max-turns', '1', 'Return exactly the word READY.')", local)
+        self.assertIn("@('--bare', '--model', $alias, '--print', '--tools', '', '--max-turns', '1', '--debug-file', $debugLog, 'Return exactly the word READY.')", local)
+        # Claude Code clamps auto-compaction to >= 100k tokens; smaller contexts must be refused.
+        self.assertIn("& claude --bare --model $alias @ClaudeArgs", local)
+        self.assertIn("& claude --bare --model $alias --print", local)
+        self.assertIn("ANTHROPIC_API_KEY = 'local-session'", local)
+        self.assertIn("$minCompact = 100000", local)
+        self.assertIn("if ([int]$context -lt $minCompact + $maxOutput) {", local)
+        self.assertLess(local.index("$minCompact + $maxOutput"), local.index("CLAUDE_CODE_AUTO_COMPACT_WINDOW = $compactWindow"))
         self.assertIn("finally {\n        if ($rule) { Remove-NetFirewallRule -Name $rule", local)
+        self.assertNotIn("throw 'Claude CLI timed out", local)
+        self.assertIn("connection_attempts = @($attempts)", local)
         self.assertIn("-not $RoutingEvidence -and (-not $ApprovedLocalRouting -or -not $NetworkIsolationVerified)", local)
         self.assertIn("-EnforceOutboundBlock needs an elevated PowerShell", local)
         self.assertLess(local.index("needs an elevated PowerShell"), local.index("python @checkArgs"))

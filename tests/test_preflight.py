@@ -47,6 +47,13 @@ class PreflightTests(unittest.TestCase):
         llm = (ROOT / "llm.ps1").read_text(encoding="utf-8")
         self.assertIn("LC_ALL=C tr -cd '\\11\\12\\40-\\176'", llm)
 
+    def test_operator_scripts_require_powershell_7(self):
+        # Windows PowerShell 5.1 (the default "Run as administrator" shell) lacks Start-ThreadJob,
+        # ProcessStartInfo.ArgumentList and -NoProxy; fail at parse time with a clear message.
+        for name in ['llm.ps1', 'claude-local.ps1', 'connect.ps1', 'wait-ready.ps1', 'status.ps1', 'preflight.ps1', 'watch-spot-quota.ps1', 'ci-local.ps1']:
+            first = (ROOT / name).read_text(encoding="utf-8").splitlines()[0]
+            self.assertEqual(first, "#Requires -Version 7.0", name)
+
     def test_dry_run_classifier(self):
         pwsh = shutil.which("pwsh")
         if not pwsh:

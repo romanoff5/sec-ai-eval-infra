@@ -46,6 +46,17 @@ Pinned image `ghcr.io/ggml-org/llama.cpp@sha256:266c27c0...` is build b12855 (re
 
 The request field `thinking` is not read by this endpoint. Set `reasoning = "off"` in the model profile: llama-server then runs with `--reasoning off` (`enable_thinking=false`, verified in `common/arg.cpp` at 9a278b0). With that setting all synthetic checks passed live, including `streaming` and `multiple_tools`, without any proxy. The server reasoning mode is part of the cached compatibility evidence. Re-enable reasoning only with a llama.cpp build that fixes both defects and after the full suite passes.
 
+## Claude Code runs in --bare mode (live findings, 2026-12-01)
+
+`claude-local.ps1` starts Claude Code 2.1.311 with `--bare` for the interactive session, the synthetic smoke test and routing evidence. Without it, a captured request to the self-hosted model contained:
+
+- a `role: "system"` message after the user message, injected by a user-level plugin `SessionStart` hook. The Qwen chat template rejects it ("System message must be at the beginning", HTTP 500) and Claude Code retried until it timed out;
+- user-level context unrelated to the assessment: global CLAUDE.md instructions, plugin hook output, and the auto-mode environment description of a different repository (including its sensitive file paths), plus device and session identifiers.
+
+`--bare` skips hooks from settings and plugins, LSP, plugin sync, attribution, auto-memory, background prefetches, keychain and OAuth reads, and CLAUDE.md auto-discovery. Authentication is only `ANTHROPIC_API_KEY`, which is set to the placeholder `local-session` (llama-server runs without `--api-key`). No Claude account credentials are read in this mode. Pass assessment scope instructions explicitly, for example `llm.ps1 claude -- --append-system-prompt "..."`.
+
+Claude Code also clamps `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to at least 100k tokens, so `claude-local.ps1` refuses server contexts below 100k plus the maximum output (use the 131072 profiles).
+
 ## Routing evidence (llm.ps1 routing-check)
 
 `llm.ps1 claude` requires `routingEvidenceRef`. `llm.ps1 routing-check` produces local evidence for it:

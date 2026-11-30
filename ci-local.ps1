@@ -1,3 +1,4 @@
+#Requires -Version 7.0
 # PowerShell 7+: isolated committed-tree checks only; no AWS deployment.
 [CmdletBinding()]
 param()
