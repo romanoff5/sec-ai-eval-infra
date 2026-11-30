@@ -20,5 +20,5 @@ try {
         if ($errors.Count -gt 0) { throw "PowerShell parse errors in $($script.Name): $errors" }
     }
     python -m unittest discover -s tests -p 'test_*.py' -v
-    if ($LASTEXITCODE -ne 0) { throw 'Offline bootstrap checks failed' }
+    if ($LASTEXITCODE -ne 0) { throw 'Offline Python tests failed' }
 } finally { Pop-Location }
