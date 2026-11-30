@@ -7,6 +7,8 @@ import unittest
 
 from model_manager import GIB, MIB, estimate, kv_bytes, main, terraform_vars, validate
 
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
 
 def manifest():
     return {
@@ -52,6 +54,20 @@ class ModelTests(unittest.TestCase):
         r = estimate(m, {"quantization": "Q6_K", "context_size": 65536, "gpu_layers": "auto"}, 61440, 31744, 200)
         self.assertEqual(r["status"], "FULL_GPU_ESTIMATE")
         self.assertEqual(r["kv_bytes"], 34816 * 65536 + 512 * MIB)
+
+    def test_balanced_128k_profile_boundary_on_32gib_gpu(self):
+        # CyberLite Q6_K (22431000832 bytes, hybrid KV) at 128K: 28882 MiB full-GPU estimate.
+        profiles = json.loads((ROOT / "models" / "registry.json").read_text(encoding="utf-8"))["profiles"]
+        p = profiles["balanced-128k"]
+        self.assertEqual((p["quantization"], p["context_size"]), ("Q6_K", 131072))
+        m = manifest()
+        m["quantization"] = "Q6_K"
+        m["size_bytes"] = 22431000832
+        m["max_context"] = 262144
+        m["kv"] = {"kind": "manual", "bytes_per_token": 34816, "fixed_bytes": 512 * MIB}
+        r = estimate(m, p, 32768, 28882, 200)
+        self.assertEqual((r["status"], r["min_gpu_vram_mib"]), ("FULL_GPU_ESTIMATE", 28882))
+        self.assertNotEqual(estimate(m, p, 32768, 28881, 200)["status"], "FULL_GPU_ESTIMATE")
 
     def test_full_gpu(self):
         r = estimate(manifest(), PROFILE, 65536, 49152, 200)

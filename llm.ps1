@@ -193,9 +193,9 @@ function New-ReviewedPlan($c, [string]$ModelFile, [bool]$ComputeOn) {
         Write-Host ("  {0,-16} {1}" -f $acts, $rc.address)
         if ($rc.type -eq 'aws_ebs_volume' -and $rc.change.actions -contains 'delete') { $problems.Add("model volume would be deleted/replaced: $($rc.address)") }
         if ($rc.type -eq 'aws_ebs_volume' -and $rc.change.actions -contains 'update') { $problems.Add("model volume would be modified: $($rc.address)") }
-        if ($ComputeOn -and $rc.change.actions -contains 'delete' -and $rc.type -notin @('aws_instance','aws_volume_attachment')) { $problems.Add("unexpected deletion: $($rc.address)") }
+        if ($ComputeOn -and $rc.change.actions -contains 'delete' -and $rc.type -notin @('aws_instance','aws_volume_attachment','aws_launch_template')) { $problems.Add("unexpected deletion: $($rc.address)") }
         if (-not $ComputeOn -and $rc.change.actions -contains 'create') { $problems.Add("stop plan would create: $($rc.address)") }
-        if (-not $ComputeOn -and $rc.change.actions -contains 'delete' -and $rc.type -notin @('aws_instance','aws_volume_attachment')) { $problems.Add("stop plan would delete: $($rc.address)") }
+        if (-not $ComputeOn -and $rc.change.actions -contains 'delete' -and $rc.type -notin @('aws_instance','aws_volume_attachment','aws_launch_template')) { $problems.Add("stop plan would delete: $($rc.address)") }
     }
     if ($changes.Count -eq 0) { Write-Host '  (no changes)' }
     if ($problems.Count -gt 0) {

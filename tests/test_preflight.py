@@ -30,6 +30,19 @@ class PreflightTests(unittest.TestCase):
         self.assertIsNotNone(retries, "provider max_retries must be explicit")
         self.assertTrue(1 <= int(retries.group(1)) <= 5)
 
+    def test_spot_shutdown_behavior_only_via_launch_template(self):
+        # Provider 6.74 follows RunInstances with ModifyInstanceAttribute when the instance
+        # sets this argument; EC2 rejects that for Spot and leaves a tainted running instance.
+        main = (ROOT / "main.tf").read_text(encoding="utf-8")
+        instance = re.search(r'resource "aws_instance" "llm" \{(.*?)\n\}', main, re.S).group(1)
+        self.assertNotRegex(instance, r"(?m)^\s*instance_initiated_shutdown_behavior\s*=")
+        self.assertIn("aws_launch_template.llm[0].id", instance)
+        self.assertIn('self.instance_initiated_shutdown_behavior == "terminate"', instance)
+        template = re.search(r'resource "aws_launch_template" "llm" \{(.*?)\n\}', main, re.S).group(1)
+        self.assertRegex(template, r'instance_initiated_shutdown_behavior\s*=\s*"terminate"')
+        # The stop/start plan review must treat the template as compute, not as unexpected deletion.
+        self.assertIn("'aws_launch_template'", (ROOT / "llm.ps1").read_text(encoding="utf-8"))
+
     def test_dry_run_classifier(self):
         pwsh = shutil.which("pwsh")
         if not pwsh:

@@ -25,7 +25,7 @@ variables {
 run "storage_only" {
   command = plan
   assert {
-    condition     = length(aws_instance.llm) == 0 && length(aws_volume_attachment.models) == 0
+    condition     = length(aws_instance.llm) == 0 && length(aws_volume_attachment.models) == 0 && length(aws_launch_template.llm) == 0
     error_message = "Compute-disabled plan must not launch or attach compute."
   }
 }
@@ -36,7 +36,7 @@ run "pinned_compute" {
     compute_enabled = true
   }
   assert {
-    condition     = length(aws_instance.llm) == 1 && aws_instance.llm[0].instance_initiated_shutdown_behavior == "terminate"
+    condition     = length(aws_instance.llm) == 1 && length(aws_launch_template.llm) == 1 && aws_launch_template.llm[0].instance_initiated_shutdown_behavior == "terminate"
     error_message = "Pinned compute must use terminate on guest poweroff."
   }
 }

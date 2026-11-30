@@ -2,6 +2,8 @@
 
 ## Unreleased — integration stabilization
 - Added: exact-pool Spot price gate and informational alternatives, explicit authorized AZ, retained EBS/AZ checks, existing SG dry-run parity, bounded provider create timeout and read-only launch failure diagnostics.
+- Added: `balanced-128k` runtime profile (Q6_K, 131072 tokens).
+- Fixed: Spot launch left a running, tainted, unattached instance: provider 6.74 follows RunInstances with ModifyInstanceAttribute for `instance_initiated_shutdown_behavior`, which EC2 rejects for Spot. The setting now comes from a per-launch `aws_launch_template` (RunInstances only), with a postcondition that the launched instance terminates on guest poweroff.
 - Fixed: provider `max_retries = 3` so a capacity-rejected Spot launch fails fast; the create timeout never bounded RunInstances retries (live launch retried InsufficientInstanceCapacity for over 30 minutes).
 - Security: require an actual AWS-managed SSM-only instance profile (no extra/inline policies); generic acknowledgement no longer overrides profile failures or missing price data.
 - Added: behavioral offline tests for pricing, profile policies, retained volume and AWS failure categories; manual AZ migration runbook.
