@@ -187,7 +187,7 @@ TimeoutStartSec=15min
 TimeoutStopSec=45s
 Restart=no
 ExecStartPre=-/usr/bin/docker rm -f local-llm
-ExecStart=/usr/bin/docker run --rm --name local-llm --gpus all --security-opt no-new-privileges --cap-drop ALL -p 127.0.0.1:8080:8080 -v /models:/models:ro ${image} -m /models/${model_filename} --alias local-model --host 0.0.0.0 --port 8080 --ctx-size ${context_size} --parallel 1 --n-gpu-layers ${gpu_layers} --metrics --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --jinja
+ExecStart=/usr/bin/docker run --rm --name local-llm --gpus all --security-opt no-new-privileges --cap-drop ALL -p 127.0.0.1:8080:8080 -v /models:/models:ro ${image} -m /models/${model_filename} --alias ${model_alias} --host 0.0.0.0 --port 8080 --ctx-size ${context_size} --parallel 1 --n-gpu-layers ${gpu_layers} --metrics --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --jinja
 ExecStartPost=/opt/local-llm/ready.sh
 ExecStop=-/usr/bin/docker stop -t 30 local-llm
 [Install]
