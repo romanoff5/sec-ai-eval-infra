@@ -1,5 +1,8 @@
 [CmdletBinding()]
-param([ValidateRange(1,1800)][int]$TimeoutSeconds = 900)
+param(
+    [ValidateRange(1,1800)][int]$TimeoutSeconds = 900,
+    [ValidateRange(1024,65535)][int]$LocalPort = 8080
+)
 # PowerShell 7+. Read-only readiness and model identity check.
 $ErrorActionPreference = 'Stop'
 function Get-StateOutput([string]$Name) {
@@ -16,12 +19,12 @@ while ($clock.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
     $ready = $false
     try {
         $remaining = [Math]::Max(1,[Math]::Ceiling($TimeoutSeconds - $clock.Elapsed.TotalSeconds))
-        $health = Invoke-RestMethod -Uri 'http://127.0.0.1:8080/health' -TimeoutSec ([Math]::Min(5,$remaining)) -NoProxy -MaximumRedirection 0
+        $health = Invoke-RestMethod -Uri "http://127.0.0.1:$LocalPort/health" -TimeoutSec ([Math]::Min(5,$remaining)) -NoProxy -MaximumRedirection 0
         $ready = $health.status -eq 'ok'
     } catch { }
     if ($ready) {
         # A healthy but wrong server is not ready for this deployment.
-        python (Join-Path $PSScriptRoot 'compatibility_check.py') --sha256 $sha --context $context --identity-only --timeout 5
+        python (Join-Path $PSScriptRoot 'compatibility_check.py') --sha256 $sha --context $context --identity-only --timeout 5 --port $LocalPort
         if ($LASTEXITCODE -ne 0) { throw 'Healthy endpoint did not pass runtime identity verification' }
         exit 0
     }

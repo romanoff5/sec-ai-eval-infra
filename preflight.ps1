@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^subnet-[a-f0-9]{8,17}$')][string]$SubnetId,
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9_+=,.@-]{1,128}$')][string]$InstanceProfile,
     [Parameter(Mandatory)][ValidatePattern('^ami-[a-f0-9]{8,17}$')][string]$AmiId,
-    [Parameter(Mandatory)][ValidatePattern('^https://huggingface\.co/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/resolve/[a-fA-F0-9]{40}/[A-Za-z0-9._/-]+[.]gguf$')][string]$ModelUrl,
+    [Parameter(Mandatory)][ValidatePattern('^https://huggingface\.co/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/resolve/[a-fA-F0-9]{40}/[A-Za-z0-9._-]+[.]gguf$')][string]$ModelUrl,
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ModelSha256,
     [Parameter(Mandatory)][ValidatePattern('^ghcr\.io/ggml-org/llama\.cpp@sha256:[a-f0-9]{64}$')][string]$Image,
     [ValidatePattern('^(g[0-9][a-z0-9]*|vt[0-9][a-z0-9]*)[.]')][string]$InstanceType = 'g7.4xlarge',
@@ -100,7 +100,18 @@ if (($checks | Where-Object name -eq 'account').status -eq 'PASS') {
     Test-Check profile {
         $p = (Invoke-AwsJson @('iam','get-instance-profile','--instance-profile-name',$InstanceProfile)).InstanceProfile
         if ($p.Roles.Count -eq 1) { Add-Check profile PASS 'Instance profile has one role' }
-        else { Add-Check profile FAIL 'Instance profile missing required role' }
+        else { Add-Check profile FAIL 'Instance profile missing required role'; return }
+        # The guest only needs SSM managed-instance access. Extra data-plane policies are
+        # reachable by any host process via IMDS and widen the blast radius of a compromise.
+        $role = $p.Roles[0].RoleName
+        $attached = @((Invoke-AwsJson @('iam','list-attached-role-policies','--role-name',$role)).AttachedPolicies | ForEach-Object { $_.PolicyName })
+        $inline = @((Invoke-AwsJson @('iam','list-role-policies','--role-name',$role)).PolicyNames)
+        $extra = @($attached | Where-Object { $_ -ne 'AmazonSSMManagedInstanceCore' }) + $inline
+        if ($attached -notcontains 'AmazonSSMManagedInstanceCore' -and $inline.Count -eq 0) {
+            Add-Check profile_least_privilege UNKNOWN 'AmazonSSMManagedInstanceCore not attached; verify an approved equivalent SSM policy'
+        } elseif ($extra.Count -gt 0) {
+            Add-Check profile_least_privilege UNKNOWN "Role has $($extra.Count) policies beyond SSM core; use a dedicated SSM-only profile or obtain explicit risk acceptance"
+        } else { Add-Check profile_least_privilege PASS 'Role limited to AmazonSSMManagedInstanceCore' }
     }
     Add-Check iam_permissions UNKNOWN 'Verify EC2 trust, SSM-only permissions, iam:PassRole, SCP and session restrictions with AWS administrator'
     Add-Check capacity UNKNOWN 'Spot availability and billing credits cannot be guaranteed by preflight'

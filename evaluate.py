@@ -69,6 +69,7 @@ def main(argv=None):
             sp.add_argument("--gpu-layers", required=True, help="Declared offload configuration")
             sp.add_argument("--max-tokens", type=bounded_int(64, 1024), default=384)
             sp.add_argument("--timeout", type=bounded_int(1, 600), default=120)
+            sp.add_argument("--port", type=bounded_int(1024, 65535), default=8080, help="Local loopback tunnel port")
             sp.add_argument("--max-seconds", type=bounded_int(1, 7200), default=900)
             sp.add_argument("--hourly-usd", type=hourly_rate)
             sp.add_argument("--report", type=Path, required=True)
@@ -109,7 +110,7 @@ def main(argv=None):
                 out.flush()
                 os.fsync(out.fileno())
             emit(header)
-            summary = run(LocalAPI(args.timeout), plan, args.sha256, args.context,
+            summary = run(LocalAPI(args.timeout, args.port), plan, args.sha256, args.context,
                           args.max_tokens, args.max_seconds, emit, args.hourly_usd)
         print(json.dumps(summary, indent=2, allow_nan=False))
         return 0 if summary["status"] == "complete" and summary["metrics"]["scored"] == len(plan) else 2

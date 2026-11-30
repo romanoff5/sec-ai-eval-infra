@@ -32,6 +32,27 @@ class ModelTests(unittest.TestCase):
         m["kv"] = {"kind": "manual", "bytes_per_token": 65536, "fixed_bytes": MIB}
         self.assertEqual(kv_bytes(validate(m), 2048), 2048 * 65536 + MIB)
 
+    def test_instance_type_binding(self):
+        m = manifest()
+        r = estimate(m, PROFILE, 65536, 49152, 200)
+        self.assertNotIn("instance_type", terraform_vars(m, r))
+        self.assertEqual(terraform_vars(m, r, instance_type="g7.4xlarge")["instance_type"], "g7.4xlarge")
+        for bad in ("p5.48xlarge", "g7", "g7.4xlarge\nx", "G7.4XLARGE"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                terraform_vars(m, r, instance_type=bad)
+
+    def test_hybrid_attention_manual_kv_fits_long_context(self):
+        # Hybrid linear/full-attention models only cache K/V for full-attention layers;
+        # a dense formula over all layers would overstate KV memory several-fold.
+        m = manifest()
+        m["quantization"] = "Q6_K"
+        m["size_bytes"] = 23860565728
+        m["max_context"] = 262144
+        m["kv"] = {"kind": "manual", "bytes_per_token": 16 * 4 * 2 * 8 * 34, "fixed_bytes": 512 * MIB}
+        r = estimate(m, {"quantization": "Q6_K", "context_size": 65536, "gpu_layers": "auto"}, 61440, 31744, 200)
+        self.assertEqual(r["status"], "FULL_GPU_ESTIMATE")
+        self.assertEqual(r["kv_bytes"], 34816 * 65536 + 512 * MIB)
+
     def test_full_gpu(self):
         r = estimate(manifest(), PROFILE, 65536, 49152, 200)
         self.assertEqual(r["status"], "FULL_GPU_ESTIMATE")

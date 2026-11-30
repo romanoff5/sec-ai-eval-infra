@@ -151,3 +151,32 @@ run "storage_wrong_az_rejected" {
   }
   expect_failures = [aws_ebs_volume.models]
 }
+
+run "compute_disable_never_detaches_running_guest" {
+  command = plan
+  variables {
+    compute_enabled = true
+  }
+  assert {
+    condition     = aws_volume_attachment.models[0].skip_destroy == true && aws_volume_attachment.models[0].force_detach != true
+    error_message = "Disabling compute must terminate the instance, not detach a mounted model volume."
+  }
+}
+
+run "connected_idle_cannot_undercut_idle_limit" {
+  command = plan
+  variables {
+    compute_enabled                = true
+    idle_timeout_minutes           = 60
+    connected_idle_timeout_minutes = 30
+  }
+  expect_failures = [aws_instance.llm]
+}
+
+run "connected_idle_upper_bound" {
+  command = plan
+  variables {
+    connected_idle_timeout_minutes = 481
+  }
+  expect_failures = [var.connected_idle_timeout_minutes]
+}

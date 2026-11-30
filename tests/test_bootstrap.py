@@ -41,6 +41,7 @@ VALUES = {
     "gpu_layers": "auto",
     "max_runtime_hours": "8",
     "idle_timeout_minutes": "30",
+    "session_idle_minutes": "120",
 }
 
 
@@ -82,6 +83,7 @@ class BootstrapTests(unittest.TestCase):
         self.assertIn("sha256sum --check --status", rendered)
         self.assertIn("127.0.0.1:8080:8080", rendered)
         self.assertIn("idle_limit=30", rendered)
+        self.assertIn("pgrep -f ssm-session-worker >/dev/null 2>&1; then limit=120; fi", rendered)
         self.assertIn("TimeoutStartSec=15min", rendered)
         self.assertIn("OnUnitInactiveSec=5s", rendered)
         self.assertIn("e2fsck -p", rendered)

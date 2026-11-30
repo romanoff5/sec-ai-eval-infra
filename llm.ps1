@@ -1,0 +1,338 @@
+# PowerShell 7+. Unified operator interface for the local agent -> SSM -> AWS GPU workflow.
+# Wraps the existing lifecycle scripts; adds no new AWS permissions and never retries a paid apply.
+[CmdletBinding(PositionalBinding = $false)]
+param(
+    [Parameter(Position = 0)]
+    [ValidateSet('help','status','preflight','plan','start','resume','connect','wait','verify','claude','stop','models','diagnostics')]
+    [string]$Command = 'help',
+    # Private configuration (never in Git). See docs/operations.md.
+    [string]$Config = (Join-Path $HOME '.sec-ai-eval/llm.config.json'),
+    # Model profile name: <modelsDir>/<Model>.tfvars.json. Defaults to config defaultModel.
+    [string]$Model,
+    [ValidateSet('on','off')][string]$Compute,
+    [ValidateRange(1024,65535)][int]$LocalPort,
+    [switch]$AcknowledgeUnverifiedChecks,
+    [switch]$FullCheck,
+    [switch]$Remote,
+    [switch]$Yes,
+    [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest = @()
+)
+$ErrorActionPreference = 'Stop'
+$Root = $PSScriptRoot
+
+function Write-Step([string]$Text) { Write-Host "==> $Text" -ForegroundColor Cyan }
+function Fail([string]$Text) { Write-Host "ERROR: $Text" -ForegroundColor Red; exit 1 }
+
+function Show-Help {
+@"
+Usage: llm.ps1 <command> [-Model NAME] [-Config PATH] [options]
+
+Daily workflow (from any directory):
+  llm.ps1 status                 Read-only EC2/EBS/SSM state vs Terraform state
+  llm.ps1 start  [-Model NAME]   Preflight -> reviewed plan -> typed confirmation -> apply (paid)
+  llm.ps1 connect                SSM tunnel with keepalive (keep this terminal open)
+  llm.ps1 claude [-- claude args] In another terminal, from the assessment workspace
+  llm.ps1 stop                   Reviewed plan -> confirmation -> terminate compute, keep model EBS
+
+Other:
+  llm.ps1 resume [-Model NAME]   Like start, but requires existing retained storage
+  llm.ps1 preflight              Read-only AWS/model/cost checks for the selected model
+  llm.ps1 plan -Compute on|off   Save and summarize a plan without applying it
+  llm.ps1 wait                   Wait for inference readiness and runtime identity
+  llm.ps1 verify [-FullCheck]    Full synthetic API compatibility suite (no Claude launch)
+  llm.ps1 models                 List private model profiles and the deployed model
+  llm.ps1 diagnostics [-Remote]  Local tool/tunnel/identity checks; -Remote adds guest logs via SSM
+
+Paid operations always show the reviewed plan and require typing START. stop accepts -Yes.
+Nothing is relaunched automatically after failure, Spot interruption or deadline.
+"@ | Write-Host
+}
+
+function Get-Config {
+    if (-not (Test-Path -LiteralPath $Config -PathType Leaf)) {
+        Fail "Private config not found: $Config. Copy docs/llm.config.example.json there and fill in approved values."
+    }
+    $c = Get-Content -LiteralPath $Config -Raw | ConvertFrom-Json
+    foreach ($k in 'expectedAccountId','profile','infraVarFile','modelsDir') {
+        if (-not $c.$k) { Fail "Config field '$k' is required" }
+    }
+    if ($c.expectedAccountId -notmatch '^[0-9]{12}$') { Fail 'expectedAccountId must be a 12-digit account ID' }
+    if (-not (Test-Path -LiteralPath $c.infraVarFile -PathType Leaf)) { Fail "infraVarFile not found: $($c.infraVarFile)" }
+    if (-not $LocalPort) { $script:LocalPort = if ($c.localPort) { [int]$c.localPort } else { 8080 } }
+    return $c
+}
+
+function Get-ModelVarFile($c) {
+    $name = if ($Model) { $Model } else { $c.defaultModel }
+    if (-not $name) { Fail 'No model selected: pass -Model or set defaultModel in config' }
+    if ($name -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$') { Fail 'Invalid model profile name' }
+    $path = Join-Path $c.modelsDir ($name + '.tfvars.json')
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { Fail "Model profile not found: $path (see llm.ps1 models)" }
+    return $path
+}
+
+# Minimal reader for simple 'key = value' tfvars lines (strings, numbers, bools).
+function Read-TfVars([string]$Path) {
+    $vars = @{}
+    foreach ($line in Get-Content -LiteralPath $Path) {
+        $l = ($line -replace '\s+#.*$','').Trim()
+        if (-not $l -or $l.StartsWith('#')) { continue }
+        if ($l -match '^([a-z_][a-z0-9_]*)\s*=\s*"([^"]*)"$') { $vars[$Matches[1]] = $Matches[2] }
+        elseif ($l -match '^([a-z_][a-z0-9_]*)\s*=\s*(true|false)$') { $vars[$Matches[1]] = ($Matches[2] -eq 'true') }
+        elseif ($l -match '^([a-z_][a-z0-9_]*)\s*=\s*([0-9.]+)$') { $vars[$Matches[1]] = $Matches[2] }
+    }
+    return $vars
+}
+
+function Get-Setting($infra, $model, [string]$Name, $Default) {
+    if ($model.PSObject.Properties.Name -contains $Name) { return $model.$Name }
+    if ($infra.ContainsKey($Name)) { return $infra[$Name] }
+    return $Default
+}
+
+function Get-TerraformVarArgs($c, [string]$ModelFile, [bool]$ComputeOn) {
+    $tfVarArgs = @("-var-file=$($c.infraVarFile)")
+    if ($ModelFile) { $tfVarArgs += "-var-file=$ModelFile" }
+    # Command-line -var values take precedence over var files.
+    $tfVarArgs += @("-var=expected_account_id=$($c.expectedAccountId)", "-var=aws_profile=$($c.profile)")
+    if ($ComputeOn) {
+        if (-not $c.amiId -or $c.amiId -notmatch '^ami-[a-f0-9]{8,17}$') { Fail 'Config amiId (immutable, reviewed AMI ID) is required for compute' }
+        $tfVarArgs += "-var=ami_id=$($c.amiId)"
+    }
+    $tfVarArgs += "-var=compute_enabled=$($ComputeOn.ToString().ToLowerInvariant())"
+    return $tfVarArgs
+}
+
+function Test-StatePresent { Test-Path -LiteralPath (Join-Path $Root 'terraform.tfstate') -PathType Leaf }
+
+function Get-Outputs {
+    if (-not (Test-StatePresent)) { return $null }
+    $raw = terraform "-chdir=$Root" output -json
+    if ($LASTEXITCODE -ne 0) { Fail 'Cannot read Terraform outputs' }
+    return ($raw | ConvertFrom-Json)
+}
+
+function Invoke-Status($c, [switch]$Quiet) {
+    if (-not (Test-StatePresent)) {
+        if (-not $Quiet) { Write-Host 'status: NO_STATE (nothing deployed from this checkout; first start creates storage and compute)' }
+        return 'NO_STATE'
+    }
+    $json = & (Join-Path $Root 'status.ps1') -ExpectedAccountId $c.expectedAccountId -Profile $c.profile -Json
+    $s = ($json | Out-String | ConvertFrom-Json)
+    if (-not $Quiet) { $s | Format-List | Out-Host }
+    return $s.status
+}
+
+function Invoke-Preflight($c, [string]$ModelFile) {
+    $infra = Read-TfVars $c.infraVarFile
+    $m = Get-Content -LiteralPath $ModelFile -Raw | ConvertFrom-Json
+    if (-not $c.amiId) { Fail 'Config amiId is required for preflight' }
+    $p = @{
+        Profile = $c.profile; ExpectedAccountId = $c.expectedAccountId
+        SubnetId = $infra['subnet_id']; InstanceProfile = $infra['ssm_instance_profile']; AmiId = $c.amiId
+        ModelUrl = $m.model_url; ModelSha256 = $m.model_sha256; Image = $m.llama_image
+        ModelSizeBytes = [long]$m.model_size_bytes; MinHostRamMib = [int]$m.min_host_ram_mib; MinGpuVramMib = [int]$m.min_gpu_vram_mib
+        InstanceType = (Get-Setting $infra $m 'instance_type' 'g7.4xlarge')
+        ModelsDiskGiB = [int](Get-Setting $infra $m 'models_disk_gib' 200)
+        SpotMaxPrice = [double](Get-Setting $infra $m 'spot_max_price' 0.60)
+        MaxRuntimeHours = [int](Get-Setting $infra $m 'max_runtime_hours' 8)
+        SessionComputeCapUsd = [double](Get-Setting $infra $m 'session_compute_cap_usd' 5)
+    }
+    if ((Get-Setting $infra $m 'associate_public_ip' $false) -eq $true) { $p.AssociatePublicIp = $true }
+    if ($AcknowledgeUnverifiedChecks) { $p.AcknowledgeUnverifiedChecks = $true }
+    & (Join-Path $Root 'preflight.ps1') @p | Out-Host
+    return [int]$LASTEXITCODE
+}
+
+function New-ReviewedPlan($c, [string]$ModelFile, [bool]$ComputeOn) {
+    $dir = Join-Path $Root 'private/plans'
+    $null = New-Item -ItemType Directory -Force -Path $dir
+    $file = Join-Path $dir ("{0}-{1}.tfplan" -f [datetime]::UtcNow.ToString('yyyyMMddTHHmmssZ'), $(if ($ComputeOn) { 'start' } else { 'stop' }))
+    $tfArgs = @("-chdir=$Root",'plan','-input=false','-no-color',"-out=$file") + (Get-TerraformVarArgs $c $ModelFile $ComputeOn)
+    Write-Step "terraform plan (compute=$(if ($ComputeOn) {'on'} else {'off'}))"
+    terraform @tfArgs | Out-Host
+    if ($LASTEXITCODE -ne 0) { Fail 'terraform plan failed; nothing applied' }
+    $plan = terraform "-chdir=$Root" show -json $file | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { Fail 'Cannot read saved plan' }
+    $changes = @($plan.resource_changes | Where-Object { -not ($_.change.actions.Count -eq 1 -and $_.change.actions[0] -eq 'no-op') })
+    $problems = [System.Collections.Generic.List[string]]::new()
+    foreach ($rc in $changes) {
+        $acts = $rc.change.actions -join ','
+        Write-Host ("  {0,-16} {1}" -f $acts, $rc.address)
+        if ($rc.type -eq 'aws_ebs_volume' -and $rc.change.actions -contains 'delete') { $problems.Add("model volume would be deleted/replaced: $($rc.address)") }
+        if ($rc.type -eq 'aws_ebs_volume' -and $rc.change.actions -contains 'update') { $problems.Add("model volume would be modified: $($rc.address)") }
+        if ($ComputeOn -and $rc.change.actions -contains 'delete' -and $rc.type -notin @('aws_instance','aws_volume_attachment')) { $problems.Add("unexpected deletion: $($rc.address)") }
+        if (-not $ComputeOn -and $rc.change.actions -contains 'create') { $problems.Add("stop plan would create: $($rc.address)") }
+        if (-not $ComputeOn -and $rc.change.actions -contains 'delete' -and $rc.type -notin @('aws_instance','aws_volume_attachment')) { $problems.Add("stop plan would delete: $($rc.address)") }
+    }
+    if ($changes.Count -eq 0) { Write-Host '  (no changes)' }
+    if ($problems.Count -gt 0) {
+        $problems | ForEach-Object { Write-Host "  UNSAFE: $_" -ForegroundColor Red }
+        Fail "Plan rejected by safety review; saved for inspection: $file"
+    }
+    return [pscustomobject]@{ File = $file; Changes = $changes.Count; Plan = $plan }
+}
+
+function Confirm-Paid([string]$Word, [string]$Summary, [switch]$AllowYes) {
+    Write-Host $Summary -ForegroundColor Yellow
+    if ($AllowYes -and $Yes) { return }
+    $answer = Read-Host "Type $Word to apply this exact saved plan (anything else aborts)"
+    if ($answer -cne $Word) { Fail 'Not confirmed; nothing applied' }
+}
+
+function Invoke-Apply([string]$PlanFile) {
+    # Applies only the saved, reviewed plan. Never retried automatically.
+    terraform "-chdir=$Root" apply -input=false -no-color $PlanFile | Out-Host
+    if ($LASTEXITCODE -ne 0) { Fail 'terraform apply failed. Do not retry blindly: run llm.ps1 status and review docs/reliability.md.' }
+}
+
+function Wait-SsmReady($c, [int]$Minutes = 20) {
+    $deadline = [datetime]::UtcNow.AddMinutes($Minutes)
+    while ([datetime]::UtcNow -lt $deadline) {
+        $s = Invoke-Status $c -Quiet
+        Write-Host ("  {0:HH:mm:ss} status={1}" -f (Get-Date), $s)
+        if ($s -eq 'SSM_READY') { return $true }
+        if ($s -in @('UNSAFE','RECONCILE_REQUIRED','UNKNOWN')) { Fail "Status $s after apply; inspect with llm.ps1 status. No relaunch attempted." }
+        Start-Sleep -Seconds 20
+    }
+    Write-Warning "SSM not ready after $Minutes minutes; inspect llm.ps1 diagnostics. Compute is still running and billable."
+    return $false
+}
+
+function Invoke-Start($c, [switch]$RequireStorage) {
+    $modelFile = Get-ModelVarFile $c
+    $state = Invoke-Status $c
+    if ($RequireStorage -and $state -ne 'STORAGE_ONLY') { Fail "resume requires STORAGE_ONLY (retained model volume, no compute); current: $state" }
+    if ($state -notin @('NO_STATE','STORAGE_ONLY')) { Fail "start requires NO_STATE or STORAGE_ONLY; current: $state. Run llm.ps1 stop or reconcile first." }
+    Write-Step 'preflight (read-only)'
+    $pf = Invoke-Preflight $c $modelFile
+    if ($pf -ne 0) { Fail "Preflight exit $pf. Resolve FAIL items; review UNKNOWN items and only then pass -AcknowledgeUnverifiedChecks." }
+    $reviewed = New-ReviewedPlan $c $modelFile $true
+    $infra = Read-TfVars $c.infraVarFile
+    $m = Get-Content -LiteralPath $modelFile -Raw | ConvertFrom-Json
+    $price = [double](Get-Setting $infra $m 'spot_max_price' 0.60)
+    $hours = [int](Get-Setting $infra $m 'max_runtime_hours' 8)
+    $idle = [int](Get-Setting $infra $m 'idle_timeout_minutes' 30)
+    $connectedIdle = [int](Get-Setting $infra $m 'connected_idle_timeout_minutes' 120)
+    $summary = @"
+Paid launch review
+  model profile : $([IO.Path]::GetFileNameWithoutExtension([IO.Path]::GetFileNameWithoutExtension($modelFile)))  context $($m.context_size)  sha256 $($m.model_sha256.Substring(0,12))...
+  instance      : $(Get-Setting $infra $m 'instance_type' 'g7.4xlarge') one-time Spot, max `$$price/h
+  limits        : hard deadline ${hours}h; idle ${idle} min (${connectedIdle} min while an SSM session is open)
+  max compute   : `$$([Math]::Round($price * $hours, 2)) for this launch (estimate; EBS, transfer and snapshots extra)
+  plan          : $($reviewed.File) ($($reviewed.Changes) resource changes)
+"@
+    Confirm-Paid 'START' $summary
+    Invoke-Apply $reviewed.File
+    Write-Step 'waiting for EC2, EBS attachment and SSM (read-only polling)'
+    if (Wait-SsmReady $c) {
+        Write-Host 'Next: llm.ps1 connect (keep open), then in another terminal: llm.ps1 wait; llm.ps1 claude' -ForegroundColor Green
+    }
+}
+
+function Invoke-Stop($c) {
+    if (-not (Test-StatePresent)) { Fail 'No Terraform state; nothing to stop from this checkout' }
+    $reviewed = New-ReviewedPlan $c $null $false
+    if ($reviewed.Changes -eq 0) { Write-Host 'Compute already disabled in state.'; Invoke-Status $c | Out-Null; return }
+    Confirm-Paid 'STOP' "Terminate compute and keep the encrypted model volume. Plan: $($reviewed.File)" -AllowYes
+    Invoke-Apply $reviewed.File
+    $s = Invoke-Status $c
+    if ($s -ne 'STORAGE_ONLY') { Write-Warning "Expected STORAGE_ONLY after stop; got $s. Volume detach can lag termination; rerun llm.ps1 status." }
+}
+
+function Invoke-Claude($c) {
+    if (-not $c.routingEvidenceRef -or "$($c.routingEvidenceRef)".Trim().Length -eq 0) {
+        Fail 'routingEvidenceRef is empty in config. Record your independent routing/egress verification reference there first (docs/claude-compatibility.md).'
+    }
+    $p = @{ ApprovedLocalRouting = $true; NetworkIsolationVerified = $true; LocalPort = $LocalPort; ClaudeArgs = $Rest }
+    if ($FullCheck) { $p.FullCheck = $true }
+    & (Join-Path $Root 'claude-local.ps1') @p
+}
+
+function Invoke-Models($c) {
+    Write-Step "Private model profiles in $($c.modelsDir)"
+    $files = @(Get-ChildItem -LiteralPath $c.modelsDir -Filter '*.tfvars.json' -File -ErrorAction SilentlyContinue)
+    if ($files.Count -eq 0) { Write-Host '  (none; create with model_manager.py export, see docs/model-management.md)' }
+    foreach ($f in $files) {
+        $m = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json
+        $name = $f.Name -replace '\.tfvars\.json$',''
+        $mark = if ($name -eq $c.defaultModel) { '*' } else { ' ' }
+        Write-Host ("  {0} {1,-28} {2,-28} ctx {3,-6} {4:N1} GiB  gpu_layers {5}" -f $mark, $name, $m.model_filename, $m.context_size, ($m.model_size_bytes / 1GB), $m.gpu_layers)
+    }
+    $o = Get-Outputs
+    if ($o -and $o.model_api_alias.value) {
+        Write-Host "Deployed: $($o.model_source_filename.value) context $($o.model_context_size.value) ($($o.model_api_alias.value.Substring(0,18))...)"
+    } else { Write-Host 'Deployed: none (compute disabled or no state)' }
+}
+
+function Invoke-Diagnostics($c) {
+    Write-Step 'Local tools'
+    foreach ($t in 'terraform','aws','session-manager-plugin','python','claude') {
+        $cmd = Get-Command $t -ErrorAction SilentlyContinue
+        Write-Host ("  {0,-24} {1}" -f $t, $(if ($cmd) { 'found' } else { 'MISSING' }))
+    }
+    Write-Step 'AWS / Terraform state'
+    $s = Invoke-Status $c
+    $o = Get-Outputs
+    Write-Step "Local tunnel 127.0.0.1:$LocalPort"
+    try {
+        $h = Invoke-RestMethod -Uri "http://127.0.0.1:$LocalPort/health" -NoProxy -TimeoutSec 5 -MaximumRedirection 0
+        Write-Host "  /health: $($h.status)"
+        if ($o -and $o.model_artifact_sha256.value) {
+            python (Join-Path $Root 'compatibility_check.py') --sha256 $o.model_artifact_sha256.value --context $o.model_context_size.value --identity-only --timeout 10 --port $LocalPort | Out-Host
+        }
+    } catch { Write-Host '  no response (tunnel closed, server loading, or another service on this port)' }
+    if ($Remote) {
+        if ($s -ne 'SSM_READY') { Fail 'Remote diagnostics need SSM_READY' }
+        Write-Step 'Guest diagnostics via SSM Run Command (read-only commands; requires ssm:SendCommand)'
+        $cmds = @('systemctl --no-pager --lines=0 status local-llm-prepare local-llm local-llm-watchdog.timer local-llm-deadline.timer || true',
+            'journalctl --no-pager -o short-iso -n 60 -u local-llm-prepare -u local-llm -t local-llm || true',
+            'nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv || true',
+            'df -h /models; ls -la /models | head -20',
+            'cat /var/lib/local-llm/deadline; date +%s')
+        $paramJson = @{ commands = $cmds } | ConvertTo-Json -Compress
+        $paramFile = Join-Path ([IO.Path]::GetTempPath()) ("llm-diag-" + [guid]::NewGuid().ToString('N') + '.json')
+        Set-Content -LiteralPath $paramFile -Value $paramJson -Encoding utf8
+        try {
+            $aws = @('--region','eu-north-1','--profile',$c.profile,'--output','json','--no-cli-pager')
+            $id = $o.instance_id.value
+            $sent = aws ssm send-command --instance-ids $id --document-name AWS-RunShellScript --comment 'sec-ai-eval read-only diagnostics' --parameters "file://$paramFile" @aws | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { Fail 'send-command failed (permissions?)' }
+            $cid = $sent.Command.CommandId
+            for ($i = 0; $i -lt 30; $i++) {
+                Start-Sleep -Seconds 3
+                $inv = aws ssm get-command-invocation --command-id $cid --instance-id $id @aws 2>$null | ConvertFrom-Json
+                if ($inv -and $inv.Status -notin @('Pending','InProgress','Delayed')) { break }
+            }
+            Write-Host $inv.StandardOutputContent
+            if ($inv.StandardErrorContent) { Write-Host $inv.StandardErrorContent -ForegroundColor DarkYellow }
+        } finally { Remove-Item -LiteralPath $paramFile -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+if ($Command -eq 'help') { Show-Help; exit 0 }
+$cfg = Get-Config
+switch ($Command) {
+    'status'      { $s = Invoke-Status $cfg; exit $(if ($s -in @('SSM_READY','STORAGE_ONLY','NO_STATE')) { 0 } elseif ($s -eq 'WAIT') { 2 } else { 1 }) }
+    'preflight'   { exit (Invoke-Preflight $cfg (Get-ModelVarFile $cfg)) }
+    'plan'        {
+        if (-not $Compute) { Fail 'plan requires -Compute on|off' }
+        $on = $Compute -eq 'on'
+        $mf = if ($on) { Get-ModelVarFile $cfg } else { $null }
+        $r = New-ReviewedPlan $cfg $mf $on
+        Write-Host "Saved reviewed plan (not applied): $($r.File)"
+    }
+    'start'       { Invoke-Start $cfg }
+    'resume'      { Invoke-Start $cfg -RequireStorage }
+    'connect'     { & (Join-Path $Root 'connect.ps1') -Profile $cfg.profile -LocalPort $LocalPort; exit $LASTEXITCODE }
+    'wait'        { & (Join-Path $Root 'wait-ready.ps1') -LocalPort $LocalPort; exit $LASTEXITCODE }
+    'verify'      {
+        & (Join-Path $Root 'wait-ready.ps1') -LocalPort $LocalPort
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & (Join-Path $Root 'claude-local.ps1') -VerifyOnly -LocalPort $LocalPort
+    }
+    'claude'      { Invoke-Claude $cfg }
+    'stop'        { Invoke-Stop $cfg }
+    'models'      { Invoke-Models $cfg }
+    'diagnostics' { Invoke-Diagnostics $cfg }
+}

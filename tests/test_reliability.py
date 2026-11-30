@@ -52,6 +52,9 @@ printf '%s\\n' "$*" >> actions
         self.stub("mountpoint", "#!/bin/bash\nexit 1\n")
         self.stub("date", '#!/bin/bash\nprintf "%s\\n" "$NOW"\n')
         self.stub("timeout", '#!/bin/bash\nshift\nexec "$@"\n')
+        # Simulated SSM session worker presence; real pgrep is never consulted.
+        self.stub("pgrep", '#!/bin/bash\n[[ "$SSM_SESSION" == 1 ]]\n')
+        self.env["SSM_SESSION"] = "0"
 
     def stub(self, name, content):
         path = self.root / "fake-bin" / name
@@ -122,6 +125,39 @@ printf '%s\\n' "$*" >> actions
         (self.root / "ready").touch()
         self.assertEqual(self.invoke("WATCHDOG", UNIT_STATE="inactive").returncode, 0)
         self.assertIn("--no-block start local-llm-terminate.service", self.actions())
+
+    IDLE_METRICS = ("llamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n"
+                    "llamacpp:prompt_tokens_total 100\nllamacpp:tokens_predicted_total 50\n")
+
+    def idle_after(self, minutes, session):
+        """Two identical idle samples `minutes` apart; returns whether termination was requested."""
+        self.assertEqual(self.invoke("WATCHDOG", METRICS=self.IDLE_METRICS, NOW="1000",
+                                     SSM_SESSION=session).returncode, 0)
+        self.assertEqual(self.actions(), [])
+        later = str(1000 + minutes * 60)
+        self.assertEqual(self.invoke("WATCHDOG", METRICS=self.IDLE_METRICS, NOW=later,
+                                     SSM_SESSION=session).returncode, 0)
+        return "--no-block start local-llm-terminate.service" in self.actions()
+
+    def test_idle_without_session_terminates_at_idle_limit(self):
+        self.assertTrue(self.idle_after(30, "0"))
+
+    def test_idle_below_limit_not_terminated(self):
+        self.assertFalse(self.idle_after(29, "0"))
+
+    def test_open_ssm_session_extends_idle_limit(self):
+        # Long tool-only agent work with the tunnel open must not hit the 30-minute limit.
+        self.assertFalse(self.idle_after(119, "1"))
+
+    def test_open_ssm_session_still_bounded(self):
+        self.assertTrue(self.idle_after(120, "1"))
+
+    def test_token_activity_resets_idle(self):
+        self.idle_after(10, "0")
+        busy = self.IDLE_METRICS.replace("tokens_predicted_total 50", "tokens_predicted_total 51")
+        self.assertEqual(self.invoke("WATCHDOG", METRICS=busy, NOW="99999").returncode, 0)
+        self.assertEqual((self.root / "state/idle-since").read_text().strip(), "99999")
+        self.assertEqual(self.actions(), [])
 
     def test_activating_not_terminated(self):
         self.assertEqual(self.invoke("WATCHDOG", UNIT_STATE="activating").returncode, 0)

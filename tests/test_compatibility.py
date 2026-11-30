@@ -194,6 +194,20 @@ class TransportTests(unittest.TestCase):
         connection.return_value.close.assert_called_once()
 
     @patch("local_api.http.client.HTTPConnection")
+    def test_configurable_port_stays_on_loopback(self, connection):
+        connection.return_value.getresponse.return_value.status = 503
+        with self.assertRaises(ContractError):
+            LocalAPI(port=18080).get("/health")
+        connection.assert_called_once_with("127.0.0.1", 18080, timeout=120)
+
+    @patch("local_api.http.client.HTTPConnection")
+    def test_invalid_port_rejected(self, connection):
+        for port in (0, 80, 65536, "8080", True):
+            with self.subTest(port=port), self.assertRaises(ContractError):
+                LocalAPI(port=port)
+        connection.assert_not_called()
+
+    @patch("local_api.http.client.HTTPConnection")
     def test_path_allowlist(self, connection):
         with self.assertRaises(ContractError):
             LocalAPI().get("https://example.invalid")

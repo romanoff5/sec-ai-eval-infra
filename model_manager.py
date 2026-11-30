@@ -110,10 +110,13 @@ def estimate(m, profile, ram_mib, vram_mib, disk_gib, gpu_count=1):
     }
 
 
-def terraform_vars(m, result, allow_hybrid=False):
+INSTANCE_TYPE = r"(g[0-9][a-z0-9]*|vt[0-9][a-z0-9]*)[.][a-z0-9]+"
+
+
+def terraform_vars(m, result, allow_hybrid=False, instance_type=None):
     require(result["status"] != "REJECT", "Rejected sizing estimate")
     require(result["status"] != "HYBRID_REVIEW" or allow_hybrid, "Hybrid sizing requires --allow-hybrid")
-    return {
+    data = {
         "model_id": m["model_id"], "model_filename": m["filename"],
         "model_url": f"https://huggingface.co/{m['repo']}/resolve/{m['revision']}/{m['filename']}",
         "model_sha256": m["sha256"].lower(), "model_size_bytes": m["size_bytes"],
@@ -121,6 +124,12 @@ def terraform_vars(m, result, allow_hybrid=False):
         "gpu_layers": result["gpu_layers"], "min_host_ram_mib": result["min_host_ram_mib"],
         "min_gpu_vram_mib": result["min_gpu_vram_mib"],
     }
+    if instance_type is not None:
+        # Binds the profile to the hardware it was sized for; Terraform/preflight still verify.
+        require(isinstance(instance_type, str) and re.fullmatch(INSTANCE_TYPE, instance_type) is not None,
+                "Invalid G/VT instance type")
+        data["instance_type"] = instance_type
+    return data
 
 
 def read_json(path):
@@ -142,6 +151,7 @@ def main(argv=None):
         p.add_argument("--gpu-count", type=int, default=1)
         if command == "export":
             p.add_argument("--allow-hybrid", action="store_true")
+            p.add_argument("--instance-type", help="Optional G/VT instance type the sizing was reviewed for")
             p.add_argument("--out", required=True, type=Path)
     args = parser.parse_args(argv)
     try:
@@ -155,7 +165,7 @@ def main(argv=None):
         if args.command == "estimate":
             print(json.dumps(result, indent=2))
             return 1 if result["status"] == "REJECT" else 0
-        data = terraform_vars(m, result, args.allow_hybrid)
+        data = terraform_vars(m, result, args.allow_hybrid, args.instance_type)
         name = args.out.name.lower()
         require(name.endswith(".tfvars.json") and not name.endswith(".auto.tfvars.json") and name != "terraform.tfvars.json",
                 "Use explicit non-auto *.tfvars.json output")

@@ -135,6 +135,7 @@ def main(argv=None):
     p.add_argument("--sha256", required=True)
     p.add_argument("--context", required=True, type=int)
     p.add_argument("--timeout", type=int, default=120, help="Per-request timeout seconds")
+    p.add_argument("--port", type=int, default=8080, help="Local loopback tunnel port")
     modes = p.add_mutually_exclusive_group()
     modes.add_argument("--identity-only", action="store_true")
     modes.add_argument("--overflow", action="store_true", help="Explicit additional large synthetic prompt probe")
@@ -144,11 +145,11 @@ def main(argv=None):
         # Reserve the report path before making requests; do not overwrite evidence.
         if args.report:
             with args.report.open("x", encoding="utf-8") as f:
-                report = run(LocalAPI(args.timeout), args.sha256, args.context, args.identity_only, args.overflow)
+                report = run(LocalAPI(args.timeout, args.port), args.sha256, args.context, args.identity_only, args.overflow)
                 json.dump(report, f, indent=2)
                 f.write("\n")
         else:
-            report = run(LocalAPI(args.timeout), args.sha256, args.context, args.identity_only, args.overflow)
+            report = run(LocalAPI(args.timeout, args.port), args.sha256, args.context, args.identity_only, args.overflow)
         print(json.dumps(report, indent=2))
         return 0 if report["status"] == "PASS" else 1
     except (OSError, ContractError) as exc:

@@ -261,8 +261,12 @@ if [[ "$sample" != idle\ * || "$sample" != "$previous" || ! -s "$state/idle-sinc
   exit 0
 fi
 since=$(cat "$state/idle-since")
-if (( now - since >= idle_limit * 60 )); then
-  logger -t local-llm 'Idle timeout reached'
+# Agent tool work can pause inference for long periods. An open SSM session (tunnel or
+# shell) extends the idle bound; the persisted runtime deadline still always applies.
+limit=$idle_limit
+if pgrep -f ssm-session-worker >/dev/null 2>&1; then limit=${session_idle_minutes}; fi
+if (( now - since >= limit * 60 )); then
+  logger -t local-llm "Idle timeout reached ($limit min)"
   systemctl --no-block start local-llm-terminate.service
 fi
 WATCHDOG

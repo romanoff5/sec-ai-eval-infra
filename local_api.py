@@ -17,13 +17,16 @@ def require(condition, label):
 
 
 class LocalAPI:
-    def __init__(self, timeout=120):
+    def __init__(self, timeout=120, port=8080):
         require(type(timeout) is int and 1 <= timeout <= 600, "invalid timeout")
+        # Loopback only; the port is configurable because 8080 often hosts a local proxy (e.g. Burp).
+        require(type(port) is int and 1024 <= port <= 65535, "invalid local port")
         self.timeout = timeout
+        self.port = port
 
     def request(self, path, body=None, stream=False, allowed=(200,)):
         require(path in ("/health", "/v1/models", "/props", "/v1/messages", "/v1/messages/count_tokens"), "unsupported endpoint")
-        conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=self.timeout)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=self.timeout)
         start = time.monotonic()
         try:
             headers = {"Accept": "text/event-stream" if stream else "application/json",

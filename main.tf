@@ -65,6 +65,7 @@ locals {
     gpu_layers           = var.gpu_layers
     max_runtime_hours    = var.max_runtime_hours
     idle_timeout_minutes = var.idle_timeout_minutes
+    session_idle_minutes = var.connected_idle_timeout_minutes
   })
   # Base64 length minus padding gives the exact UTF-8 byte count.
   bootstrap_base64 = base64encode(local.bootstrap)
@@ -126,6 +127,10 @@ resource "aws_instance" "llm" {
       condition     = can(regex("^(g[0-9][a-z0-9]*|vt[0-9][a-z0-9]*)[.]", var.instance_type))
       error_message = "This pilot supports only G/VT Spot instances."
     }
+    precondition {
+      condition     = var.idle_timeout_minutes == 0 || var.connected_idle_timeout_minutes >= var.idle_timeout_minutes
+      error_message = "connected_idle_timeout_minutes must be at least idle_timeout_minutes."
+    }
   }
 }
 resource "aws_volume_attachment" "models" {
@@ -133,6 +138,11 @@ resource "aws_volume_attachment" "models" {
   device_name = "/dev/sdf"
   volume_id   = aws_ebs_volume.models.id
   instance_id = aws_instance.llm[0].id
+  # Never DetachVolume from a running guest: a mounted ext4 volume can stick in
+  # "busy" or lose unflushed writes. On compute=false Terraform only forgets the
+  # attachment, then terminates the instance; the guest unmounts during its own
+  # shutdown and EC2 detaches the (non delete-on-termination) volume afterwards.
+  skip_destroy = true
 }
 output "instance_id" {
   value = try(aws_instance.llm[0].id, null)
@@ -159,6 +169,9 @@ output "model_context_size" {
 
 output "model_api_alias" {
   value = var.compute_enabled ? local.model_api_alias : null
+}
+output "llama_image" {
+  value = var.compute_enabled ? var.llama_image : null
 }
 output "model_artifact_sha256" {
   value = var.compute_enabled ? lower(var.model_sha256) : null

@@ -130,6 +130,15 @@ variable "idle_timeout_minutes" {
     error_message = "Use 0 to disable idle shutdown or an integer up to 180 minutes."
   }
 }
+variable "connected_idle_timeout_minutes" {
+  type        = number
+  default     = 120
+  description = "Idle limit while an SSM session (operator tunnel) is open; still bounded by max_runtime_hours."
+  validation {
+    condition     = var.connected_idle_timeout_minutes >= 1 && var.connected_idle_timeout_minutes <= 480 && floor(var.connected_idle_timeout_minutes) == var.connected_idle_timeout_minutes
+    error_message = "Use an integer from 1 to 480 minutes."
+  }
+}
 variable "session_compute_cap_usd" {
   type        = number
   default     = 5
