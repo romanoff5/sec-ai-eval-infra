@@ -1,6 +1,10 @@
 # sec-ai-eval-infra
 
-Reproducible AWS infrastructure for evaluating self-hosted language models on authorized security engineering and code-analysis tasks.
+AWS infrastructure for connecting a local coding/security agent to a self-hosted cloud GPU language model for authorized penetration testing and security engineering.
+
+**Primary workflow:** local Claude Code (agent and authorized tools on the workstation) -> local SSM port-forward -> llama.cpp inference on AWS EC2 Spot. The objective is convenient, reliable, cost-controlled operational use in an approved assessment workspace. Synthetic benchmarks, model comparison and reporting are optional research capabilities, not the primary workflow.
+
+Coding agents maintaining this repository should read [AGENTS.md](AGENTS.md). [CLAUDE.md](CLAUDE.md) imports the shared instructions. Codex can maintain the project; direct Codex inference-provider compatibility is not established by this repository.
 
 ## Pilot configuration
 
