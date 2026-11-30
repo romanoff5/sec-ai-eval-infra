@@ -1,0 +1,122 @@
+"""Offline behavioral launch guard tests, no AWS or Terraform credentials."""
+import json
+import pathlib
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def function(source, name):
+    text = (ROOT / source).read_text(encoding="utf-8")
+    return re.search(r"function " + name + r"\(.*?\n}\n", text, re.S).group(0)
+
+
+@unittest.skipUnless(shutil.which("pwsh"), "PowerShell 7 required")
+class LaunchStabilizationTests(unittest.TestCase):
+    def run_ps(self, script):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "test.ps1"
+            path.write_bytes(("$ErrorActionPreference = 'Stop'\n" + script).encode("utf-8"))
+            result = subprocess.run(
+                ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(path)],
+                capture_output=True, timeout=60,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+        return result.stdout.decode().splitlines()
+
+    def test_price_uses_exact_pool_and_latest_observation(self):
+        rows = [
+            dict(InstanceType="g6e.xlarge", AvailabilityZone="eu-north-1a", SpotPrice="0.50", Timestamp="2026-01-01T10:00:00Z"),
+            dict(InstanceType="g6e.xlarge", AvailabilityZone="eu-north-1b", SpotPrice="0.20", Timestamp="2026-01-01T12:00:00Z"),
+            dict(InstanceType="g6e.2xlarge", AvailabilityZone="eu-north-1a", SpotPrice="0.10", Timestamp="2026-01-01T12:00:00Z"),
+            dict(InstanceType="g6e.xlarge", AvailabilityZone="eu-north-1a", SpotPrice="1.20", Timestamp="2026-01-01T11:00:00Z"),
+        ]
+        script = function("preflight.ps1", "Get-SpotPriceVerdict")
+        script += "\n$rows = '" + json.dumps(rows) + "' | ConvertFrom-Json\n"
+        script += """(Get-SpotPriceVerdict $rows 'g6e.xlarge' 'eu-north-1a' 0.8).Status
+(Get-SpotPriceVerdict $rows 'g6e.xlarge' 'eu-north-1b' 0.8).Status
+(Get-SpotPriceVerdict $rows 'g6e.xlarge' 'eu-north-1c' 0.8).Status
+(Get-SpotPriceVerdict $rows 'g6e.xlarge' 'eu-north-1a' 1.2).Status
+"""
+        self.assertEqual(self.run_ps(script), ["FAIL", "PASS", "UNKNOWN", "PASS"])
+
+    def test_only_exact_aws_managed_ssm_policy_is_accepted(self):
+        script = function("preflight.ps1", "Get-ProfileVerdict") + """
+$ssm = [pscustomobject]@{PolicyArn='arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore'}
+$extra = [pscustomobject]@{PolicyArn='arn:aws:iam::aws:policy/AdministratorAccess'}
+$lookalike = [pscustomobject]@{PolicyArn='arn:aws:iam::123456789012:policy/AmazonSSMManagedInstanceCore'}
+(Get-ProfileVerdict @($ssm) @()).Status
+(Get-ProfileVerdict @($ssm,$extra) @()).Status
+(Get-ProfileVerdict @($ssm) @('inline')).Status
+(Get-ProfileVerdict @($lookalike) @()).Status
+(Get-ProfileVerdict @() @()).Status
+"""
+        self.assertEqual(self.run_ps(script), ["PASS", "FAIL", "FAIL", "FAIL", "FAIL"])
+
+    def test_retained_volume_must_be_available_encrypted_and_same_az(self):
+        script = function("preflight.ps1", "Get-VolumeVerdict") + """
+$v = [pscustomobject]@{AvailabilityZone='eu-north-1a';State='available';Encrypted=$true}
+(Get-VolumeVerdict $v 'eu-north-1a').Status
+(Get-VolumeVerdict $v 'eu-north-1b').Status
+$v.State='in-use'
+(Get-VolumeVerdict $v 'eu-north-1a').Status
+$v.State='available'
+$v.Encrypted=$false
+(Get-VolumeVerdict $v 'eu-north-1a').Status
+(Get-VolumeVerdict $null 'eu-north-1a').Status
+"""
+        self.assertEqual(self.run_ps(script), ["PASS", "FAIL", "FAIL", "FAIL", "FAIL"])
+
+    def test_aws_failure_classification(self):
+        script = function("llm.ps1", "Get-LaunchFailureClass") + """
+Get-LaunchFailureClass 'Server.InsufficientInstanceCapacity'
+Get-LaunchFailureClass 'SpotMaxPriceTooLow'
+Get-LaunchFailureClass 'MaxSpotInstanceCountExceeded'
+Get-LaunchFailureClass 'Client.UnauthorizedOperation'
+Get-LaunchFailureClass 'RequestLimitExceeded'
+Get-LaunchFailureClass 'another error'
+"""
+        self.assertEqual(self.run_ps(script), [
+            "CAPACITY_UNAVAILABLE", "PRICE_ABOVE_LIMIT", "QUOTA_EXCEEDED",
+            "AUTHORIZATION_DENIED", "THROTTLED", "UNKNOWN",
+        ])
+
+    def test_price_check_calls_read_only_aws_and_blocks_selected_pool(self):
+        # Execute the actual spot_price Test-Check block with a fake AWS JSON response.
+        script = function("preflight.ps1", "Get-SpotPriceVerdict") + """
+$InstanceType = 'g6e.xlarge'
+$AuthorizedAz = 'eu-north-1a'
+$SpotMaxPrice = 0.80
+function Invoke-AwsJson([string[]]$Arguments) {
+    if ($Arguments[0] -ne 'ec2' -or $Arguments[1] -ne 'describe-spot-price-history') {
+        throw 'Unexpected AWS operation'
+    }
+    if ($Arguments -notcontains 'g6e.xlarge' -or $Arguments -notcontains 'Linux/UNIX') {
+        throw 'Missing required price arguments'
+    }
+    [pscustomobject]@{SpotPriceHistory=@(
+        [pscustomobject]@{InstanceType='g6e.xlarge';AvailabilityZone='eu-north-1a';SpotPrice='1.20';Timestamp='2026-01-01T10:00:00Z'}
+        [pscustomobject]@{InstanceType='g6e.xlarge';AvailabilityZone='eu-north-1b';SpotPrice='0.60';Timestamp='2026-01-01T10:00:00Z'}
+    )}
+}
+function Add-Check($Name,$Status,$Detail) { Write-Output "$Name $Status" }
+function Write-Host { param([Parameter(ValueFromRemainingArguments=$true)]$Ignored) }
+"""
+        script += "\n$path = '" + str(ROOT / "preflight.ps1").replace("'", "''") + "'\n"
+        script += """
+$tokens=$null; $errors=$null
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($path,[ref]$tokens,[ref]$errors)
+if ($errors.Count) { throw 'Preflight parse error' }
+$cmd=$ast.Find({param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Test-Check' -and $n.CommandElements[1].Value -eq 'spot_price'},$true)
+if (-not $cmd) { throw 'Price check missing' }
+& $cmd.CommandElements[2].ScriptBlock.GetScriptBlock()
+"""
+        self.assertEqual(self.run_ps(script), ["spot_price FAIL"])
+
+
+if __name__ == "__main__":
+    unittest.main()
