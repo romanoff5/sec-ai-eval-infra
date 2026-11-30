@@ -33,9 +33,7 @@ class LocalAPI:
             conn.request("GET" if body is None else "POST", path, body=raw, headers=headers)
             response = conn.getresponse()
             require(response.status in allowed, f"HTTP {response.status} at {path}")
-            if response.status != 200:
-                return response.status, None
-            if stream:
+            if stream and response.status == 200:
                 require(response.getheader("Content-Type", "").split(";")[0].strip().lower() == "text/event-stream", "expected SSE content type")
                 return response.status, self.read_events(response, start)
             require(response.getheader("Content-Type", "").split(";")[0].strip().lower() == "application/json", "expected JSON content type")
