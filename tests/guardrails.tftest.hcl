@@ -124,3 +124,30 @@ run "api_alias_binds_hash_and_context" {
     error_message = "API alias must bind the full artifact SHA256 and context."
   }
 }
+
+run "placeholder_account_rejected" {
+  command = plan
+  variables {
+    expected_account_id = "000000000000"
+  }
+  expect_failures = [var.expected_account_id]
+}
+
+run "invalid_subnet_rejected" {
+  command = plan
+  variables {
+    subnet_id = "subnet-REPLACE"
+  }
+  expect_failures = [var.subnet_id]
+}
+
+run "storage_wrong_az_rejected" {
+  command = plan
+  override_data {
+    target = data.aws_subnet.selected
+    values = {
+      availability_zone = "eu-north-1b"
+    }
+  }
+  expect_failures = [aws_ebs_volume.models]
+}
