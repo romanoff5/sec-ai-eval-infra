@@ -69,6 +69,9 @@ class BootstrapTests(unittest.TestCase):
         self.assertIn("Insufficient free model disk space", rendered)
         self.assertIn("--alias local-" + "a" * 64 + "-c32768", rendered)
         self.assertLess(len(rendered.encode("utf-8")), 16384)
+        self.assertIn("Unexpected files under unmounted /models", rendered)
+        self.assertIn("--log-opt max-size=10m", rendered)
+        self.assertIn("partial_size >= expected_size", rendered)
 
 
 if __name__ == "__main__":
