@@ -46,6 +46,18 @@ Pinned image `ghcr.io/ggml-org/llama.cpp@sha256:266c27c0...` is build b12855 (re
 
 The request field `thinking` is not read by this endpoint. Set `reasoning = "off"` in the model profile: llama-server then runs with `--reasoning off` (`enable_thinking=false`, verified in `common/arg.cpp` at 9a278b0). With that setting all synthetic checks passed live, including `streaming` and `multiple_tools`, without any proxy. The server reasoning mode is part of the cached compatibility evidence. Re-enable reasoning only with a llama.cpp build that fixes both defects and after the full suite passes.
 
+## Routing evidence (llm.ps1 routing-check)
+
+`llm.ps1 claude` requires `routingEvidenceRef`. `llm.ps1 routing-check` produces local evidence for it:
+
+1. Requires the tunnel and a passing synthetic API suite (it runs `wait`, then the suite).
+2. Starts `claude --print --tools "" --max-turns 1 'Return exactly the word READY.'` in an empty workspace under `private/routing-evidence/`, with exactly the environment `llm.ps1 claude` uses (loopback base URL, model alias, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`). No tools are available to the model, so nothing it generates is executed.
+3. While it runs, the TCP connections of the claude.exe process tree are sampled. PASS requires: every observed remote endpoint is `127.0.0.1` or `::1` on the tunnel port, at least one such connection was seen, the reply is exactly `READY`, and llama.cpp `prompt_tokens_total` increased (the request reached the self-hosted model).
+4. `-EnforceOutboundBlock` (run from an elevated PowerShell) adds a temporary Windows Firewall rule that blocks claude.exe outbound to every non-loopback address for the capture and removes it afterwards. Use it for acceptance: sampling alone can miss very short connections and cannot attribute DNS lookups, while the rule guarantees nothing leaves even if Claude Code tries.
+5. The JSON report records the verdict, Claude Code version, claude.exe SHA256, model alias, image, reasoning mode and observed endpoints. Review it, then set `routingEvidenceRef` to its path. `llm.ps1 claude` refuses a referenced report that is not a PASS or was captured with a different Claude Code version; re-run the check after every Claude Code update.
+
+The check covers claude.exe and its child processes only. Extensions, hooks, MCP servers or plugins configured for the assessment workspace can open their own connections; review them separately (AGENTS.md).
+
 ## CLI acceptance
 Review the installed Claude Code version and effective managed/user/project settings with the administrator. Verify the approved network boundary prevents unintended external inference and other unapproved external connections; preserve required SSM connectivity. The wrapper does not implement that network boundary. Only after approval and independent verification run:
 
