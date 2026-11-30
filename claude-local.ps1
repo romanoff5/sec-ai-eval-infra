@@ -103,9 +103,16 @@ if ($LASTEXITCODE -ne 0) {
 }
 if (-not $quick -and -not $VerifyOnly) { Write-CompatEvidence }
 if ($VerifyOnly) { return }
-$compactWindow = [string][int][Math]::Floor([int]$context * 0.75)
 # Keep per-response output well inside the small self-hosted window.
-$maxOutput = [string][int][Math]::Min(16384, [Math]::Floor([int]$context / 4))
+$maxOutput = [int][Math]::Min(16384, [Math]::Floor([int]$context / 4))
+# Claude Code 2.1.311 clamps CLAUDE_CODE_AUTO_COMPACT_WINDOW to at least 100k tokens (observed live,
+# 2026-12-01). A smaller server context would overflow before compaction, so refuse it.
+$minCompact = 100000
+if ([int]$context -lt $minCompact + $maxOutput) {
+    throw "Context $context is too small for Claude Code: it compacts no earlier than $minCompact tokens plus $maxOutput output. Use a profile with at least 131072."
+}
+$compactWindow = [string][int][Math]::Max($minCompact, [Math]::Floor([int]$context * 0.75))
+$maxOutput = [string]$maxOutput
 $settings = @{
     ANTHROPIC_BASE_URL = $baseUrl
     ANTHROPIC_AUTH_TOKEN = 'local-session'
@@ -171,7 +178,9 @@ function Invoke-RoutingEvidence {
         }
         $before = Get-PromptTokensTotal
         $psi = [Diagnostics.ProcessStartInfo]::new($claudeExe)
-        foreach ($a in @('--model', $alias, '--print', '--tools', '', '--max-turns', '1', 'Return exactly the word READY.')) { $psi.ArgumentList.Add($a) }
+        # The debug log (private, per run) shows what the client waits on; blocked connects leave no TCP entry.
+        $debugLog = Join-Path $work 'claude-debug.log'
+        foreach ($a in @('--model', $alias, '--print', '--tools', '', '--max-turns', '1', '--debug-file', $debugLog, 'Return exactly the word READY.')) { $psi.ArgumentList.Add($a) }
         $psi.WorkingDirectory = $work
         $psi.UseShellExecute = $false
         $psi.RedirectStandardOutput = $true
@@ -208,6 +217,7 @@ function Invoke-RoutingEvidence {
         outbound_block_enforced = [bool]$EnforceOutboundBlock; samples = $samples
         observed_endpoints = @($observed); external_endpoints = $verdict.External; connection_attempts = @($attempts)
         timed_out = $timedOut; timeout_seconds = $TimeoutSeconds; prompt_tokens_delta = $delta; stderr_tail = $stderrTail
+        debug_log = $debugLog
         tools = 'none (--tools "")'
         limitations = 'TCP polling of the claude process tree can miss very short-lived connections and does not attribute DNS lookups; -EnforceOutboundBlock closes that gap for claude.exe. Re-run after Claude Code updates.'
     } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $report -Encoding utf8
