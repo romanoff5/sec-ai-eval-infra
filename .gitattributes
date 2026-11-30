@@ -1,0 +1,6 @@
+# Guest scripts and Terraform must keep LF even on Windows checkouts (core.autocrlf=true):
+# CRLF user data breaks the bash shebang, so no guest deadline/idle/Spot handler is armed.
+*.tftpl text eol=lf
+*.sh text eol=lf
+*.tf text eol=lf
+*.hcl text eol=lf

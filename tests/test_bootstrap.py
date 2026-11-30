@@ -62,6 +62,16 @@ class BootstrapTests(unittest.TestCase):
         for key in keys:
             self.assertRegex(main, rf"\b{key}\s*=")
 
+    def test_user_data_line_endings_enforced(self):
+        # Windows checkouts with core.autocrlf=true produced a CRLF template; CRLF user data
+        # never executes, so no guest deadline/idle/Spot handler would be armed.
+        attributes = (ROOT / ".gitattributes").read_text(encoding="utf-8").splitlines()
+        self.assertIn("*.tftpl text eol=lf", attributes)
+        main = (ROOT / "main.tf").read_text(encoding="utf-8")
+        self.assertRegex(main, r'bootstrap = replace\(templatefile\("\$\{path\.module\}/bootstrap\.sh\.tftpl"')
+        self.assertIn('}), "\\r\\n", "\\n")', main)
+        self.assertIn('!strcontains(local.bootstrap, "\\r")', main)
+
     def test_shell_syntax(self):
         bash = bash_path()
         self.assertIsNotNone(bash, "Git Bash/bash is required for offline validation (set SEC_AI_BASH)")

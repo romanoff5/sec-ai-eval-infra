@@ -51,7 +51,9 @@ resource "aws_ebs_volume" "models" {
 }
 locals {
   model_api_alias = "local-${lower(var.model_sha256)}-c${var.context_size}"
-  bootstrap = templatefile("${path.module}/bootstrap.sh.tftpl", {
+  # Normalize line endings: a CRLF checkout would otherwise produce a "#!/bin/bash<CR>" shebang
+  # that never runs, leaving the instance without its deadline, idle and Spot handlers.
+  bootstrap = replace(templatefile("${path.module}/bootstrap.sh.tftpl", {
     volume_id            = aws_ebs_volume.models.id
     model_url            = var.model_url
     model_filename       = "${lower(var.model_sha256)}.gguf"
@@ -66,7 +68,7 @@ locals {
     max_runtime_hours    = var.max_runtime_hours
     idle_timeout_minutes = var.idle_timeout_minutes
     session_idle_minutes = var.connected_idle_timeout_minutes
-  })
+  }), "\r\n", "\n")
   # Base64 length minus padding gives the exact UTF-8 byte count.
   bootstrap_base64 = base64encode(local.bootstrap)
   bootstrap_bytes  = floor(length(local.bootstrap_base64) * 3 / 4) - (endswith(local.bootstrap_base64, "==") ? 2 : endswith(local.bootstrap_base64, "=") ? 1 : 0)
@@ -114,6 +116,10 @@ resource "aws_instance" "llm" {
     precondition {
       condition     = var.model_size_bytes > 0 && var.min_host_ram_mib > 0 && var.min_gpu_vram_mib > 0 && var.model_size_bytes + 4 * 1073741824 <= var.models_disk_gib * 1073741824
       error_message = "Compute requires reviewed model sizing and sufficient EBS capacity (including 4 GiB reserve)."
+    }
+    precondition {
+      condition     = !strcontains(local.bootstrap, "\r")
+      error_message = "Rendered EC2 user data must use LF line endings only."
     }
     precondition {
       condition     = local.bootstrap_bytes <= 16384
