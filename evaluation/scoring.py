@@ -22,7 +22,10 @@ def strict_json(text):
     def reject_constant(_):
         raise ValueError("nonfinite JSON value")
 
-    return json.loads(text, object_pairs_hook=pairs, parse_constant=reject_constant)
+    try:
+        return json.loads(text, object_pairs_hook=pairs, parse_constant=reject_constant)
+    except RecursionError:
+        raise ValueError("JSON nesting exceeds parser limit") from None
 
 
 def require(condition, reason):
