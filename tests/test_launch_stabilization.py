@@ -44,6 +44,38 @@ class LaunchStabilizationTests(unittest.TestCase):
 """
         self.assertEqual(self.run_ps(script), ["FAIL", "PASS", "UNKNOWN", "PASS"])
 
+    def test_auto_selection_picks_cheapest_eligible_candidate(self):
+        script = function("llm.ps1", "Select-AutoCandidate") + """
+function Row($p, $price, $max, $score, $vcpu) { [pscustomobject]@{ Profile=$p; Price=$price; MaxPrice=$max; Score=$score; VCpus=$vcpu; QuotaVCpus=8 } }
+$rows = @(
+  (Row 'g6e' 0.69 0.80 9 4),
+  (Row 'g7'  0.48 0.60 8 8),
+  (Row 'g7-tie' 0.48 0.60 9 8),
+  (Row 'over-max' 0.30 0.25 10 4),
+  (Row 'low-score' 0.20 0.60 4 4),
+  (Row 'no-score' 0.10 0.60 $null 4),
+  (Row 'no-quote' $null 0.60 10 4),
+  (Row 'too-big' 0.15 0.60 10 16))
+(Select-AutoCandidate $rows 5).Profile
+($rows | ForEach-Object { $_.Profile + '=' + $_.Reason }) -join ';'
+$none = @((Row 'x' 0.70 0.60 9 4))
+if ($null -eq (Select-AutoCandidate $none 5)) { 'NONE' }
+"""
+        out = self.run_ps(script)
+        self.assertEqual(out[0], "g7-tie")
+        reasons = dict(item.split("=", 1) for item in out[1].split(";"))
+        self.assertEqual(reasons["over-max"], "price above profile max")
+        self.assertEqual(reasons["low-score"], "placement score below 5")
+        self.assertEqual(reasons["no-score"], "placement score unavailable")
+        self.assertEqual(reasons["no-quote"], "no Spot quote")
+        self.assertEqual(reasons["too-big"], "vCPUs exceed Spot quota")
+        self.assertEqual(out[2], "NONE")
+
+    def test_auto_selection_has_no_fallback_and_limited_commands(self):
+        text = (ROOT / "llm.ps1").read_text(encoding="utf-8")
+        self.assertIn("-Model auto applies only to start, resume, preflight and plan", text)
+        self.assertIn("It is not replaced by another candidate if the launch fails", text)
+
     def test_only_exact_aws_managed_ssm_policy_is_accepted(self):
         script = function("preflight.ps1", "Get-ProfileVerdict") + """
 $ssm = [pscustomobject]@{PolicyArn='arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore'}

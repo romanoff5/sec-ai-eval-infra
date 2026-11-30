@@ -26,6 +26,12 @@ ssm_instance_profile            = "sec-ai-eval-ssm-profile"   # instance profile
 
 The CLI reads the authorized AZ, subnet and instance profile from infrastructure tfvars, not model profiles. The AZ defaults to eu-north-1a. An explicitly authorized different AZ is supported for fresh storage, but not an implicit migration of an existing disk.
 
+## Automatic candidate selection
+
+`llm.ps1 start -Model auto` (also `resume`, `preflight`, `plan`) chooses among the profiles listed in config `autoCandidates`, which the operator has reviewed for sizing, price limit and budget. For each candidate it reads, without launching anything: the newest Spot price in the authorized AZ, the AWS Spot placement score (1-10) for that AZ, and the instance vCPUs against the Spot G/VT quota. A candidate is eligible when the price is at or below its own `spot_max_price`, the score is at least `autoMinPlacementScore` (default 5) and the vCPUs fit the quota. The cheapest eligible one wins; ties go to the higher score. The selected profile then goes through the unchanged preflight, reviewed plan and typed `START`.
+
+It never raises a price, changes AZ, uses On-Demand or moves storage. If the launch of the selected candidate fails or is interrupted, nothing else is tried automatically; run `status`, reconcile with `stop` if needed, and start again. A placement score is an estimate, not a reservation; scores that cannot be read (permissions or API limits) exclude that candidate.
+
 ## Daily workflow
 
 Run from any directory, using the script's full path (or add the repository to PATH):
