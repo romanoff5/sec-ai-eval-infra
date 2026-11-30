@@ -5,6 +5,12 @@ param(
     [switch]$SyntheticSmoke,
     [switch]$ApprovedLocalRouting,
     [switch]$NetworkIsolationVerified,
+    # Capture independent routing evidence: one tool-less synthetic Claude CLI request while the
+    # process tree's TCP connections are recorded. Writes private/routing-evidence/<utc>.json.
+    [switch]$RoutingEvidence,
+    # With -RoutingEvidence: temporary Windows Firewall rule blocking claude.exe outbound to all
+    # non-loopback addresses for the capture (requires an elevated PowerShell; removed afterwards).
+    [switch]$EnforceOutboundBlock,
     # Run the full synthetic API suite even when matching recent evidence exists.
     [switch]$FullCheck,
     [ValidateRange(1024,65535)][int]$LocalPort = 8080,
@@ -15,8 +21,10 @@ param(
     [string[]]$ClaudeArgs = @()
 )
 $ErrorActionPreference = 'Stop'
-if ($VerifyOnly -and $SyntheticSmoke) { throw 'Choose VerifyOnly or SyntheticSmoke, not both.' }
-if (-not $VerifyOnly -and (-not $ApprovedLocalRouting -or -not $NetworkIsolationVerified)) {
+if (@($VerifyOnly, $SyntheticSmoke, $RoutingEvidence | Where-Object { $_ }).Count -gt 1) { throw 'Choose one of VerifyOnly, SyntheticSmoke or RoutingEvidence.' }
+if ($EnforceOutboundBlock -and -not $RoutingEvidence) { throw '-EnforceOutboundBlock applies only to -RoutingEvidence.' }
+# RoutingEvidence is the step that produces the routing evidence; it sends no tools and one fixed prompt.
+if (-not $VerifyOnly -and -not $RoutingEvidence -and (-not $ApprovedLocalRouting -or -not $NetworkIsolationVerified)) {
     throw 'Interactive/CLI smoke launch requires approved routing and independently verified outbound isolation. Read docs/claude-compatibility.md.'
 }
 function Get-StateOutput([string]$Name, [switch]$Optional) {
@@ -108,6 +116,91 @@ $settings = @{
     CLAUDE_CODE_MAX_OUTPUT_TOKENS = $maxOutput
     NO_PROXY = (@($env:NO_PROXY,'127.0.0.1','localhost') | Where-Object { $_ }) -join ','
 }
+# Pure verdict (unit-tested): only loopback connections to the tunnel port are allowed, at least one
+# must be observed, the reply must be exact and the self-hosted server must have processed tokens.
+function Get-RoutingVerdict($Observed, [int]$Port, [bool]$ReplyOk, [double]$TokenDelta) {
+    $endpoints = @($Observed | Where-Object { $_ })
+    $allowed = @("127.0.0.1|$Port", "::1|$Port")
+    $external = @($endpoints | Where-Object { $_ -notin $allowed })
+    $sawTunnel = @($endpoints | Where-Object { $_ -in $allowed }).Count -gt 0
+    $reasons = @()
+    if ($external.Count) { $reasons += 'non-tunnel connection observed' }
+    if (-not $sawTunnel) { $reasons += 'no tunnel connection observed' }
+    if (-not $ReplyOk) { $reasons += 'synthetic reply mismatch' }
+    if ($TokenDelta -le 0) { $reasons += 'self-hosted server processed no prompt tokens' }
+    return [pscustomobject]@{ Status = $(if ($reasons.Count) { 'FAIL' } else { 'PASS' }); External = $external; Reasons = $reasons }
+}
+function Get-PromptTokensTotal {
+    $m = Invoke-WebRequest -Uri "http://127.0.0.1:$LocalPort/metrics" -TimeoutSec 10 -NoProxy
+    $line = @($m.Content -split "`n" | Where-Object { $_ -match '^llamacpp:prompt_tokens_total\s' })[0]
+    if (-not $line) { throw 'llama.cpp metrics unavailable through the tunnel' }
+    return [double]::Parse(($line -split '\s+')[1], [Globalization.CultureInfo]::InvariantCulture)
+}
+function Get-ProcessTree([int]$RootId) {
+    $all = Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId
+    $ids = [System.Collections.Generic.HashSet[int]]::new()
+    $null = $ids.Add($RootId)
+    do {
+        $added = 0
+        foreach ($p in $all) { if ($ids.Contains([int]$p.ParentProcessId) -and $ids.Add([int]$p.ProcessId)) { $added++ } }
+    } while ($added)
+    return [int[]]@($ids)
+}
+function Invoke-RoutingEvidence {
+    $claudeExe = (Get-Command claude -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $dir = Join-Path $PSScriptRoot 'private/routing-evidence'
+    $work = Join-Path $dir ('workspace-' + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Force -Path $work
+    $observed = [System.Collections.Generic.HashSet[string]]::new()
+    $rule = $null
+    try {
+        if ($EnforceOutboundBlock) {
+            $rule = 'sec-ai-eval-routing-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+            # Loopback (127.0.0.0/8, ::1) stays reachable; everything else is blocked for claude.exe.
+            New-NetFirewallRule -Name $rule -DisplayName $rule -Direction Outbound -Action Block -Profile Any -Program $claudeExe `
+                -RemoteAddress @('0.0.0.0-126.255.255.255', '128.0.0.0-255.255.255.255', '::', '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff') -ErrorAction Stop | Out-Null
+        }
+        $before = Get-PromptTokensTotal
+        $psi = [Diagnostics.ProcessStartInfo]::new($claudeExe)
+        foreach ($a in @('--model', $alias, '--print', '--tools', '', '--max-turns', '1', 'Return exactly the word READY.')) { $psi.ArgumentList.Add($a) }
+        $psi.WorkingDirectory = $work
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $proc = [Diagnostics.Process]::Start($psi)
+        $stdout = $proc.StandardOutput.ReadToEndAsync()
+        $null = $proc.StandardError.ReadToEndAsync()
+        $deadline = [datetime]::UtcNow.AddSeconds($TimeoutSeconds)
+        $samples = 0
+        while (-not $proc.HasExited -and [datetime]::UtcNow -lt $deadline) {
+            $tree = Get-ProcessTree $proc.Id
+            Get-NetTCPConnection -OwningProcess $tree -ErrorAction SilentlyContinue | Where-Object { $_.State -notin 'Listen', 'Bound' } |
+                ForEach-Object { $null = $observed.Add("$($_.RemoteAddress)|$($_.RemotePort)") }
+            $samples++
+        }
+        if (-not $proc.HasExited) { $proc.Kill($true); throw 'Claude CLI timed out during routing capture' }
+        $proc.WaitForExit()
+        $replyOk = $proc.ExitCode -eq 0 -and $stdout.Result.Trim() -ceq 'READY'
+        $delta = (Get-PromptTokensTotal) - $before
+    } finally {
+        if ($rule) { Remove-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue }
+    }
+    $verdict = Get-RoutingVerdict @($observed) $LocalPort $replyOk $delta
+    $report = Join-Path $dir ([datetime]::UtcNow.ToString('yyyyMMddTHHmmssZ') + '.json')
+    [ordered]@{
+        schema_version = 1; kind = 'claude-routing-evidence'; status = $verdict.Status; reasons = $verdict.Reasons
+        completed_utc = [datetime]::UtcNow.ToString('o'); claude_version = $claudeVersion
+        claude_exe_sha256 = (Get-FileHash -LiteralPath $claudeExe -Algorithm SHA256).Hash.ToLowerInvariant()
+        alias = $alias; image = $image; reasoning = $reasoning; local_port = $LocalPort
+        outbound_block_enforced = [bool]$EnforceOutboundBlock; samples = $samples
+        observed_endpoints = @($observed); external_endpoints = $verdict.External; prompt_tokens_delta = $delta
+        tools = 'none (--tools "")'
+        limitations = 'TCP polling of the claude process tree can miss very short-lived connections and does not attribute DNS lookups; -EnforceOutboundBlock closes that gap for claude.exe. Re-run after Claude Code updates.'
+    } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $report -Encoding utf8
+    Write-Host "Routing evidence $($verdict.Status): $report"
+    if ($verdict.Status -ne 'PASS') { throw ('Routing evidence failed: ' + ($verdict.Reasons -join '; ')) }
+    Write-Host 'Review the report, then set routingEvidenceRef in llm.config.json to its path.' -ForegroundColor Green
+}
 $old = @{}
 $smokeDir = $null
 $pushed = $false
@@ -116,7 +209,9 @@ try {
         $old[$key] = [Environment]::GetEnvironmentVariable($key,'Process')
         [Environment]::SetEnvironmentVariable($key,$settings[$key],'Process')
     }
-    if ($SyntheticSmoke) {
+    if ($RoutingEvidence) {
+        Invoke-RoutingEvidence
+    } elseif ($SyntheticSmoke) {
         $smokeDir = Join-Path ([IO.Path]::GetTempPath()) ("sec-ai-compat-" + [guid]::NewGuid().ToString('N'))
         $null = New-Item -ItemType Directory -Path $smokeDir
         Push-Location $smokeDir

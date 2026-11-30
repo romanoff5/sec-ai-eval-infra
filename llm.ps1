@@ -3,7 +3,7 @@
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('help','status','preflight','plan','start','resume','connect','wait','verify','claude','stop','models','diagnostics','launch-diagnostics')]
+    [ValidateSet('help','status','preflight','plan','start','resume','connect','wait','verify','claude','stop','models','diagnostics','launch-diagnostics','routing-check')]
     [string]$Command = 'help',
     # Private configuration (never in Git). See docs/operations.md.
     [string]$Config = (Join-Path $HOME '.sec-ai-eval/llm.config.json'),
@@ -17,6 +17,8 @@ param(
     [switch]$Yes,
     # Second, explicit gate for a profile with purchase_option = on-demand (start/resume only).
     [switch]$AllowOnDemand,
+    # routing-check: temporary firewall block for claude.exe to non-loopback addresses (elevated shell).
+    [switch]$EnforceOutboundBlock,
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest = @()
 )
 $ErrorActionPreference = 'Stop'
@@ -59,6 +61,8 @@ Other:
   llm.ps1 models                 List private model profiles and the deployed model
   llm.ps1 diagnostics [-Remote]  Local tool/tunnel/identity checks; -Remote adds guest logs via SSM
   llm.ps1 launch-diagnostics     Read-only recent RunInstances errors for selected type/subnet
+  llm.ps1 routing-check [-EnforceOutboundBlock]  Tool-less Claude CLI request with connection capture;
+                                 writes private/routing-evidence/<utc>.json for routingEvidenceRef
 
 Paid operations always show the reviewed plan and require typing START. stop accepts -Yes.
 Nothing is relaunched automatically after failure, Spot interruption or deadline.
@@ -393,6 +397,14 @@ function Invoke-Claude($c) {
     if (-not $c.routingEvidenceRef -or "$($c.routingEvidenceRef)".Trim().Length -eq 0) {
         Fail 'routingEvidenceRef is empty in config. Record your independent routing/egress verification reference there first (docs/claude-compatibility.md).'
     }
+    # A local routing report must be a PASS for the installed Claude Code version.
+    $ref = "$($c.routingEvidenceRef)".Trim()
+    if ($ref -match '[.]json$' -and (Test-Path -LiteralPath $ref -PathType Leaf)) {
+        $r = Get-Content -LiteralPath $ref -Raw | ConvertFrom-Json
+        $installed = ((& claude --version) -join ' ').Trim()
+        if ($r.kind -ne 'claude-routing-evidence' -or $r.status -ne 'PASS') { Fail "routingEvidenceRef report is not a PASS: $ref" }
+        if ($r.claude_version -cne $installed) { Fail "Routing evidence was captured with Claude Code '$($r.claude_version)', installed is '$installed'. Run llm.ps1 routing-check again." }
+    }
     $p = @{ ApprovedLocalRouting = $true; NetworkIsolationVerified = $true; LocalPort = $LocalPort; ClaudeArgs = $Rest }
     if ($FullCheck) { $p.FullCheck = $true }
     & (Join-Path $Root 'claude-local.ps1') @p
@@ -490,6 +502,13 @@ switch ($Command) {
         & (Join-Path $Root 'claude-local.ps1') -VerifyOnly -LocalPort $LocalPort
     }
     'claude'      { Invoke-Claude $cfg }
+    'routing-check' {
+        & (Join-Path $Root 'wait-ready.ps1') -LocalPort $LocalPort
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $p = @{ RoutingEvidence = $true; LocalPort = $LocalPort }
+        if ($EnforceOutboundBlock) { $p.EnforceOutboundBlock = $true }
+        & (Join-Path $Root 'claude-local.ps1') @p
+    }
     'stop'        { Invoke-Stop $cfg }
     'models'      { Invoke-Models $cfg }
     'diagnostics' { Invoke-Diagnostics $cfg }

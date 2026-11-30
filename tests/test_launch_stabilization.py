@@ -71,6 +71,32 @@ if ($null -eq (Select-AutoCandidate $none 5)) { 'NONE' }
         self.assertEqual(reasons["too-big"], "vCPUs exceed Spot quota")
         self.assertEqual(out[2], "NONE")
 
+    def test_routing_verdict(self):
+        script = function("claude-local.ps1", "Get-RoutingVerdict") + """
+(Get-RoutingVerdict @('127.0.0.1|8080') 8080 $true 12).Status
+(Get-RoutingVerdict @('127.0.0.1|8080','::1|8080') 8080 $true 12).Status
+$v = Get-RoutingVerdict @('127.0.0.1|8080','160.79.104.10|443') 8080 $true 12; $v.Status; $v.External -join ','
+(Get-RoutingVerdict @('127.0.0.1|8081') 8080 $true 12).Reasons -join ';'
+(Get-RoutingVerdict @() 8080 $true 12).Reasons -join ';'
+(Get-RoutingVerdict @('127.0.0.1|8080') 8080 $false 12).Reasons -join ';'
+(Get-RoutingVerdict @('127.0.0.1|8080') 8080 $true 0).Reasons -join ';'
+"""
+        self.assertEqual(self.run_ps(script), [
+            "PASS", "PASS", "FAIL", "160.79.104.10|443",
+            "non-tunnel connection observed;no tunnel connection observed",
+            "no tunnel connection observed",
+            "synthetic reply mismatch",
+            "self-hosted server processed no prompt tokens"])
+
+    def test_routing_capture_is_tool_less_and_cleans_up(self):
+        local = (ROOT / "claude-local.ps1").read_text(encoding="utf-8")
+        llm = (ROOT / "llm.ps1").read_text(encoding="utf-8")
+        self.assertIn("@('--model', $alias, '--print', '--tools', '', '--max-turns', '1', 'Return exactly the word READY.')", local)
+        self.assertIn("finally {\n        if ($rule) { Remove-NetFirewallRule -Name $rule", local)
+        self.assertIn("-not $RoutingEvidence -and (-not $ApprovedLocalRouting -or -not $NetworkIsolationVerified)", local)
+        self.assertIn("routingEvidenceRef report is not a PASS", llm)
+        self.assertIn("Run llm.ps1 routing-check again.", llm)
+
     def test_on_demand_price_verdict(self):
         def product(price, unit="Hrs"):
             return json.dumps({"terms": {"OnDemand": {"X.Y": {"priceDimensions": {"X.Y.Z": {"unit": unit, "pricePerUnit": {"USD": price}}}}}}})
