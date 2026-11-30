@@ -12,6 +12,8 @@ Requirements: PowerShell 7+, Git, Terraform >=1.7, Python >=3.9 and working Bash
 
 Only a successful run writes a fresh private/ci-*.json with the exact commit. No PASS record is pre-generated. Keep the actual console logs privately. The gate is not proof of authenticity of those logs.
 
+The GitHub Actions offline workflow is an additional independent regression check. It uses path-based selection for PR/main events, full checks for manual dispatch, and a stable aggregate result. A skipped or scoped remote check does not satisfy Gate A. Retain the local exact-commit CI record and complete live acceptance separately.
+
 ## Gate B — live acceptance (separate authorization)
 Create private/acceptance.json from docs/acceptance.example.json, replace commit with the exact tested HEAD, and record PASS only after evidence review. Each PASS requires a private evidence reference. A FAIL or PENDING remains blocking.
 
