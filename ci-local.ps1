@@ -38,7 +38,7 @@ try {
     Expand-Archive -LiteralPath $archive -DestinationPath $source
     # Prevent inherited CLI arguments, provider caches, profiles and TF_VAR overrides.
     foreach ($item in Get-ChildItem Env:) {
-        if ($item.Name -match '^(AWS_|TF_)') {
+        if ($item.Name -match '^(AWS_|TF_|PYTHONPATH$|PYTHONHOME$|PYTHONSTARTUP$|BASH_ENV$)') {
             $old[$item.Name] = $item.Value
             [Environment]::SetEnvironmentVariable($item.Name,$null,'Process')
         }
