@@ -12,6 +12,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Cannot read local Terraform outputs' }
     $outputs = $raw | ConvertFrom-Json
 } finally { Pop-Location }
+if ($outputs.expected_account_id.value -ne $ExpectedAccountId) { throw 'Expected account differs from Terraform state; no AWS requests made' }
 if (-not $Profile) { $Profile = $outputs.aws_profile.value }
 $volumeId = $outputs.models_volume_id.value
 $instanceId = $outputs.instance_id.value
