@@ -1,6 +1,7 @@
 """Validate v1 benchmark journals and rebuild metrics from normalized trials."""
 import datetime
 import hashlib
+import json
 import math
 import re
 import uuid
@@ -36,7 +37,7 @@ def hash_ok(value):
 
 
 def canonical(value):
-    return __import__("json").dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 def validate_header(h, data, digest):
@@ -126,6 +127,18 @@ def validate_trial(r, selected, case):
     return clean
 
 
+def latency_summary(values):
+    """Nearest-rank quantiles over observed samples, not missing requests."""
+    ordered = sorted(values)
+    n = len(ordered)
+    return {
+        "samples": n,
+        "mean_seconds": round(sum(ordered) / n, 6) if n else None,
+        "p50_seconds": ordered[math.ceil(0.50 * n) - 1] if n else None,
+        "p95_seconds": ordered[math.ceil(0.95 * n) - 1] if n else None,
+    }
+
+
 def metrics_for(header, cases, rows, elapsed):
     metrics = summarize(rows, header["planned"])
     by_category = {}
@@ -136,6 +149,11 @@ def metrics_for(header, cases, rows, elapsed):
     rate = header["hourly_usd_declared"]
     cost = elapsed * rate / 3600 if elapsed is not None and rate is not None else None
     return dict(metrics=metrics, by_category=by_category, observed_usage=usage,
+                latency={
+                    "attempted_trials": latency_summary([r["elapsed_seconds"] for r in rows]),
+                    "generation_requests_with_usage": latency_summary(
+                        [r["generation_request_seconds"] for r in rows if "usage" in r]),
+                },
                 estimated_benchmark_compute_usd=round(cost, 6) if cost is not None else None,
                 estimated_compute_usd_per_pass=round(cost / metrics["passed"], 6)
                 if cost is not None and metrics["passed"] else None)
