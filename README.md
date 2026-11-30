@@ -69,18 +69,18 @@ Once status is SSM_READY, in the Terraform directory run:
 .\connect.ps1
 ~~~
 
-The script uses the AWS profile from Terraform state unless -Profile is specified. Keep the tunnel open and in another PowerShell:
+The script uses the AWS profile from Terraform state unless -Profile is specified, and verifies the caller account against state before opening the tunnel. Keep the tunnel open and in another PowerShell:
 
 ~~~powershell
 .\wait-ready.ps1
-Invoke-RestMethod http://127.0.0.1:8080/health
-$body = @{model='local-model'; max_tokens=128; messages=@(@{role='user';content='Reply with the word READY and nothing else.'})} | ConvertTo-Json -Depth 8
-Invoke-RestMethod -Uri http://127.0.0.1:8080/v1/messages -Method Post -Headers @{'anthropic-version'='2023-06-01'} -ContentType 'application/json' -Body $body
+.\claude-local.ps1 -VerifyOnly
 ~~~
 
-For diagnostics use an authorized SSM session, journalctl -u local-llm, nvidia-smi and docker logs. If out of memory, reduce context to 16384 or explicitly lower gpu_layers. Dense Q8 models offload layers, not sparse experts.
+v0.5 verifies the expected model hash-based alias, model path and actual context using the local inference API before making synthetic compatibility requests. The checks cover token counting, Messages, SSE streaming, single/multiple tools and tool-result roundtrips. No generated tool calls are executed. An optional overflow probe is separate from the default suite.
 
-Run claude-local.ps1 from your local project directory with the tunnel running. Verify model routing, ordinary read-only file/tool calls, tool results, streaming and compaction on a synthetic repository. Managed Enterprise settings may override model configuration; do not bypass admin controls. The loopback-only API is protected by SSM access; the placeholder auth token is not an API secret. Never expose port 8080 publicly.
+For CLI smoke testing or interactive Claude Code, read [Claude Code compatibility and approval requirements](docs/claude-compatibility.md). Only use an approved local-routing configuration and independently verified outbound isolation. The launcher will not override a host-managed provider or a conflicting explicit provider configuration; stop and consult the administrator if settings conflict. The launcher does not itself enforce the firewall or prove the route used by Claude Code. The loopback-only API is protected by SSM access; the placeholder auth token is not an API secret. Never expose port 8080 publicly.
+
+For diagnostics use an authorized SSM session, journalctl -u local-llm, nvidia-smi and docker logs. If out of memory, reduce context to 16384 or explicitly lower gpu_layers. Dense Q8 models offload layers, not sparse experts.
 
 ## Pause, resume and upgrade
 
@@ -88,4 +88,4 @@ Set compute_enabled=false, review plan and apply to remove compute and detach di
 
 ## Validation status
 
-v0.4 implementation candidate (includes unmerged v0.2 and v0.3 changes). AWS launch, shutdown behavior, GPU runtime, metrics, and Claude Code compatibility require live validation. Terraform provider lockfile is retained. No live security testing or deployment is included. Run `./ci-local.ps1` with Terraform >= 1.7, Python and Bash for offline validation (initial provider installation requires registry access).
+v0.5 implementation candidate (includes unmerged v0.2–v0.4 changes). The 23 compatibility unit tests passed offline; actual model/Claude Code compatibility, network isolation and compaction still require live acceptance. AWS launch, shutdown behavior, GPU runtime, metrics, and Claude Code compatibility require live validation. Terraform provider lockfile is retained. No live security testing or deployment is included. Run `./ci-local.ps1` with Terraform >= 1.7, Python and Bash for offline validation (initial provider installation requires registry access).
