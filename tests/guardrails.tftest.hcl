@@ -112,3 +112,15 @@ run "content_addressed_cache" {
     error_message = "Cache path must use the full content checksum."
   }
 }
+
+run "api_alias_binds_hash_and_context" {
+  command = plan
+  variables {
+    compute_enabled = true
+    context_size    = 16384
+  }
+  assert {
+    condition     = output.model_api_alias == "local-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-c16384"
+    error_message = "API alias must bind the full artifact SHA256 and context."
+  }
+}
