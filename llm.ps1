@@ -20,6 +20,16 @@ param(
 $ErrorActionPreference = 'Stop'
 $Root = $PSScriptRoot
 
+# Terminals opened before a tool was installed keep a stale PATH. If the Session Manager
+# plugin is missing, append any persisted Machine/User PATH entries this process lacks
+# (child scripts and 'aws ssm start-session' inherit it). Nothing is written back.
+if ($IsWindows -and -not (Get-Command session-manager-plugin -ErrorAction SilentlyContinue)) {
+    $current = @($env:Path -split ';' | Where-Object { $_ })
+    $persisted = @([Environment]::GetEnvironmentVariable('Path','Machine'), [Environment]::GetEnvironmentVariable('Path','User')) -join ';'
+    $missing = @($persisted -split ';' | Where-Object { $_ -and $current -notcontains $_ } | Select-Object -Unique)
+    if ($missing.Count -gt 0) { $env:Path = (@($current) + $missing) -join ';' }
+}
+
 function Write-Step([string]$Text) { Write-Host "==> $Text" -ForegroundColor Cyan }
 function Fail([string]$Text) { Write-Host "ERROR: $Text" -ForegroundColor Red; exit 1 }
 
