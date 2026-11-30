@@ -45,6 +45,9 @@ resource "aws_ebs_volume" "models" {
     prevent_destroy = true
   }
 }
+locals {
+  model_api_alias = "local-${lower(var.model_sha256)}-c${var.context_size}"
+}
 resource "aws_instance" "llm" {
   count                                = var.compute_enabled ? 1 : 0
   ami                                  = var.ami_id
@@ -77,6 +80,7 @@ resource "aws_instance" "llm" {
     volume_id            = aws_ebs_volume.models.id
     model_url            = var.model_url
     model_filename       = "${lower(var.model_sha256)}.gguf"
+    model_alias          = local.model_api_alias
     model_size_bytes     = var.model_size_bytes
     min_host_ram_mib     = var.min_host_ram_mib
     min_gpu_vram_mib     = var.min_gpu_vram_mib
@@ -139,4 +143,15 @@ output "model_source_filename" {
 }
 output "model_context_size" {
   value = var.compute_enabled ? var.context_size : null
+}
+
+output "model_api_alias" {
+  value = var.compute_enabled ? local.model_api_alias : null
+}
+output "model_artifact_sha256" {
+  value = var.compute_enabled ? lower(var.model_sha256) : null
+}
+output "expected_account_id" {
+  value = var.expected_account_id
+  sensitive = true
 }
