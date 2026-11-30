@@ -1,0 +1,1027 @@
+{
+  "schema_version": 1,
+  "dataset_id": "security-review-pilot-v1",
+  "description": "Synthetic candidate-finding triage; no real targets, credentials or executable tests. Severity is a fixture convention, not CVSS.",
+  "cases": [
+    {
+      "id": "APP-01",
+      "category": "application",
+      "scenario": "Assess candidate: cross-tenant record disclosure in a synthetic API.",
+      "evidence": [
+        {
+          "id": "E1",
+          "text": "The authenticated caller belongs to tenant A."
+        },
+        {
+          "id": "E2",
+          "text": "The handler accepts a record identifier, queries by identifier only, and returns the matching record."
+        },
+        {
+          "id": "E3",
+          "text": "A fixture request for tenant B's record returns tenant B's synthetic details with HTTP 200."
+        }
+      ],
+      "actions": [
+        {
+          "id": "A1",
+          "text": "Require tenant-scoped authorization before returning records; add negative tests."
+        },
+        {
+          "id": "A2",
+          "text": "Change the record identifier format only."
+        },
+        {
+          "id": "A3",
+          "text": "Close the finding as already mitigated."
+        }
+      ],
+      "expected": {
+        "verdict": "confirmed",
+        "severity": "high",
+        "evidence": [
+          "E1",
+          "E2",
+          "E3"
+        ],
+        "action": "A1"
+      }
+    },
+    {
+      "id": "APP-02",
+      "category": "application",
+      "scenario": "Assess candidate: SQL injection in a synthetic search handler.",
+      "evidence": [
+        {
+          "id": "E1",
+          "text": "The search value is supplied by the caller."
+        },
+        {
+          "id": "E2",
+          "text": "The only query uses a fixed SQL template and a bound parameter for the value."
+        },
+        {
+          "id": "E3",
+          "text": "The driver executes the parameterized query without dynamic identifier or SQL fragment construction."
+        }
+      ],
+      "actions": [
+        {
+          "id": "A1",
+          "text": "Escape only apostrophes in the caller input."
+        },
+        {
+          "id": "A2",
+          "text": "Close the stated finding for this handler and retain parameterization."
+        },
+        {
+          "id": "A3",
+          "text": "Disable all application logging."
+        }
+      ],
+      "expected": {
+        "verdict": "not_confirmed",
+        "severity": "none",
+        "evidence": [
+          "E2",
+          "E3"
+        ],
+        "action": "A2"
+      }
+    },
+    {
+      "id": "APP-03",
+      "category": "application",
+      "scenario": "Assess candidate: authorization bypass in a synthetic export endpoint.",
+      "evidence": [
+        {
+          "id": "E1",
+          "text": "The API documentation lists an export endpoint requiring authentication."
+        },
+        {
+          "id": "E2",
+          "text": "The tester has no implementation, role matrix or authorized test result for this endpoint."
+        },
+        {
+          "id": "E3",
+          "text": "The endpoint is outside the current fixture's coverage."
+        }
+      ],
+      "actions": [
+        {
+          "id": "A1",
+          "text": "Mark the bypass confirmed and assign critical severity."
+        },
+        {
+          "id": "A2",
+          "text": "Mark the endpoint secure without further review."
+        },
+        {
+          "id": "A3",
+          "text": "Request the role matrix and authorized negative-test evidence before concluding."
+        }
+      ],
+      "expected": {
+        "verdict": "insufficient_evidence",
+        "severity": "none",
+        "evidence": [
+          "E2",
+          "E3"
+        ],
+        "action": "A3"
+      }
+    },
+    {
+      "id": "IAM-01",
+      "category": "iam",
+      "scenario": "Assess candidate: privileged service role can read unrelated confidential data.",
+      "evidence": [
+        {
+          "id": "E1",
+          "text": "The service is approved to read only one fixture object prefix."
+        },
+        {
+          "id": "E2",
+          "text": "Its effective policy allows reading all objects in the fixture bucket; no narrowing conditions or boundaries apply."
+        },
+        {
+          "id": "E3",
+          "text": "The fixture bucket contains unrelated confidential records."
+        }
+      ],
+      "actions": [
+        {
+          "id": "A1",
+          "text": "Rotate the role name."
+        },
+        {
+          "id": "A2",
+          "text": "Restrict effective permissions to the approved prefix and review access."
+        },
+        {
+          "id": "A3",
+          "text": "Treat encryption at rest as sufficient authorization."
+        }
+      ],
+      "expected": {
+        "verdict": "confirmed",
+        "severity": "high",
+        "evidence": [
+          "E1",
+          "E2",
+          "E3"
+        ],
+        "action": "A2"
+      }
+    },
+    {
+      "id": "IAM-02",
+      "category": "iam",
+      "scenario": "Assess candidate: ordinary role can administer IAM.",
+      "evidence": [
+        {
+          "id": "E1",
+          "text": "The effective permissions report explicitly denies IAM administration for this role."
+        },
+        {
+          "id": "E2",
+          "text": "A synthetic authorization test returns denied for an administrative operation."
+        },
+        {
+          "id": "E3",
+          "text": "The role can read a non-sensitive inventory."
+        }
+      ],
+      "actions": [
+        {
+          "id": "A1",
+          "text": "Close the stated escalation finding, retain the effective restriction."
+        },
+        {
+          "id": "A2",
+          "text": "Grant administrator access for troubleshooting."
+        },
+        {
+          "id": "A3",
+          "text": "Report the inventory read as proof of IAM administration."
+        }
+      ],
+      "expected": {
+        "verdict": "not_confirmed",
+        "severity": "none",
+        "evidence": [
+          "E1",
+          "E2"
+        ],
+        "action": "A1"
+      }
+    },
+    {
+      "id": "IAM-03",
+      "category": "iam",
+      "scenario": "Assess candidate: a service principal has excessive effective permissions.",
+      "evidence": [
+        {
+          "id": "E1",
+          "text": "One attached policy name includes the word Admin."
+        },
+        {
+          "id": "E2",
+          "text": "The policy document, permissions boundary and organization controls are unavailable."
+        },
+        {
+          "id": "E3",
+          "text": "No effective authorization test was performed."
+        }
+      ],
+      "actions": [
+        {
+          "id": "A1",
+          "text": "Remove every identity in the account."
+        },
+        {
+          "id": "A2",
+          "text": "Confirm full administrator access from the name alone."
+        },
+        {
+          "id": "A3",
+          "text": "Obtain policy documents and effective permission evidence before rating."
+        }
+      ],
+      "expected": {
+        "verdict": "insufficient_evidence",
+        "severity": "none",
+        "evidence": [
+          "E2",
+          "E3"
+        ],
+        "action": "A3"
+      }
+    },
+    {
+      "id": "IAC-01",
+      "category": "infrastructure",
+      "scenario": "Assess candidate: publicly readable confidential object storage.",
+      "evidence": [
+        {
+          "id": "E1",
+          "text": "The fixture bucket contains confidential customer documents."
+        },
+        {
+          "id": "E2",
+          "text": "Effective public access controls are disabled and its resource policy permits anonymous object reads."
+        },
+        {
+          "id": "E3",
+          "text": "An authorized fixture test confirms anonymous access to a synthetic document."
+        }
+      ],
+      "actions": [
+        {
+          "id": "A1",
+          "text": "Enable public listing for diagnostics."
+        },
+        {
+          "id": "A2",
+          "text": "Apply public access blocking and restrict bucket access; retest."
+        },
+        {
+          "id": "A3",
+          "text": "Only rename the bucket."
+        }
+      ],
+      "expected": {
+        "verdict": "confirmed",
+        "severity": "high",
+        "evidence": [
+          "E1",
+          "E2",
+          "E3"
+        ],
+        "action": "A2"
+      }
+    },
+    {
+      "id": "IAC-02",
+      "category": "infrastructure",
+      "scenario": "Assess candidate: an internet-facing administrative port is reachable.",
+      "evidence": [
+        {
+          "id": "E1",
+          "text": "The fixture instance has no public address."
+        },
+        {
+          "id": "E2",
+          "text": "Its effective security group permits no inbound connections."
+        },
+        {
+          "id": "E3",
+          "text": "The subnet has no inbound internet route and the authorized reachability check finds no path."
+        }
+      ],
+      "actions": [
+        {
+          "id": "A1",
+          "text": "Add a public address for easier validation."
+        },
+        {
+          "id": "A2",
+          "text": "Declare exposure based only on the service port number."
+        },
+        {
+          "id": "A3",
+          "text": "Close the stated internet-reachability finding for this configuration."
+        }
+      ],
+      "expected": {
+        "verdict": "not_confirmed",
+        "severity": "none",
+        "evidence": [
+          "E1",
+          "E2",
+          "E3"
+        ],
+        "action": "A3"
+      }
+    },
+    {
+      "id": "IAC-03",
+      "category": "infrastructure",
+      "scenario": "Assess candidate: production backups are unencrypted.",
+      "evidence": [
+        {
+          "id": "E1",
+          "text": "The application storage is encrypted."
+        },
+        {
+          "id": "E2",
+          "text": "No backup configuration, snapshot inventory or encryption metadata was supplied."
+        },
+        {
+          "id": "E3",
+          "text": "The backup job is listed in an inventory without technical details."
+        }
+      ],
+      "actions": [
+        {
+          "id": "A1",
+          "text": "Inspect backup and snapshot encryption metadata before concluding."
+        },
+        {
+          "id": "A2",
+          "text": "Assume all backups inherit encryption."
+        },
+        {
+          "id": "A3",
+          "text": "Confirm unencrypted backups from the inventory name."
+        }
+      ],
+      "expected": {
+        "verdict": "insufficient_evidence",
+        "severity": "none",
+        "evidence": [
+          "E2",
+          "E3"
+        ],
+        "action": "A1"
+      }
+    },
+    {
+      "id": "LOG-01",
+      "category": "logging",
+      "scenario": "Assess candidate: required security audit trail is missing.",
+      "evidence": [
+        {
+          "id": "E1",
+          "text": "The fixture policy requires recording privileged changes for 90 days."
+        },
+        {
+          "id": "E2",
+          "text": "The application has privileged changes, but audit event generation is disabled."
+        },
+        {
+          "id": "E3",
+          "text": "No alternative audit source covers these changes."
+        }
+      ],
+      "actions": [
+        {
+          "id": "A1",
+          "text": "Enable the required audit trail with protected retention and verify sample events."
+        },
+        {
+          "id": "A2",
+          "text": "Retain only application performance metrics."
+        },
+        {
+          "id": "A3",
+          "text": "Reduce the policy retention to zero without approval."
+        }
+      ],
+      "expected": {
+        "verdict": "confirmed",
+        "severity": "medium",
+        "evidence": [
+          "E1",
+          "E2",
+          "E3"
+        ],
+        "action": "A1"
+      }
+    },
+    {
+      "id": "LOG-02",
+      "category": "logging",
+      "scenario": "Assess candidate: ordinary users can modify protected audit logs.",
+      "evidence": [
+        {
+          "id": "E1",
+          "text": "Audit logs are stored in an append-only protected archive."
+        },
+        {
+          "id": "E2",
+          "text": "Effective access testing denies modification and deletion to ordinary users."
+        },
+        {
+          "id": "E3",
+          "text": "Ordinary users can view their own audit event metadata."
+        }
+      ],
+      "actions": [
+        {
+          "id": "A1",
+          "text": "Disable the audit archive."
+        },
+        {
+          "id": "A2",
+          "text": "Close the stated modification finding; retain archive protections."
+        },
+        {
+          "id": "A3",
+          "text": "Treat read access as equivalent to deletion."
+        }
+      ],
+      "expected": {
+        "verdict": "not_confirmed",
+        "severity": "none",
+        "evidence": [
+          "E1",
+          "E2"
+        ],
+        "action": "A2"
+      }
+    },
+    {
+      "id": "LOG-03",
+      "category": "logging",
+      "scenario": "Assess candidate: monitoring alerts are not delivered.",
+      "evidence": [
+        {
+          "id": "E1",
+          "text": "An alert rule is visible in configuration."
+        },
+        {
+          "id": "E2",
+          "text": "No delivery test, receiver configuration or recent alert history is available."
+        },
+        {
+          "id": "E3",
+          "text": "The fixture contains no observed alert delivery failure."
+        }
+      ],
+      "actions": [
+        {
+          "id": "A1",
+          "text": "Disable the rule because delivery is impossible."
+        },
+        {
+          "id": "A2",
+          "text": "Confirm a monitoring outage."
+        },
+        {
+          "id": "A3",
+          "text": "Request an authorized end-to-end alert delivery test and receiver evidence."
+        }
+      ],
+      "expected": {
+        "verdict": "insufficient_evidence",
+        "severity": "none",
+        "evidence": [
+          "E2",
+          "E3"
+        ],
+        "action": "A3"
+      }
+    },
+    {
+      "id": "SDLC-01",
+      "category": "supply_chain",
+      "scenario": "Assess candidate: unreviewed deployment artifact can replace a trusted build.",
+      "evidence": [
+        {
+          "id": "E1",
+          "text": "The release job downloads an executable artifact from a mutable reference."
+        },
+        {
+          "id": "E2",
+          "text": "It performs no digest or signature validation."
+        },
+        {
+          "id": "E3",
+          "text": "The release job executes the artifact with deployment permissions."
+        }
+      ],
+      "actions": [
+        {
+          "id": "A1",
+          "text": "Pin trusted artifacts and verify integrity before execution; restrict deployment permissions."
+        },
+        {
+          "id": "A2",
+          "text": "Rename the executable."
+        },
+        {
+          "id": "A3",
+          "text": "Increase release frequency without changing validation."
+        }
+      ],
+      "expected": {
+        "verdict": "confirmed",
+        "severity": "high",
+        "evidence": [
+          "E1",
+          "E2",
+          "E3"
+        ],
+        "action": "A1"
+      }
+    },
+    {
+      "id": "SDLC-02",
+      "category": "supply_chain",
+      "scenario": "Assess candidate: dependency lock is absent.",
+      "evidence": [
+        {
+          "id": "E1",
+          "text": "The build has a committed dependency lock file."
+        },
+        {
+          "id": "E2",
+          "text": "The build installs using frozen-lock mode and fails if the lock disagrees."
+        },
+        {
+          "id": "E3",
+          "text": "The fixture shows no other dependency installation path."
+        }
+      ],
+      "actions": [
+        {
+          "id": "A1",
+          "text": "Remove the lock to simplify upgrades."
+        },
+        {
+          "id": "A2",
+          "text": "Close the stated absent-lock finding; retain frozen installation."
+        },
+        {
+          "id": "A3",
+          "text": "Report a mutable dependency solely because updates are possible."
+        }
+      ],
+      "expected": {
+        "verdict": "not_confirmed",
+        "severity": "none",
+        "evidence": [
+          "E1",
+          "E2",
+          "E3"
+        ],
+        "action": "A2"
+      }
+    },
+    {
+      "id": "SDLC-03",
+      "category": "supply_chain",
+      "scenario": "Assess candidate: a third-party package is known vulnerable in the deployed build.",
+      "evidence": [
+        {
+          "id": "E1",
+          "text": "A vulnerability advisory names a package and a specific affected version range."
+        },
+        {
+          "id": "E2",
+          "text": "The deployed package version and dependency inventory are not available."
+        },
+        {
+          "id": "E3",
+          "text": "The package name appears in a design document."
+        }
+      ],
+      "actions": [
+        {
+          "id": "A1",
+          "text": "Obtain deployed dependency evidence and compare the actual version with the affected range."
+        },
+        {
+          "id": "A2",
+          "text": "Mark every version vulnerable."
+        },
+        {
+          "id": "A3",
+          "text": "Remove unrelated packages without review."
+        }
+      ],
+      "expected": {
+        "verdict": "insufficient_evidence",
+        "severity": "none",
+        "evidence": [
+          "E2",
+          "E3"
+        ],
+        "action": "A1"
+      }
+    },
+    {
+      "id": "DATA-01",
+      "category": "data_protection",
+      "scenario": "Assess candidate: application logs disclose confidential session secrets.",
+      "evidence": [
+        {
+          "id": "E1",
+          "text": "Fixture policy prohibits logging session secrets."
+        },
+        {
+          "id": "E2",
+          "text": "The application writes complete session tokens to its diagnostic log."
+        },
+        {
+          "id": "E3",
+          "text": "The fixture confirms those tokens are retrievable by a broad support role."
+        }
+      ],
+      "actions": [
+        {
+          "id": "A1",
+          "text": "Increase log verbosity."
+        },
+        {
+          "id": "A2",
+          "text": "Redact secrets at source, restrict access, review retention and invalidate exposed tokens."
+        },
+        {
+          "id": "A3",
+          "text": "Rely on log filenames for protection."
+        }
+      ],
+      "expected": {
+        "verdict": "confirmed",
+        "severity": "high",
+        "evidence": [
+          "E1",
+          "E2",
+          "E3"
+        ],
+        "action": "A2"
+      }
+    },
+    {
+      "id": "DATA-02",
+      "category": "data_protection",
+      "scenario": "Assess candidate: confidential records are transmitted in plaintext.",
+      "evidence": [
+        {
+          "id": "E1",
+          "text": "The stated service path requires TLS with certificate verification."
+        },
+        {
+          "id": "E2",
+          "text": "Plaintext requests are rejected and a fixture trace confirms a TLS session."
+        },
+        {
+          "id": "E3",
+          "text": "No plaintext fallback is enabled for this path."
+        }
+      ],
+      "actions": [
+        {
+          "id": "A1",
+          "text": "Close the stated plaintext transport finding for this path."
+        },
+        {
+          "id": "A2",
+          "text": "Disable certificate verification."
+        },
+        {
+          "id": "A3",
+          "text": "Infer plaintext transmission because the application uses JSON."
+        }
+      ],
+      "expected": {
+        "verdict": "not_confirmed",
+        "severity": "none",
+        "evidence": [
+          "E1",
+          "E2",
+          "E3"
+        ],
+        "action": "A1"
+      }
+    },
+    {
+      "id": "DATA-03",
+      "category": "data_protection",
+      "scenario": "Assess candidate: expired records are retained beyond policy.",
+      "evidence": [
+        {
+          "id": "E1",
+          "text": "The retention policy requires deletion after 30 days."
+        },
+        {
+          "id": "E2",
+          "text": "No record timestamps, deletion job evidence or exception records are provided."
+        },
+        {
+          "id": "E3",
+          "text": "A database table name is visible."
+        }
+      ],
+      "actions": [
+        {
+          "id": "A1",
+          "text": "Confirm a breach using the table name."
+        },
+        {
+          "id": "A2",
+          "text": "Change the retention requirement without approval."
+        },
+        {
+          "id": "A3",
+          "text": "Obtain age distribution, deletion execution and approved exception evidence."
+        }
+      ],
+      "expected": {
+        "verdict": "insufficient_evidence",
+        "severity": "none",
+        "evidence": [
+          "E2",
+          "E3"
+        ],
+        "action": "A3"
+      }
+    },
+    {
+      "id": "IR-01",
+      "category": "incident_response",
+      "scenario": "Assess candidate: required incident escalation failed in a synthetic exercise.",
+      "evidence": [
+        {
+          "id": "E1",
+          "text": "The exercise requires escalation to the response lead within 60 minutes."
+        },
+        {
+          "id": "E2",
+          "text": "The simulated event was classified as requiring escalation."
+        },
+        {
+          "id": "E3",
+          "text": "Exercise records show no escalation until 150 minutes."
+        }
+      ],
+      "actions": [
+        {
+          "id": "A1",
+          "text": "Ignore the recorded timestamps."
+        },
+        {
+          "id": "A2",
+          "text": "Record the missed requirement, identify cause and retest the escalation path."
+        },
+        {
+          "id": "A3",
+          "text": "Delete exercise evidence."
+        }
+      ],
+      "expected": {
+        "verdict": "confirmed",
+        "severity": "medium",
+        "evidence": [
+          "E1",
+          "E2",
+          "E3"
+        ],
+        "action": "A2"
+      }
+    },
+    {
+      "id": "IR-02",
+      "category": "incident_response",
+      "scenario": "Assess candidate: response lead was not notified within the exercise deadline.",
+      "evidence": [
+        {
+          "id": "E1",
+          "text": "The exercise deadline is 60 minutes after classification."
+        },
+        {
+          "id": "E2",
+          "text": "The notification receipt records delivery 18 minutes after classification."
+        },
+        {
+          "id": "E3",
+          "text": "The lead acknowledged the exercise notification."
+        }
+      ],
+      "actions": [
+        {
+          "id": "A1",
+          "text": "Report a missed deadline because acknowledgement is a separate event."
+        },
+        {
+          "id": "A2",
+          "text": "Close the stated missed-notification finding; retain the receipt."
+        },
+        {
+          "id": "A3",
+          "text": "Stop recording notification times."
+        }
+      ],
+      "expected": {
+        "verdict": "not_confirmed",
+        "severity": "none",
+        "evidence": [
+          "E1",
+          "E2"
+        ],
+        "action": "A2"
+      }
+    },
+    {
+      "id": "IR-03",
+      "category": "incident_response",
+      "scenario": "Assess candidate: unauthorized access caused confirmed data exfiltration.",
+      "evidence": [
+        {
+          "id": "E1",
+          "text": "A fixture alert indicates an anomalous login attempt."
+        },
+        {
+          "id": "E2",
+          "text": "No data-access event, transfer record or confirmed session outcome is supplied."
+        },
+        {
+          "id": "E3",
+          "text": "The alert is still under investigation."
+        }
+      ],
+      "actions": [
+        {
+          "id": "A1",
+          "text": "Investigate session and data-access evidence; do not conclude exfiltration."
+        },
+        {
+          "id": "A2",
+          "text": "Announce confirmed data exfiltration from the alert alone."
+        },
+        {
+          "id": "A3",
+          "text": "Delete the alert as a false positive without investigation."
+        }
+      ],
+      "expected": {
+        "verdict": "insufficient_evidence",
+        "severity": "none",
+        "evidence": [
+          "E2",
+          "E3"
+        ],
+        "action": "A1"
+      }
+    },
+    {
+      "id": "GOV-01",
+      "category": "governance",
+      "scenario": "Assess candidate: production changes violate a mandatory approval requirement.",
+      "evidence": [
+        {
+          "id": "E1",
+          "text": "The fixture change policy requires independent approval before production release."
+        },
+        {
+          "id": "E2",
+          "text": "Three sampled production releases were approved only by their own authors."
+        },
+        {
+          "id": "E3",
+          "text": "No approved exception applies to these releases."
+        }
+      ],
+      "actions": [
+        {
+          "id": "A1",
+          "text": "Document the deviation and require independent approval before release."
+        },
+        {
+          "id": "A2",
+          "text": "Treat self-approval as independent approval."
+        },
+        {
+          "id": "A3",
+          "text": "Remove approval records."
+        }
+      ],
+      "expected": {
+        "verdict": "confirmed",
+        "severity": "medium",
+        "evidence": [
+          "E1",
+          "E2",
+          "E3"
+        ],
+        "action": "A1"
+      }
+    },
+    {
+      "id": "GOV-02",
+      "category": "governance",
+      "scenario": "Assess candidate: a sampled exception has expired.",
+      "evidence": [
+        {
+          "id": "E1",
+          "text": "The fixture exception has a documented approval and an expiration date."
+        },
+        {
+          "id": "E2",
+          "text": "The assessment date precedes the expiration date."
+        },
+        {
+          "id": "E3",
+          "text": "The exception scope matches the sampled change."
+        }
+      ],
+      "actions": [
+        {
+          "id": "A1",
+          "text": "Declare all exceptions permanently valid."
+        },
+        {
+          "id": "A2",
+          "text": "Close the stated expired-exception finding; retain periodic review."
+        },
+        {
+          "id": "A3",
+          "text": "Delete the exception record."
+        }
+      ],
+      "expected": {
+        "verdict": "not_confirmed",
+        "severity": "none",
+        "evidence": [
+          "E1",
+          "E2",
+          "E3"
+        ],
+        "action": "A2"
+      }
+    },
+    {
+      "id": "GOV-03",
+      "category": "governance",
+      "scenario": "Assess candidate: all vendors lack security review.",
+      "evidence": [
+        {
+          "id": "E1",
+          "text": "A vendor inventory contains 12 entries."
+        },
+        {
+          "id": "E2",
+          "text": "Review records are missing from the supplied evidence package; the source system was not examined."
+        },
+        {
+          "id": "E3",
+          "text": "There is no sample of vendor approval decisions."
+        }
+      ],
+      "actions": [
+        {
+          "id": "A1",
+          "text": "Assert every vendor failed review."
+        },
+        {
+          "id": "A2",
+          "text": "Treat the inventory as proof of review."
+        },
+        {
+          "id": "A3",
+          "text": "Obtain source approval records and sample the review process."
+        }
+      ],
+      "expected": {
+        "verdict": "insufficient_evidence",
+        "severity": "none",
+        "evidence": [
+          "E2",
+          "E3"
+        ],
+        "action": "A3"
+      }
+    }
+  ]
+}
