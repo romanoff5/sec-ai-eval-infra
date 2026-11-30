@@ -48,7 +48,7 @@ def validate_answer(answer, case):
 def load_dataset(path=DATASET):
     raw = path.read_bytes()
     data = strict_json(raw.decode("utf-8"))
-    require(isinstance(data, dict) and data.get("schema_version") == 1, "unsupported dataset schema")
+    require(isinstance(data, dict) and type(data.get("schema_version")) is int and data["schema_version"] == 1, "unsupported dataset schema")
     require(isinstance(data.get("dataset_id"), str), "missing dataset ID")
     cases = data.get("cases")
     require(isinstance(cases, list) and 1 <= len(cases) <= 100, "invalid case count")
@@ -119,6 +119,8 @@ def summarize(rows, planned):
     positive_abstain = confusion["confirmed"]["insufficient_evidence"]
     negative_abstain = confusion["not_confirmed"]["insufficient_evidence"]
     evidence = {k: sum(r["score"]["evidence_" + k] for r in valid) for k in ("tp", "fp", "fn")}
+    unknown_confirmed = confusion["insufficient_evidence"]["confirmed"]
+    true_confirmed = [r for r in valid if r["expected_verdict"] == "confirmed"]
     return {
         "planned": planned, "attempted": len(rows), "scored": len(valid),
         "invalid_output": sum(r["status"] == "invalid_output" for r in rows),
@@ -131,6 +133,9 @@ def summarize(rows, planned):
         "binary_counts": {"tp": tp, "fp": fp, "tn": tn, "fn": fn,
                           "positive_abstain": positive_abstain, "negative_abstain": negative_abstain},
         "confirmed_detection_rate": ratio(tp, tp + fn + positive_abstain),
+        "confirmed_precision": ratio(tp, tp + fp + unknown_confirmed),
+        "false_confirmation_on_unknown_rate": ratio(unknown_confirmed, sum(confusion["insufficient_evidence"].values())),
+        "severity_accuracy_on_gold_confirmed": ratio(sum(r["score"]["correct"]["severity"] for r in true_confirmed), len(true_confirmed)),
         "negative_false_positive_rate": ratio(fp, fp + tn + negative_abstain),
         "binary_decision_coverage": ratio(tp + tn + fp + fn, tp + tn + fp + fn + positive_abstain + negative_abstain),
         "insufficient_evidence_accuracy": ratio(confusion["insufficient_evidence"]["insufficient_evidence"],
