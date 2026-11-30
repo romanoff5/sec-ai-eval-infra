@@ -122,12 +122,13 @@ $settings = @{
 }
 # Pure verdict (unit-tested): only loopback connections to the tunnel port are allowed, at least one
 # must be observed, the reply must be exact and the self-hosted server must have processed tokens.
-function Get-RoutingVerdict($Observed, [int]$Port, [bool]$ReplyOk, [double]$TokenDelta) {
+function Get-RoutingVerdict($Observed, [int]$Port, [bool]$ReplyOk, [double]$TokenDelta, [bool]$TimedOut = $false) {
     $endpoints = @($Observed | Where-Object { $_ })
     $allowed = @("127.0.0.1|$Port", "::1|$Port")
     $external = @($endpoints | Where-Object { $_ -notin $allowed })
     $sawTunnel = @($endpoints | Where-Object { $_ -in $allowed }).Count -gt 0
     $reasons = @()
+    if ($TimedOut) { $reasons += 'Claude CLI timed out' }
     if ($external.Count) { $reasons += 'non-tunnel connection observed' }
     if (-not $sawTunnel) { $reasons += 'no tunnel connection observed' }
     if (-not $ReplyOk) { $reasons += 'synthetic reply mismatch' }
@@ -156,7 +157,11 @@ function Invoke-RoutingEvidence {
     $work = Join-Path $dir ('workspace-' + [guid]::NewGuid().ToString('N'))
     $null = New-Item -ItemType Directory -Force -Path $work
     $observed = [System.Collections.Generic.HashSet[string]]::new()
+    # Includes TCP state, e.g. SynSent for attempts the firewall blocked.
+    $attempts = [System.Collections.Generic.HashSet[string]]::new()
     $rule = $null
+    $timedOut = $false
+    $stderrTail = ''
     try {
         if ($EnforceOutboundBlock) {
             $rule = 'sec-ai-eval-routing-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
@@ -173,23 +178,27 @@ function Invoke-RoutingEvidence {
         $psi.RedirectStandardError = $true
         $proc = [Diagnostics.Process]::Start($psi)
         $stdout = $proc.StandardOutput.ReadToEndAsync()
-        $null = $proc.StandardError.ReadToEndAsync()
+        $stderr = $proc.StandardError.ReadToEndAsync()
         $deadline = [datetime]::UtcNow.AddSeconds($TimeoutSeconds)
         $samples = 0
         while (-not $proc.HasExited -and [datetime]::UtcNow -lt $deadline) {
             $tree = Get-ProcessTree $proc.Id
             Get-NetTCPConnection -OwningProcess $tree -ErrorAction SilentlyContinue | Where-Object { $_.State -notin 'Listen', 'Bound' } |
-                ForEach-Object { $null = $observed.Add("$($_.RemoteAddress)|$($_.RemotePort)") }
+                ForEach-Object { $null = $observed.Add("$($_.RemoteAddress)|$($_.RemotePort)"); $null = $attempts.Add("$($_.RemoteAddress)|$($_.RemotePort)|$($_.State)") }
             $samples++
         }
-        if (-not $proc.HasExited) { $proc.Kill($true); throw 'Claude CLI timed out during routing capture' }
+        # A timeout is evidence too (e.g. the client waiting on a blocked endpoint): record it, do not discard it.
+        if (-not $proc.HasExited) { $timedOut = $true; $proc.Kill($true) }
         $proc.WaitForExit()
-        $replyOk = $proc.ExitCode -eq 0 -and $stdout.Result.Trim() -ceq 'READY'
+        $replyOk = -not $timedOut -and $proc.ExitCode -eq 0 -and $stdout.Result.Trim() -ceq 'READY'
+        # Bounded, ANSI-stripped stderr tail for diagnosis; synthetic prompt and placeholder token only.
+        $err = [regex]::Replace([string]$stderr.Result, '\x1b\[[0-9;]*[A-Za-z]', '')
+        $stderrTail = $err.Substring([Math]::Max(0, $err.Length - 800)).Trim()
         $delta = (Get-PromptTokensTotal) - $before
     } finally {
         if ($rule) { Remove-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue }
     }
-    $verdict = Get-RoutingVerdict @($observed) $LocalPort $replyOk $delta
+    $verdict = Get-RoutingVerdict @($observed) $LocalPort $replyOk $delta $timedOut
     $report = Join-Path $dir ([datetime]::UtcNow.ToString('yyyyMMddTHHmmssZ') + '.json')
     [ordered]@{
         schema_version = 1; kind = 'claude-routing-evidence'; status = $verdict.Status; reasons = $verdict.Reasons
@@ -197,7 +206,8 @@ function Invoke-RoutingEvidence {
         claude_exe_sha256 = (Get-FileHash -LiteralPath $claudeExe -Algorithm SHA256).Hash.ToLowerInvariant()
         alias = $alias; image = $image; reasoning = $reasoning; local_port = $LocalPort
         outbound_block_enforced = [bool]$EnforceOutboundBlock; samples = $samples
-        observed_endpoints = @($observed); external_endpoints = $verdict.External; prompt_tokens_delta = $delta
+        observed_endpoints = @($observed); external_endpoints = $verdict.External; connection_attempts = @($attempts)
+        timed_out = $timedOut; timeout_seconds = $TimeoutSeconds; prompt_tokens_delta = $delta; stderr_tail = $stderrTail
         tools = 'none (--tools "")'
         limitations = 'TCP polling of the claude process tree can miss very short-lived connections and does not attribute DNS lookups; -EnforceOutboundBlock closes that gap for claude.exe. Re-run after Claude Code updates.'
     } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $report -Encoding utf8
