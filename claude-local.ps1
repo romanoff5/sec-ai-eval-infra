@@ -115,8 +115,10 @@ $compactWindow = [string][int][Math]::Max($minCompact, [Math]::Floor([int]$conte
 $maxOutput = [string]$maxOutput
 $settings = @{
     ANTHROPIC_BASE_URL = $baseUrl
+    # --bare reads only ANTHROPIC_API_KEY (never OAuth or keychain). llama-server runs without
+    # --api-key, so this is a placeholder, not a credential.
     ANTHROPIC_AUTH_TOKEN = 'local-session'
-    ANTHROPIC_API_KEY = $null
+    ANTHROPIC_API_KEY = 'local-session'
     ANTHROPIC_MODEL = $alias
     ANTHROPIC_DEFAULT_OPUS_MODEL = $alias
     ANTHROPIC_DEFAULT_SONNET_MODEL = $alias
@@ -180,7 +182,7 @@ function Invoke-RoutingEvidence {
         $psi = [Diagnostics.ProcessStartInfo]::new($claudeExe)
         # The debug log (private, per run) shows what the client waits on; blocked connects leave no TCP entry.
         $debugLog = Join-Path $work 'claude-debug.log'
-        foreach ($a in @('--model', $alias, '--print', '--tools', '', '--max-turns', '1', '--debug-file', $debugLog, 'Return exactly the word READY.')) { $psi.ArgumentList.Add($a) }
+        foreach ($a in @('--bare', '--model', $alias, '--print', '--tools', '', '--max-turns', '1', '--debug-file', $debugLog, 'Return exactly the word READY.')) { $psi.ArgumentList.Add($a) }
         $psi.WorkingDirectory = $work
         $psi.UseShellExecute = $false
         $psi.RedirectStandardOutput = $true
@@ -240,14 +242,19 @@ try {
         $null = New-Item -ItemType Directory -Path $smokeDir
         Push-Location $smokeDir
         $pushed = $true
-        $reply = & claude --model $alias --print --tools "" --max-turns 1 'Return exactly the word READY.'
+        $reply = & claude --bare --model $alias --print --tools "" --max-turns 1 'Return exactly the word READY.'
         if ($LASTEXITCODE -ne 0 -or ($reply -join [Environment]::NewLine).Trim() -cne 'READY') {
             throw 'Synthetic Claude CLI smoke test failed'
         }
         Write-Host 'Synthetic CLI smoke passed; confirm actual routing using approved network evidence.'
     } else {
         Write-Host "Starting Claude Code in $((Get-Location).Path) -> $baseUrl ($alias, context $context)."
-        & claude --model $alias @ClaudeArgs
+        # --bare (live finding 2026-12-01): no user/plugin hooks, OAuth/keychain reads, background
+        # prefetches or CLAUDE.md auto-discovery. A user-level plugin SessionStart hook injected a
+        # role=system message mid-conversation (HTTP 500 from the chat template) and user-level
+        # context from unrelated projects reached the prompt. Pass assessment instructions explicitly,
+        # e.g. -- --append-system-prompt '...'.
+        & claude --bare --model $alias @ClaudeArgs
         if ($LASTEXITCODE -ne 0) { throw 'Claude Code exited unsuccessfully; no alternate provider attempted by wrapper.' }
     }
 } finally {

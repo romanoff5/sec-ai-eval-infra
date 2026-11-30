@@ -93,8 +93,11 @@ $v = Get-RoutingVerdict @('127.0.0.1|8080','160.79.104.10|443') 8080 $true 12; $
     def test_routing_capture_is_tool_less_and_cleans_up(self):
         local = (ROOT / "claude-local.ps1").read_text(encoding="utf-8")
         llm = (ROOT / "llm.ps1").read_text(encoding="utf-8")
-        self.assertIn("@('--model', $alias, '--print', '--tools', '', '--max-turns', '1', '--debug-file', $debugLog, 'Return exactly the word READY.')", local)
+        self.assertIn("@('--bare', '--model', $alias, '--print', '--tools', '', '--max-turns', '1', '--debug-file', $debugLog, 'Return exactly the word READY.')", local)
         # Claude Code clamps auto-compaction to >= 100k tokens; smaller contexts must be refused.
+        self.assertIn("& claude --bare --model $alias @ClaudeArgs", local)
+        self.assertIn("& claude --bare --model $alias --print", local)
+        self.assertIn("ANTHROPIC_API_KEY = 'local-session'", local)
         self.assertIn("$minCompact = 100000", local)
         self.assertIn("if ([int]$context -lt $minCompact + $maxOutput) {", local)
         self.assertLess(local.index("$minCompact + $maxOutput"), local.index("CLAUDE_CODE_AUTO_COMPACT_WINDOW = $compactWindow"))
