@@ -80,7 +80,16 @@ jobs:
       - name: Init (no backend)
         run: terraform init -backend=false -input=false -lockfile=readonly
       - name: Validate
+        id: validate
         run: terraform validate
+      - name: Diagnose provider lock on validation failure
+        if: failure() && steps.validate.outcome == 'failure'
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform providers lock -platform=linux_amd64
+          git --no-pager diff -- .terraform.lock.hcl
       - name: Mock provider tests only
         run: terraform test -filter=tests/guardrails.tftest.hcl -no-color
 
