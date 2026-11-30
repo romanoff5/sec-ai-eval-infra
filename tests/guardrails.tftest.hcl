@@ -206,3 +206,55 @@ run "invalid_create_timeout" {
   }
   expect_failures = [var.instance_create_timeout_minutes]
 }
+
+run "on_demand_requires_reviewed_price" {
+  command = plan
+  variables {
+    compute_enabled = true
+    purchase_option = "on-demand"
+  }
+  expect_failures = [aws_instance.llm]
+}
+
+run "on_demand_price_respects_session_cap" {
+  command = plan
+  variables {
+    compute_enabled         = true
+    purchase_option         = "on-demand"
+    on_demand_price_usd     = "1.20"
+    max_runtime_hours       = 8
+    session_compute_cap_usd = 5
+  }
+  expect_failures = [aws_instance.llm]
+}
+
+run "on_demand_within_cap_plans" {
+  command = plan
+  variables {
+    compute_enabled         = true
+    purchase_option         = "on-demand"
+    on_demand_price_usd     = "1.20"
+    max_runtime_hours       = 4
+    session_compute_cap_usd = 5
+  }
+  assert {
+    condition     = length(aws_instance.llm) == 1
+    error_message = "Reviewed On-Demand launch within the cap must plan."
+  }
+}
+
+run "purchase_option_is_restricted" {
+  command = plan
+  variables {
+    purchase_option = "reserved"
+  }
+  expect_failures = [var.purchase_option]
+}
+
+run "reasoning_mode_is_restricted" {
+  command = plan
+  variables {
+    reasoning = "on"
+  }
+  expect_failures = [var.reasoning]
+}

@@ -37,6 +37,15 @@ python compatibility_check.py --sha256 $sha --context $ctx --overflow --timeout 
 
 This constructs synthetic input up to 1 MiB, checks token count and requires a structured context-related rejection rather than silent truncation. It may fail to produce an over-context probe at large windows. It consumes live inference resources; it is not part of offline CI.
 
+## Reasoning models with llama.cpp b12855 (live finding, 2026-11-30)
+
+Pinned image `ghcr.io/ggml-org/llama.cpp@sha256:266c27c0...` is build b12855 (revision 9a278b0). With a Qwen3.8-based thinking model (CyberLite Q6_K) and reasoning enabled, the synthetic suite found two server defects:
+
+- `/v1/messages` streaming starts the text block before the thinking block is closed (`signature_delta` and `content_block_stop` for the thinking block follow the text `content_block_start`). The Anthropic protocol allows one open block at a time; `streaming` fails with `invalid block start`.
+- The Qwen3-Coder XML parser (`common/parsers/qwen3-coder.cpp`) deliberately ends reasoning at `<tool_call>`, and the tool grammar is active from the first token. Tool calls the model drafts inside its reasoning become real calls, so each call is returned twice (`multiple_tools`: 4 calls instead of 2). For an agent this means duplicated or unintended tool execution. Raw output without grammar was correct (reasoning, `</think>`, two calls).
+
+The request field `thinking` is not read by this endpoint. Set `reasoning = "off"` in the model profile: llama-server then runs with `--reasoning off` (`enable_thinking=false`, verified in `common/arg.cpp` at 9a278b0). With that setting all synthetic checks passed live, including `streaming` and `multiple_tools`, without any proxy. The server reasoning mode is part of the cached compatibility evidence. Re-enable reasoning only with a llama.cpp build that fixes both defects and after the full suite passes.
+
 ## CLI acceptance
 Review the installed Claude Code version and effective managed/user/project settings with the administrator. Verify the approved network boundary prevents unintended external inference and other unapproved external connections; preserve required SSM connectivity. The wrapper does not implement that network boundary. Only after approval and independent verification run:
 

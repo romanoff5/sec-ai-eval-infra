@@ -42,6 +42,7 @@ VALUES = {
     "max_runtime_hours": "8",
     "idle_timeout_minutes": "30",
     "session_idle_minutes": "120",
+    "reasoning": "off",
 }
 
 
@@ -61,6 +62,11 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(keys, set(VALUES))
         for key in keys:
             self.assertRegex(main, rf"\b{key}\s*=")
+
+    def test_reasoning_mode_reaches_llama_server(self):
+        # llama.cpp b12855: "off" sets enable_thinking=false; live checks then passed without a stream shim.
+        rendered = render()
+        self.assertIn("--jinja --reasoning off", rendered)
 
     def test_user_data_line_endings_enforced(self):
         # Windows checkouts with core.autocrlf=true produced a CRLF template; CRLF user data

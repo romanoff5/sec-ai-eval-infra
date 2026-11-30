@@ -32,6 +32,19 @@ The CLI reads the authorized AZ, subnet and instance profile from infrastructure
 
 It never raises a price, changes AZ, uses On-Demand or moves storage. If the launch of the selected candidate fails or is interrupted, nothing else is tried automatically; run `status`, reconcile with `stop` if needed, and start again. A placement score is an estimate, not a reservation; scores that cannot be read (permissions or API limits) exclude that candidate.
 
+## On-Demand (opt-in)
+
+Spot is the default and the only market `-Model auto` ever selects. For a short test when Spot capacity is unavailable or keeps being reclaimed, create a separate private model profile with:
+
+~~~json
+"purchase_option": "on-demand",
+"on_demand_price_usd": "1.974",
+"max_runtime_hours": 1,
+"session_compute_cap_usd": 2
+~~~
+
+and launch it with `llm.ps1 start -Model <profile> -AllowOnDemand`. Both the profile setting and the switch are required. `on_demand_price_usd` is the reviewed hourly price; preflight compares it with the AWS Price List (Linux, shared tenancy, eu-north-1) and fails if it is lower than the published price, and Terraform rejects price x `max_runtime_hours` above `session_compute_cap_usd`. `max_runtime_hours` is also the guest hard deadline, so a 1-hour profile terminates itself after 1 hour. On-Demand G/VT capacity has its own vCPU quota (`L-DB2E81BA`, "Running On-Demand G and VT instances"); preflight fails while it is below the instance vCPUs. Request an increase yourself in Service Quotas; the tooling never requests quotas. The dry run omits Spot market options for On-Demand, and the guest Spot poller is harmless (no interruption notices).
+
 ## Daily workflow
 
 Run from any directory, using the script's full path (or add the repository to PATH):

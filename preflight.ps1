@@ -14,6 +14,8 @@ param(
     [Parameter(Mandatory)][ValidateRange(1,1048576)][int]$MinGpuVramMib,
     [ValidateRange(40,1024)][int]$ModelsDiskGiB = 200,
     [ValidateRange(0.001,200)][double]$SpotMaxPrice = 0.60,
+    [ValidateSet('spot','on-demand')][string]$PurchaseOption = 'spot',
+    [ValidateRange(0,200)][double]$OnDemandPriceUsd = 0,
     [ValidateRange(1,24)][int]$MaxRuntimeHours = 8,
     [ValidateRange(0.001,200)][double]$SessionComputeCapUsd = 5,
     [ValidatePattern('^eu-north-1[a-z]$')][string]$AuthorizedAz = 'eu-north-1a',
@@ -61,6 +63,25 @@ function Get-SpotPriceVerdict($History, [string]$Type, [string]$Az, [decimal]$Li
     $detail = "$Type in ${Az}: USD $($price.ToString([Globalization.CultureInfo]::InvariantCulture))/h; max USD $($Limit.ToString([Globalization.CultureInfo]::InvariantCulture))/h; capacity not verified"
     return [pscustomobject]@{ Status = $status; Detail = $detail; Price = $price }
 }
+# AWS Price List entries are JSON strings. Exactly one positive Linux/Shared/Used hourly price
+# must be published, and the operator-reviewed price must not be below it.
+function Get-OnDemandPriceVerdict($PriceList, [decimal]$Limit) {
+    $Limit = [decimal]::Round($Limit, 6)
+    $prices = @(foreach ($entry in @($PriceList)) {
+        $product = $entry | ConvertFrom-Json
+        foreach ($offer in $product.terms.OnDemand.PSObject.Properties.Value) {
+            foreach ($dim in $offer.priceDimensions.PSObject.Properties.Value) {
+                $p = [decimal]0
+                if ($dim.unit -eq 'Hrs' -and [decimal]::TryParse([string]$dim.pricePerUnit.USD, [Globalization.NumberStyles]::Number, [Globalization.CultureInfo]::InvariantCulture, [ref]$p) -and $p -gt 0) { $p }
+            }
+        }
+    }) | Select-Object -Unique
+    if ($prices.Count -ne 1) { return [pscustomobject]@{ Status = 'UNKNOWN'; Detail = "Expected one published On-Demand price, found $($prices.Count)" } }
+    $price = [decimal]$prices[0]
+    $detail = "Published On-Demand USD $($price.ToString([Globalization.CultureInfo]::InvariantCulture))/h; reviewed USD $($Limit.ToString([Globalization.CultureInfo]::InvariantCulture))/h"
+    if ($Limit -lt $price) { return [pscustomobject]@{ Status = 'FAIL'; Detail = "$detail; on_demand_price_usd understates the cost" } }
+    return [pscustomobject]@{ Status = 'PASS'; Detail = $detail }
+}
 function Get-ProfileVerdict($Attached, $Inline) {
     $arns = @($Attached | ForEach-Object { $_.PolicyArn })
     if ($arns.Count -eq 1 -and $arns[0] -eq 'arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore' -and @($Inline | Where-Object { $_ }).Count -eq 0) {
@@ -105,9 +126,11 @@ if (($checks | Where-Object name -eq 'account').status -eq 'PASS') {
     }
     Test-Check quota {
         $spec = (Invoke-AwsJson @('ec2','describe-instance-types','--instance-types',$InstanceType)).InstanceTypes[0]
-        $quota = (Invoke-AwsJson @('service-quotas','get-service-quota','--service-code','ec2','--quota-code','L-3819A6DF')).Quota
+        # Spot and On-Demand G/VT capacity have separate vCPU quotas.
+        $quotaCode = if ($PurchaseOption -eq 'spot') { 'L-3819A6DF' } else { 'L-DB2E81BA' }
+        $quota = (Invoke-AwsJson @('service-quotas','get-service-quota','--service-code','ec2','--quota-code',$quotaCode)).Quota
         $required = [double]$spec.VCpuInfo.DefaultVCpus
-        if ([double]$quota.Value -lt $required) { Add-Check quota FAIL 'Total regional Spot quota too low'; return }
+        if ([double]$quota.Value -lt $required) { Add-Check quota FAIL "Total regional $PurchaseOption G/VT quota too low"; return }
         Add-Check quota PASS 'Total regional quota sufficient'
         $m = $quota.UsageMetric
         if (-not $m.MetricNamespace -or -not $m.MetricDimensions) { Add-Check quota_remaining UNKNOWN 'Usage metric unavailable'; return }
@@ -117,7 +140,7 @@ if (($checks | Where-Object name -eq 'account').status -eq 'PASS') {
             $usage = Invoke-AwsJson (@('cloudwatch','get-metric-statistics','--namespace',$m.MetricNamespace,'--metric-name',$m.MetricName,'--dimensions') + $dimensions + @('--start-time',$end.AddMinutes(-15).ToString('o'),'--end-time',$end.ToString('o'),'--period','300','--statistics','Maximum'))
             $latest = $usage.Datapoints | Sort-Object Timestamp -Descending | Select-Object -First 1
             if (-not $latest -or ([datetime]$latest.Timestamp).ToUniversalTime() -lt $end.AddMinutes(-10)) { Add-Check quota_remaining UNKNOWN 'No recent usage datapoint' }
-            elseif ([double]$quota.Value - [double]$latest.Maximum -lt $required) { Add-Check quota_remaining FAIL 'Insufficient remaining Spot quota' }
+            elseif ([double]$quota.Value - [double]$latest.Maximum -lt $required) { Add-Check quota_remaining FAIL "Insufficient remaining $PurchaseOption quota" }
             else { Add-Check quota_remaining PASS 'Recent usage leaves estimated quota; concurrent requests may change it' }
         } catch { Add-Check quota_remaining UNKNOWN 'Usage metric query failed' }
     }
@@ -135,6 +158,19 @@ if (($checks | Where-Object name -eq 'account').status -eq 'PASS') {
             else { Add-Check egress UNKNOWN 'Default route exists; verify actual DNS, NACL, firewall, SSM and package egress' }
         } catch { Add-Check egress UNKNOWN 'Route inspection failed' }
     }
+    if ($PurchaseOption -eq 'on-demand') {
+        Test-Check on_demand_price {
+            if ($OnDemandPriceUsd -le 0) { Add-Check on_demand_price FAIL 'on_demand_price_usd is required for On-Demand'; return }
+            # The Price List API is served from us-east-1; the filter selects eu-north-1 products.
+            $filters = @("Type=TERM_MATCH,Field=instanceType,Value=$InstanceType", 'Type=TERM_MATCH,Field=regionCode,Value=eu-north-1',
+                'Type=TERM_MATCH,Field=operatingSystem,Value=Linux', 'Type=TERM_MATCH,Field=tenancy,Value=Shared',
+                'Type=TERM_MATCH,Field=preInstalledSw,Value=NA', 'Type=TERM_MATCH,Field=capacitystatus,Value=Used')
+            $raw = aws pricing get-products --service-code AmazonEC2 --filters @filters --region us-east-1 --profile $Profile --output json --no-cli-pager
+            if ($LASTEXITCODE -ne 0) { throw 'Price List request failed' }
+            $result = Get-OnDemandPriceVerdict ($raw | ConvertFrom-Json).PriceList ([decimal]$OnDemandPriceUsd)
+            Add-Check on_demand_price $result.Status $result.Detail
+        }
+    } else {
     Test-Check spot_price {
         $types = @(@($InstanceType, 'g6e.xlarge', 'g6e.2xlarge') | Select-Object -Unique)
         $now = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -146,6 +182,7 @@ if (($checks | Where-Object name -eq 'account').status -eq 'PASS') {
             $row = $_.Group | Sort-Object { [datetimeoffset]$_.Timestamp } -Descending | Select-Object -First 1
             if ($row) { Write-Host "  Spot quote (informational): $($row.InstanceType) $($row.AvailabilityZone) USD $($row.SpotPrice)/h" }
         }
+    }
     }
     if ($RetainedVolumeId) {
         Test-Check retained_volume {
@@ -183,11 +220,13 @@ if (($checks | Where-Object name -eq 'account').status -eq 'PASS') {
             '--subnet-id',$SubnetId,'--iam-instance-profile',"Name=$InstanceProfile",
             '--instance-initiated-shutdown-behavior','terminate',
             '--metadata-options','HttpTokens=required,HttpPutResponseHopLimit=1,HttpEndpoint=enabled',
-            '--instance-market-options',("MarketType=spot,SpotOptions={SpotInstanceType=one-time,InstanceInterruptionBehavior=terminate,MaxPrice=" + $SpotMaxPrice.ToString([Globalization.CultureInfo]::InvariantCulture) + "}"),
             '--block-device-mappings',"DeviceName=$rootDevice,Ebs={VolumeSize=80,VolumeType=gp3,Encrypted=true,DeleteOnTermination=true}",
             '--tag-specifications',"ResourceType=instance,$tags","ResourceType=volume,$tags",
             $(if ($AssociatePublicIp) { '--associate-public-ip-address' } else { '--no-associate-public-ip-address' }),
             '--region','eu-north-1','--profile',$Profile,'--no-cli-pager')
+        if ($PurchaseOption -eq 'spot') {
+            $dry += @('--instance-market-options',("MarketType=spot,SpotOptions={SpotInstanceType=one-time,InstanceInterruptionBehavior=terminate,MaxPrice=" + $SpotMaxPrice.ToString([Globalization.CultureInfo]::InvariantCulture) + "}"))
+        }
         if ($SecurityGroupId) { $dry += @('--security-group-ids',$SecurityGroupId) }
         else { Add-Check dry_run_security_group UNKNOWN 'No retained security group ID supplied; dry run uses AWS default group, not exact planned SG' }
         $PSNativeCommandUseErrorActionPreference = $false
@@ -196,7 +235,7 @@ if (($checks | Where-Object name -eq 'account').status -eq 'PASS') {
         Add-Check launch_dry_run $result.Status $result.Detail
     }
     Add-Check iam_permissions UNKNOWN 'Verify EC2 trust, SSM-only permissions, SSM session and operator termination rights with AWS administrator'
-    Add-Check capacity UNKNOWN 'Spot availability and billing credits cannot be guaranteed by preflight'
+    Add-Check capacity UNKNOWN "$PurchaseOption capacity and billing credits cannot be guaranteed by preflight"
 }
 # Do not mistake a syntactically valid digest for a verified manifest.
 if (Get-Command docker -ErrorAction SilentlyContinue) {
@@ -215,14 +254,16 @@ Test-Check model {
 }
 if ($ModelSizeBytes + 4GB -gt $ModelsDiskGiB * 1GB) { Add-Check disk FAIL 'Model plus reserve exceeds nominal EBS capacity' }
 else { Add-Check disk PASS 'Nominal disk size sufficient; actual free space checked in guest' }
-if ($SpotMaxPrice * $MaxRuntimeHours -gt $SessionComputeCapUsd) { Add-Check cost FAIL 'Session compute allowance exceeded' }
+$hourly = if ($PurchaseOption -eq 'spot') { $SpotMaxPrice } else { $OnDemandPriceUsd }
+if ($hourly -le 0 -or $hourly * $MaxRuntimeHours -gt $SessionComputeCapUsd) { Add-Check cost FAIL 'Session compute allowance exceeded' }
 else { Add-Check cost PASS 'Estimated maximum session compute cost within allowance; other AWS costs excluded' }
 $checks | Format-Table -AutoSize | Out-Host
 if ($ReportPath) {
     $checks | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $ReportPath -Encoding utf8
 }
 if ($checks.status -contains 'FAIL') { exit 1 }
-$mandatory = @('account','instance','memory','offering','quota','subnet','ami','profile','profile_least_privilege','spot_price','launch_dry_run')
+$mandatory = @('account','instance','memory','offering','quota','subnet','ami','profile','profile_least_privilege','launch_dry_run')
+$mandatory += $(if ($PurchaseOption -eq 'spot') { 'spot_price' } else { 'on_demand_price' })
 if ($RetainedVolumeId) { $mandatory += 'retained_volume' }
 foreach ($name in $mandatory) {
     if (-not ($checks | Where-Object { $_.name -eq $name -and $_.status -eq 'PASS' })) {

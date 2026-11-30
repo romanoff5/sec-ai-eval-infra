@@ -31,6 +31,7 @@ $sha = Get-StateOutput 'model_artifact_sha256'
 $context = Get-StateOutput 'model_context_size'
 $alias = Get-StateOutput 'model_api_alias'
 $image = Get-StateOutput 'llama_image' -Optional
+$reasoning = Get-StateOutput 'llama_reasoning' -Optional
 if ($sha -cnotmatch '^[a-f0-9]{64}$' -or $context -notmatch '^[0-9]+$' -or
     [int]$context -lt 2048 -or [int]$context -gt 262144 -or
     $alias -cne ("local-{0}-c{1}" -f $sha,$context)) {
@@ -54,7 +55,7 @@ if (-not $VerifyOnly) {
     if ($LASTEXITCODE -ne 0 -or -not $claudeVersion) { throw 'Cannot determine installed Claude Code version' }
 }
 # Evidence of a full synthetic API pass is bound to model hash+context (alias), runtime image
-# digest and the exact client version. Any change requires the full suite again.
+# digest, server reasoning mode and the exact client version. Any change requires the full suite again.
 $evidenceDir = Join-Path $PSScriptRoot 'private/compat-state'
 $evidenceFile = Join-Path $evidenceDir ($alias + '.json')
 function Test-CompatEvidence {
@@ -63,7 +64,7 @@ function Test-CompatEvidence {
         $e = Get-Content -LiteralPath $evidenceFile -Raw | ConvertFrom-Json
         $age = [datetime]::UtcNow - ([datetime]::Parse($e.completed_utc, $null, [Globalization.DateTimeStyles]::RoundtripKind)).ToUniversalTime()
         return ($e.schema_version -eq 1 -and $e.status -eq 'PASS' -and $e.coverage -eq 'api' -and
-            $e.alias -ceq $alias -and $e.image -ceq $image -and $e.claude_version -ceq $claudeVersion -and
+            $e.alias -ceq $alias -and $e.image -ceq $image -and [string]$e.reasoning -ceq [string]$reasoning -and $e.claude_version -ceq $claudeVersion -and
             $age.TotalDays -ge 0 -and $age.TotalDays -le $EvidenceMaxAgeDays)
     } catch { return $false }
 }
@@ -71,7 +72,7 @@ function Write-CompatEvidence {
     if (-not $image) { return }
     $null = New-Item -ItemType Directory -Force -Path $evidenceDir
     [ordered]@{
-        schema_version = 1; status = 'PASS'; coverage = 'api'; alias = $alias; image = $image
+        schema_version = 1; status = 'PASS'; coverage = 'api'; alias = $alias; image = $image; reasoning = $reasoning
         claude_version = $claudeVersion; completed_utc = [datetime]::UtcNow.ToString('o')
     } | ConvertTo-Json | Set-Content -LiteralPath $evidenceFile -Encoding utf8
 }
