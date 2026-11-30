@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "commit": "REPLACE_WITH_EXACT_TESTED_COMMIT",
+  "checks": {
+    "account_iam_network": {
+      "status": "PENDING",
+      "evidence_ref": ""
+    },
+    "artifact_provenance": {
+      "status": "PENDING",
+      "evidence_ref": ""
+    },
+    "budget_and_external_termination": {
+      "status": "PENDING",
+      "evidence_ref": ""
+    },
+    "storage_preservation": {
+      "status": "PENDING",
+      "evidence_ref": ""
+    },
+    "gpu_bootstrap_readiness": {
+      "status": "PENDING",
+      "evidence_ref": ""
+    },
+    "api_compatibility": {
+      "status": "PENDING",
+      "evidence_ref": ""
+    },
+    "spot_and_deadline_recovery": {
+      "status": "PENDING",
+      "evidence_ref": ""
+    },
+    "cli_routing_compaction": {
+      "status": "PENDING",
+      "evidence_ref": ""
+    },
+    "benchmark_reporting": {
+      "status": "PENDING",
+      "evidence_ref": ""
+    },
+    "security_review": {
+      "status": "PENDING",
+      "evidence_ref": ""
+    }
+  }
+}
