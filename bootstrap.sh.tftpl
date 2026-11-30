@@ -53,7 +53,8 @@ else
   fi
   [[ $(lsblk -nrpo NAME "$dev" | wc -l) -eq 1 ]] || { echo 'Unexpected partitions'; exit 1; }
   # A nonempty mount directory could conceal files on the root disk.
-  [[ -z $(ls -A /models) ]] || { echo "Unexpected files under unmounted /models"; exit 1; }
+  mount_contents=$(ls -A /models)
+  [[ -z "$mount_contents" ]] || { echo "Unexpected files under unmounted /models"; exit 1; }
   fs=''
   probe_rc=0
   fs=$(blkid -p -o value -s TYPE "$dev") || probe_rc=$?
