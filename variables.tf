@@ -2,7 +2,7 @@ variable "expected_account_id" {
   type        = string
   description = "Approved AWS account ID; keep in private tfvars."
   validation {
-    condition     = can(regex("^[0-9]{12}$", var.expected_account_id))
+    condition     = can(regex("^[0-9]{12}$", var.expected_account_id)) && var.expected_account_id != "000000000000"
     error_message = "Specify the approved 12-digit AWS account ID."
   }
 }
@@ -15,10 +15,18 @@ variable "aws_profile" {
 variable "subnet_id" {
   type        = string
   description = "Approved existing subnet in eu-north-1a with outbound connectivity."
+  validation {
+    condition     = can(regex("^subnet-[a-f0-9]{8,17}$", var.subnet_id))
+    error_message = "Specify the approved subnet ID."
+  }
 }
 variable "ssm_instance_profile" {
   type        = string
   description = "Approved existing EC2 instance profile with SSM permissions."
+  validation {
+    condition     = can(regex("^[A-Za-z0-9_+=,.@-]{1,128}$", var.ssm_instance_profile)) && var.ssm_instance_profile != "REPLACE"
+    error_message = "Specify an approved existing instance profile name."
+  }
 }
 variable "associate_public_ip" {
   type    = bool
@@ -60,7 +68,7 @@ variable "model_url" {
   type    = string
   default = ""
   validation {
-    condition     = var.model_url == "" || can(regex("^https://huggingface\\.co/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/resolve/[a-fA-F0-9]{40}/[A-Za-z0-9._/-]+[.]gguf$", var.model_url))
+    condition     = var.model_url == "" || (length(var.model_url) <= 512 && can(regex("^https://huggingface\\.co/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/resolve/[a-fA-F0-9]{40}/[A-Za-z0-9._-]+[.]gguf$", var.model_url)) && length(regexall("(^|/)[.]{1,2}(/|$)", var.model_url)) == 0)
     error_message = "Use a Hugging Face GGUF URL pinned to a full 40-character commit SHA."
   }
 }
@@ -101,7 +109,7 @@ variable "gpu_layers" {
   type    = string
   default = "auto"
   validation {
-    condition     = can(regex("^(auto|all|[0-9]+)$", var.gpu_layers))
+    condition     = can(regex("^(auto|all|[0-9]{1,4})$", var.gpu_layers))
     error_message = "Use auto, all or a nonnegative layer count."
   }
 }
