@@ -6,11 +6,25 @@
 
 1. Install Terraform >= 1.7, AWS CLI v2, the **AWS Session Manager plugin**, Python 3.9+, PowerShell 7+ and Claude Code. On Windows use Git Bash for offline tests (WSL bash is refused).
 2. Keep private files outside Git, e.g. `$HOME\.sec-ai-eval\`:
-   - infrastructure tfvars (subnet, instance profile, instance type, public IP decision, limits);
+   - infrastructure tfvars (subnet, authorized_az, instance profile, instance type, public IP decision, limits);
    - model profiles `models\<name>.tfvars.json` exported by `model_manager.py export` (see model-management.md);
    - `llm.config.json` from [llm.config.example.json](llm.config.example.json).
 3. `llm.config.json` fields: `expectedAccountId` (approved account), `profile` (AWS CLI profile), `infraVarFile`, `modelsDir`, `defaultModel`, `amiId` (reviewed immutable AMI), `localPort` (default 8080; choose another port if a local proxy such as Burp uses 8080), `routingEvidenceRef`.
 4. `routingEvidenceRef` stays empty until the Claude Code routing and egress boundary has been independently verified (claude-compatibility.md). `llm.ps1 claude` refuses to launch while it is empty. It records where that evidence is kept; it is not a substitute for it.
+
+### Dedicated guest instance profile (operator creates manually)
+
+In the target member account, open IAM > Roles > Create role > AWS service > EC2. Attach only the AWS-managed policy `AmazonSSMManagedInstanceCore`, name the role (for example `sec-ai-eval-ssm-role`), and verify that the instance profile exists. The EC2 trust principal is `ec2.amazonaws.com`. Do not attach application, administrator, Bedrock, S3 or other data-plane permissions. Set `ssm_instance_profile` in the private infrastructure tfvars to the actual instance profile name (not ARN). The launching operator needs separately authorized `iam:PassRole`; this is not a permission granted to the guest. The preflight requires exactly the AWS-managed SSM core policy and no inline policies; neither unreadable policies nor extra permissions can be bypassed with generic acknowledgement. This checks attached policies, not the complete effective permission set or trust policy.
+
+For existing storage, retain its AZ. Example infrastructure settings (review against the private configuration; do not copy credentials):
+
+~~~hcl
+authorized_az                   = "eu-north-1a"
+instance_create_timeout_minutes = 5
+ssm_instance_profile            = "sec-ai-eval-ssm-role"
+~~~
+
+The CLI reads the authorized AZ, subnet and instance profile from infrastructure tfvars, not model profiles. The AZ defaults to eu-north-1a. An explicitly authorized different AZ is supported for fresh storage, but not an implicit migration of an existing disk.
 
 ## Daily workflow
 
@@ -57,6 +71,14 @@ Resume later with `llm.ps1 resume`; the verified GGUF on the retained volume is 
 | Estimated per-launch compute | USD 5 (`session_compute_cap_usd`) | Terraform rejects Spot max price x deadline above it |
 
 An open tunnel is evidence that the operator is still connected, not that work is ongoing, so it only extends the idle bound; it never disables it, and the deadline always applies. `connect` sends a loopback `/health` request every 4 minutes so the account's Session Manager idle-session timeout does not drop a quiet tunnel; `/health` does not count as inference activity. If the tunnel drops while the instance is running, `connect` reopens it up to 3 times (tunnel only, no compute changes).
+
+## Spot price and launch failure handling
+
+Preflight queries Linux/UNIX Spot prices and requires the latest returned price in the exact configured type/AZ pool to be at or below the approved max. Missing/unreadable price data blocks start. Other g6e quotes are informational: price, offering, quota, authorization and capacity are distinct. An acceptable quote or successful dry run does not guarantee capacity. If Terraform state has an existing model volume, preflight also requires it to be encrypted, available and in the configured AZ; it uses the retained security group ID for the RunInstances dry run when available. Before the first storage creation no exact security group ID exists, so dry-run SG parity remains unverified. Dry run is not exact parity for every tag, network interface or later attachment call.
+
+The default instance provider create timeout is 5 minutes (configurable integer 2–30); provider retry behavior and guest deadlines are not a hard wall-clock or billing guarantee. After failure do not rerun blindly or raise the max price. Run `llm.ps1 status`, then `llm.ps1 launch-diagnostics` for recent RunInstances errors matching the selected account/type/subnet. CloudTrail may be delayed or omit request fields. The diagnostic reports classifications, not raw authorization messages. No automatic fallback, retry, price increase, or AZ change.
+
+The per-session compute allowance is an estimate, not a cumulative spending limit. Review remaining credits, AWS Billing/Budgets, EBS, public IP, transfer and snapshot charges before each paid launch. AWS Budgets notifications may lag and do not guarantee a hard cap.
 
 ## Troubleshooting
 
