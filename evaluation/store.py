@@ -6,6 +6,7 @@ import sqlite3
 from evaluation.journal import canonical, require
 
 VERSION = 1
+APPLICATION_ID = 0x53414945  # SAIE
 SCHEMA = """
 CREATE TABLE runs (
     run_id TEXT PRIMARY KEY,
@@ -47,14 +48,16 @@ def open_db(path, readonly=False):
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA trusted_schema=OFF")
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version == 0 and not readonly:
+        application = conn.execute("PRAGMA application_id").fetchone()[0]
+        if version == 0 and application == 0 and not readonly:
             require(not conn.execute("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchone(),
                     "refusing to initialize an unrelated SQLite database")
-            conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + f"\nPRAGMA user_version={VERSION};\nCOMMIT;")
+            conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + f"\nPRAGMA application_id={APPLICATION_ID};\nPRAGMA user_version={VERSION};\nCOMMIT;")
         else:
-            require(version == VERSION, "unsupported results database schema")
+            require(version == VERSION and application == APPLICATION_ID, "unsupported results database schema")
         if readonly:
             conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")  # Stable read snapshot for multi-query inspection.
         return conn
     except Exception:
         conn.close()
