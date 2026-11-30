@@ -17,7 +17,7 @@ The bootstrap verifies the EBS serial and actual mount major/minor, refuses othe
 3. Set compute_enabled=false in private tfvars. Review terraform plan -out=reconcile.tfplan. Ensure the intended disk is retained and no new EC2 or replacement EBS is proposed. Only apply the reviewed plan after explicit approval.
 4. Run status again; verify STORAGE_ONLY. Run v0.2 preflight with the exact intended launch configuration and re-check credits, quota, price and capacity.
 5. Obtain fresh launch approval, set compute_enabled=true, review plan and apply. Use the same AZ and volume. Never retry a failed apply blindly.
-6. Once status is SSM_READY, start connect.ps1 and run wait-ready.ps1 in another PowerShell (PowerShell 7+). Validate model identity and compatibility separately before processing any client data.
+6. Once status is SSM_READY, start connect.ps1 and run wait-ready.ps1 in another PowerShell (PowerShell 7+). v0.5 wait-ready.ps1 verifies expected model identity; run the full synthetic compatibility suite separately before any CLI use. Client data remains prohibited until approved.
 
 ## Live acceptance tests (not executed automatically)
 - Verify original EBS survives Spot interruption and is reattached without formatting.
