@@ -45,11 +45,6 @@ jobs:
     if: needs.scope.outputs.terraform == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 8
-    env:
-      TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/terraform-provider-cache
-      TF_CLI_CONFIG_FILE: ${{ runner.temp }}/terraform.rc
-      AWS_CONFIG_FILE: ${{ runner.temp }}/empty-aws-config
-      AWS_SHARED_CREDENTIALS_FILE: ${{ runner.temp }}/empty-aws-credentials
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -61,13 +56,24 @@ jobs:
       - name: Prepare isolated configuration
         shell: bash
         run: |
-          mkdir -p "$TF_PLUGIN_CACHE_DIR"
-          touch "$AWS_CONFIG_FILE" "$AWS_SHARED_CREDENTIALS_FILE"
-          printf 'provider_installation {\n  direct {}\n}\n' > "$TF_CLI_CONFIG_FILE"
+          set -euo pipefail
+          cache="$RUNNER_TEMP/terraform-provider-cache"
+          config="$RUNNER_TEMP/terraform.rc"
+          aws_config="$RUNNER_TEMP/empty-aws-config"
+          aws_credentials="$RUNNER_TEMP/empty-aws-credentials"
+          mkdir -p "$cache"
+          touch "$aws_config" "$aws_credentials"
+          printf 'provider_installation {\n  direct {}\n}\n' > "$config"
+          {
+            printf 'TF_PLUGIN_CACHE_DIR=%s\n' "$cache"
+            printf 'TF_CLI_CONFIG_FILE=%s\n' "$config"
+            printf 'AWS_CONFIG_FILE=%s\n' "$aws_config"
+            printf 'AWS_SHARED_CREDENTIALS_FILE=%s\n' "$aws_credentials"
+          } >> "$GITHUB_ENV"
       - name: Restore locked Terraform providers
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
-          path: ${{ env.TF_PLUGIN_CACHE_DIR }}
+          path: ${{ runner.temp }}/terraform-provider-cache
           key: terraform-provider-${{ runner.os }}-${{ runner.arch }}-1.12.2-${{ hashFiles('.terraform.lock.hcl') }}
       - name: Format
         run: terraform fmt -check -recursive -diff
