@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased — integration stabilization
+- Added: exact-pool Spot price gate and informational alternatives, explicit authorized AZ, retained EBS/AZ checks, existing SG dry-run parity, bounded provider create timeout and read-only launch failure diagnostics.
+- Security: require an actual AWS-managed SSM-only instance profile (no extra/inline policies); generic acknowledgement no longer overrides profile failures or missing price data.
+- Added: behavioral offline tests for pricing, profile policies, retained volume and AWS failure categories; manual AZ migration runbook.
 - Fixed: Windows local CI recorded a mocked Terraform test PASS after running zero tests (path filter separator); now counts executed runs.
 - Fixed: Windows checkouts rendered CRLF EC2 user data that never executes (no guest deadline/idle/Spot handlers); .gitattributes plus Terraform normalization and precondition.
 - Fixed: disabling compute detached a mounted model volume from a running guest; attachment now uses skip_destroy and EC2 detaches after shutdown.
