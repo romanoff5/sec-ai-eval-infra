@@ -113,7 +113,7 @@ $ast=[System.Management.Automation.Language.Parser]::ParseFile($path,[ref]$token
 if ($errors.Count) { throw 'Preflight parse error' }
 $cmd=$ast.Find({param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Test-Check' -and $n.CommandElements[1].Value -eq 'spot_price'},$true)
 if (-not $cmd) { throw 'Price check missing' }
-& $cmd.CommandElements[2].ScriptBlock.GetScriptBlock()
+& ($cmd.CommandElements[2].ScriptBlock.GetScriptBlock())
 """
         self.assertEqual(self.run_ps(script), ["spot_price FAIL"])
 
