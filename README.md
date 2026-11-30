@@ -6,9 +6,23 @@ AWS infrastructure for connecting a local coding/security agent to a self-hosted
 
 Coding agents maintaining this repository should read [AGENTS.md](AGENTS.md). [CLAUDE.md](CLAUDE.md) imports the shared instructions. Codex can maintain the project; direct Codex inference-provider compatibility is not established by this repository.
 
+## Quick start (daily use)
+
+~~~powershell
+llm.ps1 status        # read-only state
+llm.ps1 start         # preflight -> reviewed plan -> type START (paid)
+llm.ps1 connect       # terminal 1: SSM tunnel, keep open
+llm.ps1 claude        # terminal 2, from the authorized assessment workspace
+llm.ps1 stop          # terminate compute, keep the model disk; later: llm.ps1 resume
+~~~
+
+See [Daily operations](docs/operations.md) for one-time setup (private `llm.config.json`, model profiles), runtime limits and troubleshooting. The individual scripts below remain available and are what `llm.ps1` calls.
+
 ## Pilot configuration
 
-EC2 g7.4xlarge, Stockholm eu-north-1a, one-time Spot ($0.60/h maximum), Qwen3.8-27B Q8 GGUF, llama.cpp CUDA, 32K context, encrypted persistent model disk, SSM-only access. No inbound security-group rules. No AWS resources are provisioned by cloning this repository.
+EC2 g7.4xlarge (1x NVIDIA RTX PRO 4500, 32 GiB VRAM, 64 GiB RAM, 16 vCPU), Stockholm eu-north-1a, one-time Spot ($0.60/h maximum), llama.cpp CUDA, encrypted persistent model disk, SSM-only access. No inbound security-group rules. No AWS resources are provisioned by cloning this repository.
+
+Model: Qwen3.8-27B GGUF (bartowski quantization of Qwen/Qwen3.8-27B, Apache-2.0). It is a hybrid linear/full-attention model, so only 16 of 64 layers hold a KV cache and long contexts are cheap. Q8_0 (29.1 GB) does not fit entirely in 32 GiB VRAM and would run with partial CPU offload; the recommended profiles are **Q6_K at 64K context on g7.4xlarge** (full GPU estimate) or **Q4_K_M at 64K on g7.2xlarge** (8 vCPU, 32 GiB RAM). 64K leaves working room after Claude Code's system prompt and tool definitions. Throughput and tool-calling quality still require live acceptance.
 
 ## Private configuration and credentials
 
@@ -67,7 +81,7 @@ Check the actual EC2, EBS attachment and SSM status first (read-only):
 .\status.ps1 -ExpectedAccountId APPROVED_ACCOUNT_ID
 ~~~
 
-Once status is SSM_READY, in the Terraform directory run:
+Once status is SSM_READY, run (any directory; `-LocalPort` if 8080 is taken, e.g. by a local proxy):
 
 ~~~powershell
 .\connect.ps1
@@ -84,7 +98,7 @@ v0.5 verifies the expected model hash-based alias, model path and actual context
 
 For CLI smoke testing or interactive Claude Code, read [Claude Code compatibility and approval requirements](docs/claude-compatibility.md). Only use an approved local-routing configuration and independently verified outbound isolation. The launcher will not override a host-managed provider or a conflicting explicit provider configuration; stop and consult the administrator if settings conflict. The launcher does not itself enforce the firewall or prove the route used by Claude Code. The loopback-only API is protected by SSM access; the placeholder auth token is not an API secret. Never expose port 8080 publicly.
 
-For diagnostics use an authorized SSM session, journalctl -u local-llm, nvidia-smi and docker logs. If out of memory, reduce context to 16384 or explicitly lower gpu_layers. Dense Q8 models offload layers, not sparse experts.
+For diagnostics use `llm.ps1 diagnostics -Remote`, or an authorized SSM session with journalctl -u local-llm, nvidia-smi and docker logs. If out of memory, reduce context to 16384 or explicitly lower gpu_layers. Dense Q8 models offload layers, not sparse experts.
 
 ## Synthetic security evaluation (v0.6)
 
@@ -99,7 +113,7 @@ For an approved live run against an existing local SSM tunnel, follow [the evalu
 
 ## Pause, resume and upgrade
 
-Set compute_enabled=false, review plan and apply to remove compute and detach disk. The protected model disk remains billed. Select and validate the model configuration, set true and apply the reviewed plan to resume. To switch model/profile, first reconcile compute=false, then use an explicitly selected model variable file and fresh approval; retained content-addressed GGUF files are reused only when checksum and size match. To change instance type, first disable compute and apply, then change instance_type and spot_max_price, enable compute and apply. Keep the same AZ/subnet. One-time Spot does not automatically resume after interruption. v0.3 polls IMDSv2 for interruption notices, stops services and syncs EBS on a best-effort basis; use the [reliability and recovery runbook](docs/reliability.md) before reconciling and relaunching. An ordinary destroy is deliberately blocked by the model volume's prevent_destroy; for final cleanup, snapshot if needed, explicitly remove the guard and review the destroy plan. Remove unused snapshots too. Spot price maximum is not a total budget cap. Configure budget alerts. v0.2 adds a per-launch estimated compute allowance and guest-side timers (8-hour runtime and 30-minute inference-idle timeout by default). Read [deployment safety](docs/deployment-safety.md) before launch. Termination does not automatically modify Terraform desired state; disable compute and reconcile before any subsequent apply.
+Set compute_enabled=false (or `llm.ps1 stop`), review plan and apply to terminate compute; Terraform forgets the attachment rather than detaching a mounted disk from a running guest, and EC2 detaches it after the guest shuts down. The protected model disk remains billed. Select and validate the model configuration, set true and apply the reviewed plan to resume. To switch model/profile, first reconcile compute=false, then use an explicitly selected model variable file and fresh approval; retained content-addressed GGUF files are reused only when checksum and size match. To change instance type, first disable compute and apply, then change instance_type and spot_max_price, enable compute and apply. Keep the same AZ/subnet. One-time Spot does not automatically resume after interruption. v0.3 polls IMDSv2 for interruption notices, stops services and syncs EBS on a best-effort basis; use the [reliability and recovery runbook](docs/reliability.md) before reconciling and relaunching. An ordinary destroy is deliberately blocked by the model volume's prevent_destroy; for final cleanup, snapshot if needed, explicitly remove the guard and review the destroy plan. Remove unused snapshots too. Spot price maximum is not a total budget cap. Configure budget alerts. v0.2 adds a per-launch estimated compute allowance and guest-side timers (8-hour runtime and 30-minute inference-idle timeout by default; while an SSM session is open the idle bound is 120 minutes so long local tool work is not cut off). Read [deployment safety](docs/deployment-safety.md) before launch. Termination does not automatically modify Terraform desired state; disable compute and reconcile before any subsequent apply.
 
 ## Offline results and reporting (v0.7)
 
@@ -131,4 +145,4 @@ The [offline CI workflow](.github/workflows/ci.yml) runs on pull requests and pu
 
 ## Validation status
 
-v1.0 release candidate (includes unmerged v0.2–v0.7 changes). Nine release-gate unit tests passed locally. Earlier test reports are historical and do not establish validation of the current commit; actual model/Claude Code compatibility, network isolation and compaction still require live acceptance. AWS launch, shutdown behavior, GPU runtime, metrics, and Claude Code compatibility require live validation. Terraform provider lockfile is retained. No live security testing or deployment is included. Run `./ci-local.ps1` with Terraform >= 1.7, Python and Bash for offline validation (initial provider installation requires registry access).
+v1.0 release candidate. Offline validation (local CI on Windows with Git Bash, GitHub Actions on Linux) covers Terraform mock tests, PowerShell parsing, bootstrap/watchdog handlers with fake commands and the Python suites. Earlier test reports are historical and do not establish validation of the current commit. AWS launch, shutdown behavior, GPU runtime, actual model throughput, Claude Code compatibility, routing and compaction still require live acceptance (docs/release-validation.md). Run `./ci-local.ps1` with Terraform >= 1.7, Python, Git Bash (Windows) or bash for offline validation (initial provider installation requires registry access).

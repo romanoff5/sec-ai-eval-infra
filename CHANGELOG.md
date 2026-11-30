@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — integration stabilization
+- Fixed: Windows local CI recorded a mocked Terraform test PASS after running zero tests (path filter separator); now counts executed runs.
+- Fixed: Windows checkouts rendered CRLF EC2 user data that never executes (no guest deadline/idle/Spot handlers); .gitattributes plus Terraform normalization and precondition.
+- Fixed: disabling compute detached a mounted model volume from a running guest; attachment now uses skip_destroy and EC2 detaches after shutdown.
+- Fixed: offline tests used the WSL bash launcher on Windows and CRLF-translated pipes; Git Bash is resolved explicitly.
+- Fixed: JSON nesting limit relied on RecursionError, which Python 3.14 no longer raises.
+- Added: llm.ps1 unified operator CLI, docs/operations.md, session-aware idle bound, tunnel keepalive/reconnect, configurable local port, compatibility evidence reuse, instance-role least-privilege preflight check, balanced-64k profile and --instance-type export.
+- CI: node24 action pins, Python 3.13 and 3.14, mocked-test run count assertion.
+
 ## v1.0-rc — unreleased
 - Isolated commit-bound local CI, evidence format, release gate and live acceptance checklist.
 - Terraform version/inputs, storage AZ and rendered user data guardrails.

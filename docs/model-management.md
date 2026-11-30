@@ -10,6 +10,7 @@ Current scope: one NVIDIA GPU, x86_64, single-file GGUF, one inference slot, q8_
 - quality-32k: Q8_0, 32768 tokens
 - balanced-32k: Q6_K, 32768 tokens
 - performance-32k: Q4_K_M, 32768 tokens
+- balanced-64k: Q6_K, 65536 tokens
 - long-context-64k: Q4_K_M, 65536 tokens
 
 Quantization describes model weights, not the KV cache. All profiles retain q8_0 K/V. The declared model context limit must cover the selected profile.
@@ -44,6 +45,17 @@ FULL_GPU_ESTIMATE selects gpu_layers=all. HYBRID_REVIEW selects gpu_layers=auto 
 
 ## Sizing method
 Weights use exact GGUF bytes. For dense GQA, q8_0 stores 34 bytes per 32 values; approximate K/V allocation = context * layers * KV heads * (ceil(K head dimension/32) + ceil(V head dimension/32)) * 34. Manual metadata instead gives context * bytes_per_token + fixed_bytes. Estimate runtime overhead as max(2 GiB, 10% of weights+KV). Full-GPU estimate adds weights, KV and overhead; conservative host estimate adds weights, KV and max(8 GiB, overhead). The host estimate deliberately overestimates many full-offload cases. Hybrid GPU floor is 4 GiB, not a proof of fit. Disk minimum = model bytes + 4 GiB reserve; actual space for existing artifacts/partials is checked at boot. CUDA buffers, tensor alignment, runtime allocation and available device memory vary; measure with the pinned runtime.
+
+## Worked example: Qwen3.8-27B (hybrid attention)
+Qwen/Qwen3.8-27B (config.json) has 64 layers of which 16 are full attention (full_attention_interval 4) with 4 KV heads and head_dim 256; the other 48 are linear attention with a fixed-size recurrent state. Do not use dense-gqa with 64 layers: that overstates KV memory four-fold. Use kv.kind=manual:
+- bytes_per_token = 16 layers x 4 heads x (8 + 8 q8_0 blocks) x 34 B = 34,816 (about 2.1 GiB at 64K, 8.5 GiB at 256K);
+- fixed_bytes = 512 MiB, a conservative allowance for the 48 linear-attention states (about 157 MB in f32).
+
+Sizes and SHA256 come from the Hugging Face LFS metadata of the pinned revision (`/api/models/<repo>/revision/<sha>?blobs=true`). With 31 GiB usable VRAM assumed on the 32 GiB RTX PRO 4500: Q8_0 at 32K is HYBRID_REVIEW (partial CPU offload, not recommended); Q6_K at 64K is FULL_GPU_ESTIMATE on g7.4xlarge; Q4_K_M at 64K is FULL_GPU_ESTIMATE on g7.2xlarge (30 GiB usable RAM assumed). The conservative host-RAM rule (weights + KV + 8 GiB) is what limits 32 GiB-RAM instances to Q4_K_M. Export with `--instance-type` to bind a profile to the hardware it was sized for:
+
+~~~powershell
+python model_manager.py export --manifest $HOME\.sec-ai-eval\models\qwen3.8-27b-q6_k.manifest.json --profile balanced-64k --ram-mib 61440 --vram-mib 31744 --disk-gib 200 --instance-type g7.4xlarge --out $HOME\.sec-ai-eval\models\qwen38-27b-q6k-64k.tfvars.json
+~~~
 
 ## Preflight and launch
 Use the exported exact model values in preflight (README example). Preflight checks AWS reported single NVIDIA GPU, nominal RAM/VRAM, reported model length and disk capacity. Guest bootstrap additionally checks actual MemAvailable and GPU free memory, verifies exact model size + GGUF header + SHA256, and checks remaining disk space before downloading. Terraform refuses compute without positive sizing thresholds and sufficient nominal disk. Thresholds are operator-reviewed estimates, not cryptographic evidence of fit. Direct tfvars remain possible but must provide the same verified metadata and thresholds.

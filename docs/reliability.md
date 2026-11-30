@@ -14,10 +14,13 @@ The bootstrap verifies the EBS serial and actual mount major/minor, refuses othe
 ## Operator recovery (no automatic apply)
 1. Use the same approved AWS profile and private configuration. Run status.ps1 -ExpectedAccountId APPROVED_ACCOUNT_ID. The operator needs read-only EC2 DescribeInstances/DescribeVolumes, SSM DescribeInstanceInformation and STS identity access. The script checks actual AWS state against Terraform outputs and returns STORAGE_ONLY, SSM_READY, WAIT, RECONCILE_REQUIRED, UNSAFE, or UNKNOWN. SSM_READY is not inference readiness.
 2. On interruption, wait for the instance to be terminated and the disk to be available. Missing or inaccessible resources remain UNKNOWN. Inspect AWS console/state; do not force detach or manually create a replacement.
-3. Set compute_enabled=false in private tfvars. Review terraform plan -out=reconcile.tfplan. Ensure the intended disk is retained and no new EC2 or replacement EBS is proposed. Only apply the reviewed plan after explicit approval.
+3. Set compute_enabled=false in private tfvars (or run `llm.ps1 stop`, which saves and reviews the plan). Review terraform plan -out=reconcile.tfplan. Ensure the intended disk is retained and no new EC2 or replacement EBS is proposed. Only apply the reviewed plan after explicit approval.
 4. Run status again; verify STORAGE_ONLY. Run v0.2 preflight with the exact intended launch configuration and re-check credits, quota, price and capacity.
 5. Obtain fresh launch approval, set compute_enabled=true, review plan and apply. Use the same AZ and volume. Never retry a failed apply blindly.
 6. Once status is SSM_READY, start connect.ps1 and run wait-ready.ps1 in another PowerShell (PowerShell 7+). v0.5 wait-ready.ps1 verifies expected model identity; run the full synthetic compatibility suite separately before any CLI use. Client data remains prohibited until approved.
+
+## Stop and detach behavior
+The attachment resource uses skip_destroy, so compute=false removes it from state and terminates the instance; the guest unmounts /models during its own shutdown and EC2 then detaches the volume. Status can show the volume as in-use for a short time after termination; rerun status until STORAGE_ONLY.
 
 ## Live acceptance tests (not executed automatically)
 - Verify original EBS survives Spot interruption and is reattached without formatting.

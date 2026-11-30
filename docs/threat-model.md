@@ -25,6 +25,9 @@ A single-operator synthetic AI evaluation pilot: local workstation, GitHub sourc
 | T09 | Benchmark/result manipulation | Dataset hash, deterministic scoring, journal validation, cohort comparison | Fabricated consistent journal, editable SQLite, public ground truth; no signed evidence or blind benchmark |
 | T10 | CI contamination / accidental deployment | Git archive, mock test filter, removed AWS/TF environment, isolated config | Trusted local executable/PATH, source and registry required; not a sandbox for malicious commits |
 | T11 | Interrupted compute, stale state, incomplete results | Spot handler, retained EBS, partial journal recovery, manual reconciliation | Best effort shutdown, lost in-flight data, operator must verify actual state and cost |
+| T13 | Over-privileged instance role: any host process can obtain role credentials from IMDS | IMDSv2 with hop limit 1 (container cannot reach IMDS), preflight profile_least_privilege check | The currently configured role carries broad data-plane policies (S3, DynamoDB, SNS/SQS, Bedrock, ECR...). Use a dedicated SSM-only profile or obtain owner risk acceptance |
+| T14 | Guest controls silently not armed (CRLF user data from a Windows checkout) | .gitattributes eol=lf, CRLF normalization and a no-CR precondition in Terraform, regression test | Other user-data corruption is still only caught by guest behavior; verify timers on first live launch |
+| T15 | Open tunnel extends compute lifetime | Session-aware idle bound is finite (<= 480 min, default 120) and the runtime deadline always applies | A forgotten open tunnel keeps compute up to the connected idle bound; stop compute when done |
 | T12 | Malformed / stalled API response | Body/line limits, socket timeout, schema checks, stop-on-failure | Elapsed checks are not a hard wall-clock deadline; external timeout and instance shutdown remain needed |
 
 ## Release policy

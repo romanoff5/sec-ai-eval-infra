@@ -25,7 +25,7 @@ In another terminal with the tunnel running:
 .\claude-local.ps1 -VerifyOnly -ReportPath private/compatibility-run-01.json
 ~~~
 
-VerifyOnly performs the seven synthetic API checks; it does not start Claude Code. The report file must not already exist. Create private/ first. Reports contain check names, sanitized status/reason and elapsed time, not raw prompt or response bodies. The runner stops at the first failure and unexecuted checks are not reported as passing. Exit 0 = selected checks passed; exit 1 = failure. A successful strict probe is not a guarantee of tool reliability on real work.
+All local scripts accept -LocalPort (default 8080) when that port is used by another local service such as an intercepting proxy; the API client stays on 127.0.0.1. VerifyOnly performs the seven synthetic API checks; it does not start Claude Code. The report file must not already exist. Create private/ first. Reports contain check names, sanitized status/reason and elapsed time, not raw prompt or response bodies. The runner stops at the first failure and unexecuted checks are not reported as passing. Exit 0 = selected checks passed; exit 1 = failure. A successful strict probe is not a guarantee of tool reliability on real work.
 
 Optional context overflow probe, outside the default suite and only after explicit budget review:
 
@@ -52,7 +52,7 @@ For an authorized interactive session on a synthetic repository first:
 .\claude-local.ps1 -ApprovedLocalRouting -NetworkIsolationVerified
 ~~~
 
-From another approved test directory, invoke the script via its full path. The current directory remains the working directory for interactive mode. The wrapper runs the full API suite before starting the CLI. There is no automatic cloud fallback in the wrapper. An external routing override or tunnel loss is not automatically monitored after launch; stop the session if routing is uncertain. Before client work, separately verify:
+From another approved test directory, invoke the script via its full path (or `llm.ps1 claude`). The current directory remains the working directory for interactive mode. The wrapper runs the full API suite before starting the CLI the first time for each model alias + runtime image digest + Claude Code version, records that PASS in private/compat-state/, and for up to 7 days afterwards verifies only runtime identity; -FullCheck forces the suite and any failure deletes the record. It also caps CLAUDE_CODE_MAX_OUTPUT_TOKENS at min(16384, context/4) so responses stay inside the self-hosted window. Environment variable names used by the wrapper were confirmed present in Claude Code 2.1.311; their effect is a live acceptance item. There is no automatic cloud fallback in the wrapper. An external routing override or tunnel loss is not automatically monitored after launch; stop the session if routing is uncertain. Before client work, separately verify:
 - CLI smoke returns READY and independent network evidence confirms the intended destination.
 - A simple read-only tool reads a synthetic file and correctly returns its marker, without external actions.
 - Streaming output and multiple tool interactions behave correctly with the exact installed CLI.
