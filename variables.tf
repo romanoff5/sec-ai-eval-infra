@@ -199,7 +199,7 @@ variable "authorized_az" {
 variable "instance_create_timeout_minutes" {
   type        = number
   default     = 5
-  description = "Provider create timeout; not an absolute billing or process deadline."
+  description = "Wait for a created instance to run; does not bound RunInstances API retries (see provider max_retries)."
   validation {
     condition     = var.instance_create_timeout_minutes >= 2 && var.instance_create_timeout_minutes <= 30 && floor(var.instance_create_timeout_minutes) == var.instance_create_timeout_minutes
     error_message = "Specify an integer instance creation timeout from 2 to 30 minutes."

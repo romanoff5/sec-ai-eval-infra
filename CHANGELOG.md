@@ -2,6 +2,7 @@
 
 ## Unreleased — integration stabilization
 - Added: exact-pool Spot price gate and informational alternatives, explicit authorized AZ, retained EBS/AZ checks, existing SG dry-run parity, bounded provider create timeout and read-only launch failure diagnostics.
+- Fixed: provider `max_retries = 3` so a capacity-rejected Spot launch fails fast; the create timeout never bounded RunInstances retries (live launch retried InsufficientInstanceCapacity for over 30 minutes).
 - Security: require an actual AWS-managed SSM-only instance profile (no extra/inline policies); generic acknowledgement no longer overrides profile failures or missing price data.
 - Added: behavioral offline tests for pricing, profile policies, retained volume and AWS failure categories; manual AZ migration runbook.
 - Fixed: Windows local CI recorded a mocked Terraform test PASS after running zero tests (path filter separator); now counts executed runs.
