@@ -5,7 +5,8 @@ param(
     [switch]$SyntheticSmoke,
     [switch]$ApprovedLocalRouting,
     [switch]$NetworkIsolationVerified,
-    [ValidateRange(1,600)][int]$TimeoutSeconds = 120
+    [ValidateRange(1,600)][int]$TimeoutSeconds = 120,
+    [string]$ReportPath
 )
 $ErrorActionPreference = 'Stop'
 if ($VerifyOnly -and $SyntheticSmoke) { throw 'Choose VerifyOnly or SyntheticSmoke, not both.' }
@@ -22,7 +23,7 @@ $context = Get-StateOutput 'model_context_size'
 $alias = Get-StateOutput 'model_api_alias'
 if ($sha -cnotmatch '^[a-f0-9]{64}$' -or $context -notmatch '^[0-9]+$' -or
     [int]$context -lt 2048 -or [int]$context -gt 262144 -or
-    $alias -cne "local-$sha-c$context") {
+    $alias -cne ("local-{0}-c{1}" -f $sha,$context)) {
     throw 'Invalid or inconsistent Terraform model identity'
 }
 if (-not $VerifyOnly) {
@@ -39,7 +40,9 @@ if (-not $VerifyOnly) {
     $null = Get-Command claude -ErrorAction Stop
 }
 # All tests use synthetic prompts, fixed loopback, and never invoke model-generated tools.
-python (Join-Path $PSScriptRoot 'compatibility_check.py') --sha256 $sha --context $context --timeout $TimeoutSeconds
+$checkArgs = @((Join-Path $PSScriptRoot 'compatibility_check.py'),'--sha256',$sha,'--context',$context,'--timeout',$TimeoutSeconds)
+if ($ReportPath) { $checkArgs += @('--report',$ReportPath) }
+python @checkArgs
 if ($LASTEXITCODE -ne 0) { throw 'Local API compatibility failed; Claude Code will not launch.' }
 if ($VerifyOnly) { return }
 $compactWindow = [string][int][Math]::Floor([int]$context * 0.75)
