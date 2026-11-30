@@ -1,0 +1,31 @@
+# Threat model — v1.0 release candidate
+
+## Scope and assets
+A single-operator synthetic AI evaluation pilot: local workstation, GitHub source, Terraform state and private variables, existing AWS VPC/account, Spot EC2, encrypted EBS, SSM tunnel, pinned llama.cpp CUDA container, GGUF, local Claude CLI, synthetic benchmark and SQLite/HTML results. No public inbound endpoint, no production or customer data authorization. The workstation, AWS account administrators and approved model sources are trust dependencies.
+
+## Data flow and trust boundaries
+1. GitHub -> reviewed committed source -> isolated local CI. Provider packages are installed from the registry using the lockfile. CI uses mocked AWS and does not apply Terraform.
+2. Operator -> AWS control plane via approved credentials -> existing subnet, security group, EC2 and EBS. Account allowlist and AZ checks constrain selection. State/plans remain private.
+3. EC2 preparation -> approved Ubuntu/NVIDIA/GHCR/Hugging Face egress. Artifact bytes checked against approved digest/size; OS packages and driver/toolkit installation still depend on upstream package trust.
+4. Workstation -> SSM -> loopback inference API. Identity check is based on server-reported properties, not attestation. SSM authorizes tunnel establishment, not individual HTTP requests.
+5. Synthetic requests -> model -> validated output -> private JSONL -> local SQLite -> escaped static HTML. No generated tools are executed by the benchmark.
+6. Claude CLI and its child processes constitute a separate trust boundary. Managed settings, plugins, hooks, file access and egress must be reviewed independently.
+
+## Risk register
+| ID | Threat / impact | Current control | Residual risk / release evidence |
+|---|---|---|---|
+| T01 | Wrong AWS account or region; cost and data exposure | Provider allowlist, STS checks, fixed region/AZ | Verify actual approved account and permissions; state is not authorization |
+| T02 | Excess compute spending | Spot price ceiling, session estimate, guest timers, no auto-relaunch | Guest hang or early bootstrap failure; independent termination procedure/control and billing alerts required |
+| T03 | Malicious or changed supply-chain artifact | AMI ID, image digest, revision, GGUF SHA256, provider lock | Digest is not authenticity; publisher, license, OS packages and CUDA compatibility need review |
+| T04 | Excessive IAM / lateral access | IMDSv2, no ingress, dedicated SSM-only role requirement | Existing role, egress, route, NACL and session policies not provisioned or proven by code |
+| T05 | Local API impersonation or unauthorized requests | SSM tunnel, loopback, model alias/path/context validation | No real HTTP authentication, same-host processes can access endpoint; not remote attestation |
+| T06 | EBS data loss / wrong disk | Encrypted separate volume, prevent_destroy, serial/mount verification, ext4 checks | Formatting still assumes signature-free managed volume is intended empty; backup and confirm volume identity before first launch |
+| T07 | Model or container runtime compromise | Read-only model mount, dropped capabilities, no-new-privileges, PID and log limits | Container runs on shared kernel; outbound access and untrusted model parsing remain risks |
+| T08 | Client data leakage through CLI or logs | Synthetic-only benchmark, no raw output in results, private paths, routing gates | CLI/hook egress and Docker/server/SSM log content require independent verification; no sensitive data until separately authorized |
+| T09 | Benchmark/result manipulation | Dataset hash, deterministic scoring, journal validation, cohort comparison | Fabricated consistent journal, editable SQLite, public ground truth; no signed evidence or blind benchmark |
+| T10 | CI contamination / accidental deployment | Git archive, mock test filter, removed AWS/TF environment, isolated config | Trusted local executable/PATH, source and registry required; not a sandbox for malicious commits |
+| T11 | Interrupted compute, stale state, incomplete results | Spot handler, retained EBS, partial journal recovery, manual reconciliation | Best effort shutdown, lost in-flight data, operator must verify actual state and cost |
+| T12 | Malformed / stalled API response | Body/line limits, socket timeout, schema checks, stop-on-failure | Elapsed checks are not a hard wall-clock deadline; external timeout and instance shutdown remain needed |
+
+## Release policy
+The threat model is a source review, not an independent penetration test. The pilot cannot be called validated until the exact commit passes local CI and all live acceptance items in release-validation.md have reviewed evidence. Material residual risks must be accepted by the responsible owner; client data, additional IAM, external services and automatic relaunch are out of scope. Do not circumvent managed controls.
