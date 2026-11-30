@@ -51,7 +51,7 @@ resource "aws_ebs_volume" "models" {
 }
 locals {
   model_api_alias = "local-${lower(var.model_sha256)}-c${var.context_size}"
-  bootstrap       = templatefile("${path.module}/bootstrap.sh.tftpl", {
+  bootstrap = templatefile("${path.module}/bootstrap.sh.tftpl", {
     volume_id            = aws_ebs_volume.models.id
     model_url            = var.model_url
     model_filename       = "${lower(var.model_sha256)}.gguf"
