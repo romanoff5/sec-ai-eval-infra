@@ -87,9 +87,19 @@ def estimate(m, profile, ram_mib, vram_mib, disk_gib, gpu_count=1):
     # Conservative planning heuristic, not a measured runtime requirement.
     overhead = max(2 * GIB, ceildiv(weights + kv, 10))
     full_gpu = ceildiv(weights + kv + overhead, MIB)
-    host = ceildiv(weights + kv + max(8 * GIB, overhead), MIB)
     disk = ceildiv(weights + 4 * GIB, GIB)
     full_fits = vram_mib >= full_gpu
+    if full_fits:
+        # Full offload with mmap (llama.cpp default; the bootstrap never passes --no-mmap):
+        # weights stream through reclaimable page cache into VRAM and the KV cache lives on
+        # the GPU, so weights are not held in anonymous host memory. Keep the 8 GiB runtime
+        # floor plus a quarter of the weights as page-cache headroom. Planning heuristic only.
+        host = ceildiv(max(8 * GIB, overhead) + ceildiv(weights, 4), MIB)
+        host_policy = "full-offload-mmap"
+    else:
+        # Partial offload keeps CPU-resident layers in host memory: stay fully conservative.
+        host = ceildiv(weights + kv + max(8 * GIB, overhead), MIB)
+        host_policy = "conservative-resident"
     gpu_floor = full_gpu if full_fits else 4096
     reasons = []
     if ram_mib < host:
@@ -103,7 +113,7 @@ def estimate(m, profile, ram_mib, vram_mib, disk_gib, gpu_count=1):
         "status": status, "reasons": reasons, "model_id": m["model_id"],
         "context_size": context, "weights_bytes": weights, "kv_bytes": kv,
         "runtime_overhead_bytes": overhead, "full_gpu_estimate_mib": full_gpu,
-        "min_host_ram_mib": host, "min_gpu_vram_mib": gpu_floor,
+        "min_host_ram_mib": host, "host_ram_policy": host_policy, "min_gpu_vram_mib": gpu_floor,
         "min_disk_gib": disk, "gpu_layers": "all" if full_fits else "auto",
         "hardware": {"ram_mib": ram_mib, "vram_mib": vram_mib, "disk_gib": disk_gib, "gpu_count": gpu_count},
         "limitations": "Conservative sizing only; actual CUDA allocation, offload, speed, cache layout and existing disk usage require live verification."

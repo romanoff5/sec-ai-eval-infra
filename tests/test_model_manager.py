@@ -67,7 +67,31 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(terraform_vars(m, r, True)["gpu_layers"], "auto")
 
     def test_insufficient_ram(self):
-        self.assertEqual(estimate(manifest(), PROFILE, 16384, 49152, 200)["status"], "REJECT")
+        # Full offload needs max(8 GiB, overhead) + weights/4 = 8 + 7 GiB for the 28 GiB fixture.
+        self.assertEqual(estimate(manifest(), PROFILE, 15359, 49152, 200)["status"], "REJECT")
+        self.assertEqual(estimate(manifest(), PROFILE, 15360, 49152, 200)["status"], "FULL_GPU_ESTIMATE")
+        # Partial offload keeps CPU layers resident: the full conservative rule still applies.
+        self.assertEqual(estimate(manifest(), PROFILE, 16384, 32768, 200)["status"], "REJECT")
+
+    def test_host_ram_policy_depends_on_offload(self):
+        full = estimate(manifest(), PROFILE, 65536, 49152, 200)
+        self.assertEqual(full["host_ram_policy"], "full-offload-mmap")
+        self.assertEqual(full["min_host_ram_mib"], (8 * GIB + 7 * GIB) // MIB)
+        hybrid = estimate(manifest(), PROFILE, 65536, 32768, 200)
+        self.assertEqual(hybrid["host_ram_policy"], "conservative-resident")
+        kv = 32 * 8 * 2 * 136 * 32768
+        overhead = max(2 * GIB, (28 * GIB + kv + 9) // 10)
+        self.assertEqual(hybrid["min_host_ram_mib"], -(-(28 * GIB + kv + max(8 * GIB, overhead)) // MIB))
+
+    def test_q8_27b_full_offload_fits_l40s_host(self):
+        # Qwen3.8-27B Q8_0 (29.0 GB) at 32K on g6e.xlarge: 44 GiB usable VRAM, 30 GiB usable RAM.
+        m = manifest()
+        m.update(size_bytes=29047085312, max_context=262144)
+        m["kv"] = {"kind": "manual", "bytes_per_token": 34816, "fixed_bytes": 512 * MIB}
+        r = estimate(m, PROFILE, 30720, 44000, 200)
+        self.assertEqual(r["status"], "FULL_GPU_ESTIMATE")
+        self.assertLess(r["min_host_ram_mib"], 30720)
+        self.assertEqual(estimate(m, PROFILE, 30720, 31744, 200)["status"], "REJECT")
 
     def test_insufficient_disk(self):
         self.assertEqual(estimate(manifest(), PROFILE, 65536, 49152, 30)["status"], "REJECT")

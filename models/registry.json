@@ -32,6 +32,11 @@
       "context_size": 32768,
       "gpu_layers": "auto"
     },
+    "quality-64k": {
+      "quantization": "Q8_0",
+      "context_size": 65536,
+      "gpu_layers": "auto"
+    },
     "balanced-32k": {
       "quantization": "Q6_K",
       "context_size": 32768,
