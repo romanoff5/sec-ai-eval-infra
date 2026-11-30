@@ -2,6 +2,7 @@
 
 ## Unreleased — integration stabilization
 - Added: exact-pool Spot price gate and informational alternatives, explicit authorized AZ, retained EBS/AZ checks, existing SG dry-run parity, bounded provider create timeout and read-only launch failure diagnostics.
+- Added: opt-in On-Demand (`purchase_option = "on-demand"` in a profile plus `llm.ps1 -AllowOnDemand`), with reviewed `on_demand_price_usd` checked against the AWS Price List, the On-Demand G/VT quota and the per-launch cost cap. Spot remains the default; auto-selection never picks On-Demand.
 - Added: `llm.ps1 -Model auto` picks the cheapest eligible operator-approved profile by current Spot price, placement score and quota; no automatic fallback after a failed launch.
 - Added: `balanced-128k` runtime profile (Q6_K, 131072 tokens).
 - Fixed: Spot launch left a running, tainted, unattached instance: provider 6.74 follows RunInstances with ModifyInstanceAttribute for `instance_initiated_shutdown_behavior`, which EC2 rejects for Spot. The setting now comes from a per-launch `aws_launch_template` (RunInstances only), with a postcondition that the launched instance terminates on guest poweroff.

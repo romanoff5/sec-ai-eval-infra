@@ -102,12 +102,17 @@ resource "aws_instance" "llm" {
   timeouts {
     create = "${var.instance_create_timeout_minutes}m"
   }
-  instance_market_options {
-    market_type = "spot"
-    spot_options {
-      max_price                      = var.spot_max_price
-      spot_instance_type             = "one-time"
-      instance_interruption_behavior = "terminate"
+  # Spot is the default. On-demand is an explicit operator opt-in (purchase_option plus
+  # llm.ps1 -AllowOnDemand) with its own reviewed hourly price for the cost cap.
+  dynamic "instance_market_options" {
+    for_each = var.purchase_option == "spot" ? [1] : []
+    content {
+      market_type = "spot"
+      spot_options {
+        max_price                      = var.spot_max_price
+        spot_instance_type             = "one-time"
+        instance_interruption_behavior = "terminate"
+      }
     }
   }
   metadata_options {
@@ -146,12 +151,12 @@ resource "aws_instance" "llm" {
       error_message = "Rendered EC2 user data exceeds the 16 KiB raw byte limit."
     }
     precondition {
-      condition     = tonumber(var.spot_max_price) * var.max_runtime_hours <= var.session_compute_cap_usd
-      error_message = "Spot price multiplied by runtime exceeds per-session compute allowance."
+      condition     = (var.purchase_option == "spot" ? tonumber(var.spot_max_price) : try(tonumber(var.on_demand_price_usd), 1000000)) * var.max_runtime_hours <= var.session_compute_cap_usd
+      error_message = "Hourly price (Spot max or reviewed On-Demand price) multiplied by runtime exceeds per-session compute allowance; On-Demand requires on_demand_price_usd."
     }
     precondition {
       condition     = can(regex("^(g[0-9][a-z0-9]*|vt[0-9][a-z0-9]*)[.]", var.instance_type))
-      error_message = "This pilot supports only G/VT Spot instances."
+      error_message = "This pilot supports only G/VT instances."
     }
     precondition {
       condition     = var.idle_timeout_minutes == 0 || var.connected_idle_timeout_minutes >= var.idle_timeout_minutes

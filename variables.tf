@@ -56,6 +56,24 @@ variable "spot_max_price" {
     error_message = "Specify a positive USD hourly price."
   }
 }
+variable "purchase_option" {
+  type        = string
+  default     = "spot"
+  description = "spot (default) or on-demand. On-demand also requires on_demand_price_usd and llm.ps1 -AllowOnDemand."
+  validation {
+    condition     = contains(["spot", "on-demand"], var.purchase_option)
+    error_message = "purchase_option must be spot or on-demand."
+  }
+}
+variable "on_demand_price_usd" {
+  type        = string
+  default     = ""
+  description = "Reviewed published On-Demand USD hourly price for instance_type in eu-north-1; used for the cost cap."
+  validation {
+    condition     = var.on_demand_price_usd == "" || can(regex("^[0-9]+([.][0-9]{1,6})?$", var.on_demand_price_usd))
+    error_message = "Specify the On-Demand hourly price as a decimal USD amount, or leave empty for Spot."
+  }
+}
 variable "models_disk_gib" {
   type    = number
   default = 200

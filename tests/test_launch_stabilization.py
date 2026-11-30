@@ -71,6 +71,42 @@ if ($null -eq (Select-AutoCandidate $none 5)) { 'NONE' }
         self.assertEqual(reasons["too-big"], "vCPUs exceed Spot quota")
         self.assertEqual(out[2], "NONE")
 
+    def test_on_demand_price_verdict(self):
+        def product(price, unit="Hrs"):
+            return json.dumps({"terms": {"OnDemand": {"X.Y": {"priceDimensions": {"X.Y.Z": {"unit": unit, "pricePerUnit": {"USD": price}}}}}}})
+        cases = {"published_below": [product("1.2000000000")], "zero": [product("0.0000000000")],
+                 "two_prices": [product("1.20"), product("1.30")], "none": []}
+        script = function("preflight.ps1", "Get-OnDemandPriceVerdict")
+        script += "$cases = '" + json.dumps(cases).replace("'", "''") + "' | ConvertFrom-Json\n"
+        script += """(Get-OnDemandPriceVerdict $cases.published_below 1.2).Status
+(Get-OnDemandPriceVerdict $cases.published_below 1.19).Status
+(Get-OnDemandPriceVerdict $cases.zero 5).Status
+(Get-OnDemandPriceVerdict $cases.two_prices 5).Status
+(Get-OnDemandPriceVerdict $cases.none 5).Status
+"""
+        self.assertEqual(self.run_ps(script), ["PASS", "FAIL", "UNKNOWN", "UNKNOWN", "UNKNOWN"])
+
+    def test_on_demand_is_opt_in_everywhere(self):
+        pre = (ROOT / "preflight.ps1").read_text(encoding="utf-8")
+        llm = (ROOT / "llm.ps1").read_text(encoding="utf-8")
+        main = (ROOT / "main.tf").read_text(encoding="utf-8")
+        self.assertIn("[ValidateSet('spot','on-demand')][string]$PurchaseOption = 'spot'", pre)
+        self.assertIn("if ($PurchaseOption -eq 'spot') {\n            $dry += @('--instance-market-options'", pre)
+        self.assertIn("'L-DB2E81BA'", pre)
+        self.assertIn("$mandatory += $(if ($PurchaseOption -eq 'spot') { 'spot_price' } else { 'on_demand_price' })", pre)
+        self.assertIn("-not $AllowOnDemand) { Fail", llm)
+        self.assertIn("'on-demand is never auto-selected'", llm)
+        self.assertIn('for_each = var.purchase_option == "spot" ? [1] : []', main)
+
+    def test_auto_selection_excludes_on_demand(self):
+        script = function("llm.ps1", "Select-AutoCandidate") + """
+$rows = @([pscustomobject]@{ Profile='od'; Market='on-demand'; Price=0.01; MaxPrice=9; Score=10; VCpus=4; QuotaVCpus=8 },
+          [pscustomobject]@{ Profile='spot'; Market='spot'; Price=0.50; MaxPrice=0.60; Score=9; VCpus=8; QuotaVCpus=8 })
+(Select-AutoCandidate $rows 5).Profile
+$rows[0].Reason
+"""
+        self.assertEqual(self.run_ps(script), ["spot", "on-demand is never auto-selected"])
+
     def test_auto_selection_has_no_fallback_and_limited_commands(self):
         text = (ROOT / "llm.ps1").read_text(encoding="utf-8")
         self.assertIn("-Model auto applies only to start, resume, preflight and plan", text)

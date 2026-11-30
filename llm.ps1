@@ -15,6 +15,8 @@ param(
     [switch]$FullCheck,
     [switch]$Remote,
     [switch]$Yes,
+    # Second, explicit gate for a profile with purchase_option = on-demand (start/resume only).
+    [switch]$AllowOnDemand,
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest = @()
 )
 $ErrorActionPreference = 'Stop'
@@ -46,6 +48,7 @@ Daily workflow (from any directory):
 
 Other:
   llm.ps1 resume [-Model NAME]   Like start, but requires existing retained storage
+  -AllowOnDemand                 start/resume: required for a profile with purchase_option = on-demand
   -Model auto                    start/resume/preflight/plan: pick the cheapest eligible profile from
                                  config autoCandidates (current Spot price <= profile max, placement
                                  score >= autoMinPlacementScore, vCPUs within Spot quota)
@@ -82,7 +85,8 @@ function Get-Config {
 function Select-AutoCandidate($Rows, [int]$MinScore) {
     foreach ($r in $Rows) {
         $r | Add-Member -NotePropertyName Reason -NotePropertyValue '' -Force
-        if ($null -eq $r.Price) { $r.Reason = 'no Spot quote' }
+        if ($r.Market -eq 'on-demand') { $r.Reason = 'on-demand is never auto-selected' }
+        elseif ($null -eq $r.Price) { $r.Reason = 'no Spot quote' }
         elseif ($r.Price -gt $r.MaxPrice) { $r.Reason = 'price above profile max' }
         elseif ($null -eq $r.Score) { $r.Reason = 'placement score unavailable' }
         elseif ($r.Score -lt $MinScore) { $r.Reason = "placement score below $MinScore" }
@@ -107,6 +111,7 @@ function Select-AutoModel($c) {
         $script:Model = $name
         $m = Get-Content -LiteralPath (Get-ModelVarFile $c) -Raw | ConvertFrom-Json
         [pscustomobject]@{ Profile = $name; Type = [string](Get-Setting $infra $m 'instance_type' 'g7.4xlarge')
+            Market = [string](Get-Setting $infra $m 'purchase_option' 'spot')
             MaxPrice = [double](Get-Setting $infra $m 'spot_max_price' 0.60); Price = $null; Score = $null; VCpus = 0; QuotaVCpus = $quota; Context = $m.context_size }
     }
     $script:Model = 'auto'
@@ -226,6 +231,8 @@ function Invoke-Preflight($c, [string]$ModelFile) {
         InstanceType = (Get-Setting $infra $m 'instance_type' 'g7.4xlarge')
         ModelsDiskGiB = [int](Get-Setting $infra $m 'models_disk_gib' 200)
         SpotMaxPrice = [double](Get-Setting $infra $m 'spot_max_price' 0.60)
+        PurchaseOption = [string](Get-Setting $infra $m 'purchase_option' 'spot')
+        OnDemandPriceUsd = $(if ((Get-Setting $infra $m 'on_demand_price_usd' '') -as [double]) { [double](Get-Setting $infra $m 'on_demand_price_usd' '') } else { 0 })
         MaxRuntimeHours = [int](Get-Setting $infra $m 'max_runtime_hours' 8)
         SessionComputeCapUsd = [double](Get-Setting $infra $m 'session_compute_cap_usd' 5)
     }
@@ -348,14 +355,16 @@ function Invoke-Start($c, [switch]$RequireStorage) {
     $reviewed = New-ReviewedPlan $c $modelFile $true
     $infra = Read-TfVars $c.infraVarFile
     $m = Get-Content -LiteralPath $modelFile -Raw | ConvertFrom-Json
-    $price = [double](Get-Setting $infra $m 'spot_max_price' 0.60)
+    $market = [string](Get-Setting $infra $m 'purchase_option' 'spot')
+    if ($market -eq 'on-demand' -and -not $AllowOnDemand) { Fail 'This profile uses On-Demand (no Spot discount, not interruptible). Re-run with -AllowOnDemand to confirm that choice.' }
+    $price = if ($market -eq 'on-demand') { [double](Get-Setting $infra $m 'on_demand_price_usd' 0) } else { [double](Get-Setting $infra $m 'spot_max_price' 0.60) }
     $hours = [int](Get-Setting $infra $m 'max_runtime_hours' 8)
     $idle = [int](Get-Setting $infra $m 'idle_timeout_minutes' 30)
     $connectedIdle = [int](Get-Setting $infra $m 'connected_idle_timeout_minutes' 120)
     $summary = @"
 Paid launch review
   model profile : $([IO.Path]::GetFileNameWithoutExtension([IO.Path]::GetFileNameWithoutExtension($modelFile)))  context $($m.context_size)  sha256 $($m.model_sha256.Substring(0,12))...
-  instance      : $(Get-Setting $infra $m 'instance_type' 'g7.4xlarge') one-time Spot, max `$$price/h
+  instance      : $(Get-Setting $infra $m 'instance_type' 'g7.4xlarge') $(if ($market -eq 'on-demand') { "ON-DEMAND, reviewed price `$$price/h" } else { "one-time Spot, max `$$price/h" })
   placement     : $(if ($infra.ContainsKey('authorized_az')) { $infra['authorized_az'] } else { 'eu-north-1a' })
   create timeout: $(Get-Setting $infra $m 'instance_create_timeout_minutes' 5) min waiting for a created instance; capacity errors fail after 3 provider retries
   limits        : hard deadline ${hours}h; idle ${idle} min (${connectedIdle} min while an SSM session is open)
