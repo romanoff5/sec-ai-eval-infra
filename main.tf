@@ -44,8 +44,8 @@ resource "aws_ebs_volume" "models" {
   lifecycle {
     prevent_destroy = true
     precondition {
-      condition     = data.aws_subnet.selected.availability_zone == "eu-north-1a"
-      error_message = "Storage and compute require an authorized subnet in eu-north-1a."
+      condition     = data.aws_subnet.selected.availability_zone == var.authorized_az
+      error_message = "Storage and compute require a subnet in the explicitly authorized AZ."
     }
   }
 }
@@ -82,6 +82,9 @@ resource "aws_instance" "llm" {
   vpc_security_group_ids               = [aws_security_group.llm.id]
   iam_instance_profile                 = var.ssm_instance_profile
   instance_initiated_shutdown_behavior = "terminate"
+  timeouts {
+    create = "${var.instance_create_timeout_minutes}m"
+  }
   instance_market_options {
     market_type = "spot"
     spot_options {
@@ -106,8 +109,8 @@ resource "aws_instance" "llm" {
   tags                        = { Name = "sec-ai-eval-spot" }
   lifecycle {
     precondition {
-      condition     = data.aws_subnet.selected.availability_zone == "eu-north-1a"
-      error_message = "Select an authorized subnet in eu-north-1a."
+      condition     = data.aws_subnet.selected.availability_zone == var.authorized_az
+      error_message = "Select a subnet in the explicitly authorized AZ."
     }
     precondition {
       condition     = var.ami_id != null && var.model_url != "" && var.model_sha256 != "" && var.llama_image != ""
