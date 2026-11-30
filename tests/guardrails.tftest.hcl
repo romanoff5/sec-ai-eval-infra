@@ -180,3 +180,29 @@ run "connected_idle_upper_bound" {
   }
   expect_failures = [var.connected_idle_timeout_minutes]
 }
+
+
+run "explicit_alternate_az_allowed" {
+  command = plan
+  variables {
+    authorized_az = "eu-north-1b"
+  }
+  override_data {
+    target = data.aws_subnet.selected
+    values = {
+      availability_zone = "eu-north-1b"
+    }
+  }
+  assert {
+    condition     = aws_ebs_volume.models.availability_zone == "eu-north-1b"
+    error_message = "A fresh storage plan must respect the explicitly authorized AZ."
+  }
+}
+
+run "invalid_create_timeout" {
+  command = plan
+  variables {
+    instance_create_timeout_minutes = 31
+  }
+  expect_failures = [var.instance_create_timeout_minutes]
+}
