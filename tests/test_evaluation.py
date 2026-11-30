@@ -61,6 +61,10 @@ class DatasetTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 strict_json(value)
 
+    def test_excessively_nested_json_rejected(self):
+        with self.assertRaises(ValueError):
+            strict_json("[" * 10000 + "0" + "]" * 10000)
+
     def test_dataset_rejects_duplicate_case(self):
         data = copy.deepcopy(self.data)
         data["cases"].append(data["cases"][0])
@@ -214,7 +218,10 @@ class CliTests(unittest.TestCase):
     @patch("evaluate.LocalAPI")
     def test_run_requires_approval(self, api):
         with self.assertRaises(SystemExit) as exc:
-            evaluate.main(["run"])
+            evaluate.main(["run", "--sha256", SHA, "--context", str(CTX),
+                           "--runtime-image", "ghcr.io/ggml-org/llama.cpp@sha256:" + "b" * 64,
+                           "--instance-type", "g7.4xlarge", "--gpu-layers", "auto",
+                           "--report", "private/test.jsonl"])
         self.assertEqual(exc.exception.code, 2)
         api.assert_not_called()
 
