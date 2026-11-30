@@ -1,4 +1,5 @@
 """Offline bootstrap template and watchdog tests; no AWS, Docker or root required."""
+import os
 import pathlib
 import re
 import shutil
@@ -6,6 +7,26 @@ import subprocess
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def bash_path():
+    """Resolve a native bash. WSL's System32 launcher is a different OS and is refused."""
+    configured = os.environ.get("SEC_AI_BASH")
+    if configured:
+        return configured
+    if os.name == "nt":
+        git = shutil.which("git")
+        if git:
+            exec_path = subprocess.run([git, "--exec-path"], capture_output=True, text=True).stdout.strip()
+            if exec_path:
+                candidate = pathlib.Path(exec_path).parents[2] / "bin" / "bash.exe"
+                if candidate.is_file():
+                    return str(candidate)
+        found = shutil.which("bash")
+        if found and re.search(r"[\\/](system32|syswow64)[\\/]bash\.exe$", found, re.I):
+            return None
+        return found
+    return shutil.which("bash")
 VALUES = {
     "volume_id": "vol-0123456789abcdef0",
     "model_filename": "a" * 64 + ".gguf",
@@ -41,8 +62,8 @@ class BootstrapTests(unittest.TestCase):
             self.assertRegex(main, rf"\b{key}\s*=")
 
     def test_shell_syntax(self):
-        bash = shutil.which("bash")
-        self.assertIsNotNone(bash, "Bash is required for offline validation")
+        bash = bash_path()
+        self.assertIsNotNone(bash, "Git Bash/bash is required for offline validation (set SEC_AI_BASH)")
         rendered = render()
         scripts = [rendered]
         for marker in ("PREPARE", "READY", "WATCHDOG", "SPOT"):
@@ -50,7 +71,8 @@ class BootstrapTests(unittest.TestCase):
                 rf"<<'{marker}'\n(.*?)\n{marker}\n", rendered, re.S
             ).group(1))
         for script in scripts:
-            subprocess.run([bash, "-n"], input=script, text=True, check=True)
+            # Bytes, not text: Windows text-mode pipes would translate LF to CRLF.
+            subprocess.run([bash, "-n"], input=script.encode("utf-8"), check=True)
 
     def test_guardrails_present(self):
         rendered = render()

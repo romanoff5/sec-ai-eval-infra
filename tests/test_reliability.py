@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
-from test_bootstrap import render
+from test_bootstrap import bash_path, render
 
 
 def extract(marker):
@@ -18,6 +18,8 @@ def extract(marker):
 
 class ReliabilityTests(unittest.TestCase):
     def setUp(self):
+        self.bash = bash_path()
+        self.assertIsNotNone(self.bash, "Git Bash/bash is required (set SEC_AI_BASH)")
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = pathlib.Path(self.temp.name)
@@ -61,7 +63,7 @@ printf '%s\\n' "$*" >> actions
         script.write_bytes(extract(marker).encode("utf-8"))
         env = dict(self.env, **updates)
         return subprocess.run(
-            ["bash", "-c", 'export PATH="./fake-bin:$PATH"; exec bash ./handler.sh'],
+            [self.bash, "-c", 'export PATH="./fake-bin:$PATH"; exec bash ./handler.sh'],
             cwd=self.root, env=env, capture_output=True, text=True, timeout=15)
 
     def actions(self):

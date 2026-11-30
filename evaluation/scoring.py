@@ -10,7 +10,36 @@ SEVERITIES = ("none", "low", "medium", "high", "critical")
 FIELDS = {"verdict", "severity", "evidence", "action"}
 
 
+MAX_JSON_DEPTH = 64
+
+
+def json_depth(text):
+    """Maximum container nesting outside strings; linear and independent of interpreter recursion."""
+    depth = deepest = 0
+    in_string = escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "[{":
+            depth += 1
+            deepest = max(deepest, depth)
+        elif ch in "]}":
+            depth -= 1
+    return deepest
+
+
 def strict_json(text):
+    # Python 3.14 parses very deep input without RecursionError; enforce an explicit bound.
+    if json_depth(text) > MAX_JSON_DEPTH:
+        raise ValueError("JSON nesting exceeds parser limit")
+
     def pairs(items):
         result = {}
         for key, value in items:

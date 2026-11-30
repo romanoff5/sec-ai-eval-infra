@@ -65,6 +65,16 @@ class DatasetTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             strict_json("[" * 10000 + "0" + "]" * 10000)
 
+    def test_nesting_limit_is_explicit_and_ignores_strings(self):
+        # Independent of interpreter recursion limits (Python 3.14 no longer raises RecursionError).
+        value = strict_json("[" * 64 + "]" * 64)
+        for _ in range(63):
+            value = value[0]
+        self.assertEqual(value, [])
+        with self.assertRaises(ValueError):
+            strict_json("[" * 65 + "]" * 65)
+        self.assertEqual(strict_json('{"a": "[[[[\\"{{{{"}'), {"a": '[[[["{{{{'})
+
     def test_dataset_rejects_duplicate_case(self):
         data = copy.deepcopy(self.data)
         data["cases"].append(data["cases"][0])

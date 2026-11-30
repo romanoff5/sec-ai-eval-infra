@@ -2,8 +2,29 @@
 [CmdletBinding()]
 param()
 $ErrorActionPreference = 'Stop'
-foreach ($tool in @('git','terraform','python','bash')) {
+foreach ($tool in @('git','terraform','python')) {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "Required local tool missing: $tool" }
+}
+# On Windows, 'bash' on PATH is often the WSL launcher (System32\bash.exe), which runs
+# a different OS and does not inherit the test environment. Require Git Bash there.
+$bashPath = $env:SEC_AI_BASH
+if (-not $bashPath) {
+    if ($IsWindows) {
+        $gitExec = git --exec-path
+        if ($LASTEXITCODE -eq 0 -and $gitExec) {
+            $gitRoot = Split-Path (Split-Path (Split-Path $gitExec -Parent) -Parent) -Parent
+            $candidate = Join-Path $gitRoot 'bin\bash.exe'
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $bashPath = $candidate }
+        }
+    } else {
+        $bashPath = (Get-Command bash -ErrorAction SilentlyContinue).Source
+    }
+}
+if (-not $bashPath -or -not (Test-Path -LiteralPath $bashPath -PathType Leaf)) {
+    throw 'Git Bash (Windows) or bash (Linux/macOS) is required; set SEC_AI_BASH to its full path.'
+}
+if ($IsWindows -and $bashPath -match '\\(System32|SysWOW64)\\bash\.exe$') {
+    throw 'WSL bash is not supported for offline tests; set SEC_AI_BASH to Git Bash.'
 }
 $root = $PSScriptRoot
 $commit = git -C $root rev-parse HEAD
@@ -49,6 +70,7 @@ try {
         AWS_SHARED_CREDENTIALS_FILE = (Join-Path $temp 'aws-credentials')
         TF_CLI_CONFIG_FILE = (Join-Path $temp 'terraform.rc')
         TF_IN_AUTOMATION = '1'
+        SEC_AI_BASH = $bashPath
     }
     foreach ($key in $isolated.Keys) {
         if (-not $old.ContainsKey($key)) { $old[$key] = [Environment]::GetEnvironmentVariable($key,'Process') }
@@ -68,8 +90,20 @@ try {
     terraform validate
     if ($LASTEXITCODE -ne 0) { throw 'Terraform validate failed' }
     $checks.Add('terraform_validate')
-    terraform test -filter=tests/guardrails.tftest.hcl
-    if ($LASTEXITCODE -ne 0) { throw 'Mocked Terraform tests failed' }
+    # Terraform matches -filter against OS-native paths; a forward slash on Windows
+    # silently selects zero files and still exits 0. Count executed runs explicitly.
+    $mockFile = Join-Path 'tests' 'guardrails.tftest.hcl'
+    $expectedRuns = @(Select-String -LiteralPath $mockFile -Pattern '^run\s+"' -CaseSensitive).Count
+    if ($expectedRuns -lt 1) { throw 'No mocked Terraform run blocks found' }
+    $testOutput = @(terraform test "-filter=$mockFile" -no-color 2>&1 | ForEach-Object { "$_" })
+    $testExit = $LASTEXITCODE
+    $testOutput | Out-Host
+    if ($testExit -ne 0) { throw 'Mocked Terraform tests failed' }
+    $summary = $testOutput | Select-String -Pattern '(\d+) passed, (\d+) failed' | Select-Object -Last 1
+    if (-not $summary -or [int]$summary.Matches[0].Groups[1].Value -ne $expectedRuns -or
+        [int]$summary.Matches[0].Groups[2].Value -ne 0) {
+        throw "Mocked Terraform tests did not execute all $expectedRuns run blocks"
+    }
     $checks.Add('terraform_mock_tests')
     foreach ($script in (Get-ChildItem -LiteralPath $source -Filter '*.ps1' -File -Recurse)) {
         $tokens = $null
