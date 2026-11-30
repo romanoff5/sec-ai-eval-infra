@@ -31,6 +31,19 @@ function Invoke-AwsJson([string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw 'AWS CLI request failed' }
     $response | ConvertFrom-Json
 }
+# Classify AWS CLI dry-run output without echoing it (it can contain an encoded authorization message).
+function Get-DryRunVerdict([string]$Output) {
+    if ($Output -match 'DryRunOperation') {
+        return [pscustomobject]@{ Status = 'PASS'; Detail = 'RunInstances dry run allowed (IAM, PassRole, SCP); capacity not evaluated' }
+    }
+    if ($Output -match 'UnauthorizedOperation' -and $Output -match 'service control policy') {
+        return [pscustomobject]@{ Status = 'FAIL'; Detail = 'Launch denied by an organization SCP; decode with aws sts decode-authorization-message and contact the org administrator' }
+    }
+    if ($Output -match 'UnauthorizedOperation') {
+        return [pscustomobject]@{ Status = 'FAIL'; Detail = 'Launch denied by IAM (RunInstances or iam:PassRole); decode with aws sts decode-authorization-message' }
+    }
+    return [pscustomobject]@{ Status = 'UNKNOWN'; Detail = 'Dry run returned an unexpected response; inspect privately' }
+}
 function Test-Check([string]$Name,[scriptblock]$Test) {
     try { & $Test } catch { Add-Check $Name UNKNOWN 'Check could not be completed; inspect permissions and connectivity privately.' }
 }
@@ -113,7 +126,28 @@ if (($checks | Where-Object name -eq 'account').status -eq 'PASS') {
             Add-Check profile_least_privilege UNKNOWN "Role has $($extra.Count) policies beyond SSM core; use a dedicated SSM-only profile or obtain explicit risk acceptance"
         } else { Add-Check profile_least_privilege PASS 'Role limited to AmazonSSMManagedInstanceCore' }
     }
-    Add-Check iam_permissions UNKNOWN 'Verify EC2 trust, SSM-only permissions, iam:PassRole, SCP and session restrictions with AWS administrator'
+    Test-Check launch_dry_run {
+        # RunInstances --dry-run evaluates IAM, iam:PassRole and organization SCPs (including
+        # market-type conditions) for the planned launch shape without creating anything.
+        # IAM policy simulation does not see SCPs; a real apply would otherwise fail only after
+        # storage was created. Capacity and quota are not evaluated by a dry run.
+        $rootDevice = (Invoke-AwsJson @('ec2','describe-images','--image-ids',$AmiId)).Images[0].RootDeviceName
+        if ($rootDevice -notmatch '^/dev/[a-z0-9]+$') { Add-Check launch_dry_run UNKNOWN 'AMI root device name unavailable'; return }
+        $tags = 'Tags=[{Key=Name,Value=sec-ai-eval-spot},{Key=Project,Value=sec-ai-eval-infra},{Key=ManagedBy,Value=Terraform}]'
+        $dry = @('ec2','run-instances','--dry-run','--count','1','--image-id',$AmiId,'--instance-type',$InstanceType,
+            '--subnet-id',$SubnetId,'--iam-instance-profile',"Name=$InstanceProfile",
+            '--instance-initiated-shutdown-behavior','terminate',
+            '--metadata-options','HttpTokens=required,HttpPutResponseHopLimit=1,HttpEndpoint=enabled',
+            '--instance-market-options',("MarketType=spot,SpotOptions={SpotInstanceType=one-time,InstanceInterruptionBehavior=terminate,MaxPrice=" + $SpotMaxPrice.ToString([Globalization.CultureInfo]::InvariantCulture) + "}"),
+            '--block-device-mappings',"DeviceName=$rootDevice,Ebs={VolumeSize=80,VolumeType=gp3,Encrypted=true,DeleteOnTermination=true}",
+            '--tag-specifications',"ResourceType=instance,$tags","ResourceType=volume,$tags",
+            $(if ($AssociatePublicIp) { '--associate-public-ip-address' } else { '--no-associate-public-ip-address' }),
+            '--region','eu-north-1','--profile',$Profile,'--no-cli-pager')
+        $raw = (aws @dry 2>&1 | Out-String)
+        $result = Get-DryRunVerdict $raw
+        Add-Check launch_dry_run $result.Status $result.Detail
+    }
+    Add-Check iam_permissions UNKNOWN 'Verify EC2 trust, SSM-only permissions, SSM session and operator termination rights with AWS administrator'
     Add-Check capacity UNKNOWN 'Spot availability and billing credits cannot be guaranteed by preflight'
 }
 # Do not mistake a syntactically valid digest for a verified manifest.
@@ -140,7 +174,7 @@ if ($ReportPath) {
     $checks | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $ReportPath -Encoding utf8
 }
 if ($checks.status -contains 'FAIL') { exit 1 }
-$mandatory = @('account','instance','memory','offering','quota','subnet','ami','profile')
+$mandatory = @('account','instance','memory','offering','quota','subnet','ami','profile','launch_dry_run')
 foreach ($name in $mandatory) {
     if (-not ($checks | Where-Object { $_.name -eq $name -and $_.status -eq 'PASS' })) {
         Write-Warning "Mandatory check did not pass: $name"

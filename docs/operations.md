@@ -62,6 +62,7 @@ An open tunnel is evidence that the operator is still connected, not that work i
 
 - `llm.ps1 diagnostics` checks local tools, AWS state, the tunnel port and runtime identity. `-Remote` adds guest service status, recent `local-llm` journal lines, GPU memory and disk usage via SSM Run Command (needs `ssm:SendCommand`; read-only commands).
 - Port in use: another tunnel or a local proxy owns `localPort`. Change `localPort` in the config.
+- `launch_dry_run FAIL ... organization SCP`: the AWS Organization forbids this launch (for example a `DenySpotMarket` statement with `ec2:InstanceMarketType = spot`). A new role or user in the member account cannot override an SCP; only the organization administrator can change the policy or exempt the account. Decode the message from a failed call with `aws sts decode-authorization-message` to see the matched statement.
 - `RECONCILE_REQUIRED` after interruption, deadline or idle shutdown: run `llm.ps1 stop` to reconcile state, then `llm.ps1 status` (expect `STORAGE_ONLY`) before `resume`.
 - Never force-detach the model volume or rerun a failed apply blindly; see reliability.md.
 

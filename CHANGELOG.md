@@ -8,6 +8,7 @@
 - Fixed: JSON nesting limit relied on RecursionError, which Python 3.14 no longer raises.
 - Added: llm.ps1 unified operator CLI, docs/operations.md, session-aware idle bound, tunnel keepalive/reconnect, configurable local port, compatibility evidence reuse, instance-role least-privilege preflight check, balanced-64k profile and --instance-type export.
 - CI: node24 action pins, Python 3.13 and 3.14, mocked-test run count assertion.
+- Added: mandatory RunInstances dry-run preflight check; a live apply had failed on an organization SCP (DenySpotMarket) only after the model volume was created.
 
 ## v1.0-rc — unreleased
 - Isolated commit-bound local CI, evidence format, release gate and live acceptance checklist.

@@ -61,7 +61,7 @@ $m = Get-Content .\private\model.tfvars.json -Raw | ConvertFrom-Json
 .\preflight.ps1 -Profile YOUR_PROFILE -ExpectedAccountId APPROVED_ACCOUNT_ID -SubnetId subnet-REPLACE -InstanceProfile APPROVED_PROFILE -AmiId APPROVED_AMI -ModelUrl $m.model_url -ModelSha256 $m.model_sha256 -Image $m.llama_image -ModelSizeBytes $m.model_size_bytes -MinHostRamMib $m.min_host_ram_mib -MinGpuVramMib $m.min_gpu_vram_mib
 ~~~
 
-For nondefault instance, storage, price, runtime or public IP settings, pass the corresponding options. Exit 1 = FAIL; exit 2 = UNKNOWN requiring review; exit 0 = checks passed or unknowns explicitly acknowledged. Account, instance type, memory, offering, total quota, subnet, AMI and profile checks must pass even with -AcknowledgeUnverifiedChecks. Only use that switch after independent review of the remaining UNKNOWN checks. This is a read-only check, not an authorization or capacity guarantee.
+For nondefault instance, storage, price, runtime or public IP settings, pass the corresponding options. Exit 1 = FAIL; exit 2 = UNKNOWN requiring review; exit 0 = checks passed or unknowns explicitly acknowledged. Account, instance type, memory, offering, total quota, subnet, AMI, profile and launch dry-run checks must pass even with -AcknowledgeUnverifiedChecks. The launch dry run (`ec2 run-instances --dry-run` with the planned Spot, IMDS, profile, public IP, encrypted root volume and tags) is the only preflight check that sees organization SCPs; IAM policy simulation does not. Only use that switch after independent review of the remaining UNKNOWN checks. This is a read-only check, not an authorization or capacity guarantee.
 
 ~~~powershell
 terraform init
