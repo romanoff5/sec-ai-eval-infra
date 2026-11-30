@@ -125,6 +125,10 @@ python release_gate.py --ci private/ci-REPLACE.json
 
 Live acceptance remains mandatory for release review. Use docs/acceptance.example.json as the private checklist template. No automatic release, deployment or live test is triggered by the gate.
 
+## Fast GitHub CI
+
+The [offline CI workflow](.github/workflows/ci.yml) runs on pull requests and pushes to main; once present on the default branch it also supports workflow_dispatch for a full run. Change classification selects Terraform, Python/Bash or PowerShell checks; unknown paths and workflow changes run all checks. Jobs run in parallel after the scope check, with exact-lockfile Terraform provider caching and cancellation of superseded runs. CI uses read-only repository permissions, no AWS secrets, no cloud deployment, no inference and no customer data. Intermediate commits may use [skip ci], but do not skip the final verification commit. Review the stable "CI result" check and the per-job results before merging. A scoped CI pass does not replace full local release evidence.
+
 ## Validation status
 
 v1.0 release candidate (includes unmerged v0.2–v0.7 changes). Nine release-gate unit tests passed locally. Earlier test reports are historical and do not establish validation of the current commit; actual model/Claude Code compatibility, network isolation and compaction still require live acceptance. AWS launch, shutdown behavior, GPU runtime, metrics, and Claude Code compatibility require live validation. Terraform provider lockfile is retained. No live security testing or deployment is included. Run `./ci-local.ps1` with Terraform >= 1.7, Python and Bash for offline validation (initial provider installation requires registry access).
