@@ -56,7 +56,7 @@ try {
     }
     [IO.File]::WriteAllText($isolated.AWS_CONFIG_FILE,'')
     [IO.File]::WriteAllText($isolated.AWS_SHARED_CREDENTIALS_FILE,'')
-    [IO.File]::WriteAllText($isolated.TF_CLI_CONFIG_FILE,"provider_installation { direct {} }")
+    [IO.File]::WriteAllText($isolated.TF_CLI_CONFIG_FILE,"provider_installation {`n  direct {}`n}`n")
     Push-Location $source
     $pushed = $true
     terraform init -backend=false -input=false -lockfile=readonly
@@ -85,7 +85,7 @@ try {
         schema_version = 1
         commit = $commit
         status = 'PASS'
-        checks = @($checks)
+        checks = $checks.ToArray()
         completed_utc = [datetime]::UtcNow.ToString('o')
     }
     $report = Join-Path $private ("ci-" + $commit.Substring(0,12) + "-" + [guid]::NewGuid().ToString('N') + ".json")
