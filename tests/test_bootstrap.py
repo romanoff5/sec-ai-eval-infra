@@ -9,6 +9,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 VALUES = {
     "volume_id": "vol-0123456789abcdef0",
     "model_filename": "a" * 64 + ".gguf",
+    "model_alias": "local-" + "a" * 64 + "-c32768",
     "model_size_bytes": "29120000000",
     "min_host_ram_mib": "40960",
     "min_gpu_vram_mib": "4096",
@@ -66,7 +67,7 @@ class BootstrapTests(unittest.TestCase):
         self.assertIn("X-aws-ec2-metadata-token", rendered)
         self.assertIn("Actual available memory below reviewed sizing thresholds", rendered)
         self.assertIn("Insufficient free model disk space", rendered)
-        self.assertIn("--alias local-model", rendered)
+        self.assertIn("--alias local-" + "a" * 64 + "-c32768", rendered)
         self.assertLess(len(rendered.encode("utf-8")), 16384)
 
 
