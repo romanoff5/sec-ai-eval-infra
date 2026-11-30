@@ -3,7 +3,7 @@
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('help','status','preflight','plan','start','resume','connect','wait','verify','claude','stop','models','diagnostics')]
+    [ValidateSet('help','status','preflight','plan','start','resume','connect','wait','verify','claude','stop','models','diagnostics','launch-diagnostics')]
     [string]$Command = 'help',
     # Private configuration (never in Git). See docs/operations.md.
     [string]$Config = (Join-Path $HOME '.sec-ai-eval/llm.config.json'),
@@ -52,6 +52,7 @@ Other:
   llm.ps1 verify [-FullCheck]    Full synthetic API compatibility suite (no Claude launch)
   llm.ps1 models                 List private model profiles and the deployed model
   llm.ps1 diagnostics [-Remote]  Local tool/tunnel/identity checks; -Remote adds guest logs via SSM
+  llm.ps1 launch-diagnostics     Read-only recent RunInstances errors for selected type/subnet
 
 Paid operations always show the reviewed plan and require typing START. stop accepts -Yes.
 Nothing is relaunched automatically after failure, Spot interruption or deadline.
@@ -104,7 +105,11 @@ function Get-TerraformVarArgs($c, [string]$ModelFile, [bool]$ComputeOn) {
     $tfVarArgs = @("-var-file=$($c.infraVarFile)")
     if ($ModelFile) { $tfVarArgs += "-var-file=$ModelFile" }
     # Command-line -var values take precedence over var files.
-    $tfVarArgs += @("-var=expected_account_id=$($c.expectedAccountId)", "-var=aws_profile=$($c.profile)")
+    $infra = Read-TfVars $c.infraVarFile
+    $az = if ($infra.ContainsKey('authorized_az')) { $infra['authorized_az'] } else { 'eu-north-1a' }
+    # Infrastructure identity and placement are operator-owned, not model-profile overrides.
+    $tfVarArgs += @("-var=expected_account_id=$($c.expectedAccountId)", "-var=aws_profile=$($c.profile)",
+        "-var=authorized_az=$az", "-var=subnet_id=$($infra['subnet_id'])", "-var=ssm_instance_profile=$($infra['ssm_instance_profile'])")
     if ($ComputeOn) {
         if (-not $c.amiId -or $c.amiId -notmatch '^ami-[a-f0-9]{8,17}$') { Fail 'Config amiId (immutable, reviewed AMI ID) is required for compute' }
         $tfVarArgs += "-var=ami_id=$($c.amiId)"
@@ -133,6 +138,20 @@ function Invoke-Status($c, [switch]$Quiet) {
     return $s.status
 }
 
+function Get-RetainedResources {
+    if (-not (Test-StatePresent)) { return @{} }
+    # Inspect local Terraform state only; do not print JSON (may contain sensitive values).
+    $raw = terraform "-chdir=$Root" show -json
+    if ($LASTEXITCODE -ne 0) { Fail 'Cannot inspect local Terraform state; reconcile before launch' }
+    $state = $raw | ConvertFrom-Json
+    $resources = @{}
+    foreach ($r in $state.values.root_module.resources) {
+        if ($r.address -eq 'aws_security_group.llm') { $resources.SecurityGroupId = $r.values.id }
+        if ($r.address -eq 'aws_ebs_volume.models') { $resources.RetainedVolumeId = $r.values.id }
+    }
+    return $resources
+}
+
 function Invoke-Preflight($c, [string]$ModelFile) {
     $infra = Read-TfVars $c.infraVarFile
     $m = Get-Content -LiteralPath $ModelFile -Raw | ConvertFrom-Json
@@ -140,6 +159,7 @@ function Invoke-Preflight($c, [string]$ModelFile) {
     $p = @{
         Profile = $c.profile; ExpectedAccountId = $c.expectedAccountId
         SubnetId = $infra['subnet_id']; InstanceProfile = $infra['ssm_instance_profile']; AmiId = $c.amiId
+        AuthorizedAz = $(if ($infra.ContainsKey('authorized_az')) { $infra['authorized_az'] } else { 'eu-north-1a' })
         ModelUrl = $m.model_url; ModelSha256 = $m.model_sha256; Image = $m.llama_image
         ModelSizeBytes = [long]$m.model_size_bytes; MinHostRamMib = [int]$m.min_host_ram_mib; MinGpuVramMib = [int]$m.min_gpu_vram_mib
         InstanceType = (Get-Setting $infra $m 'instance_type' 'g7.4xlarge')
@@ -148,6 +168,8 @@ function Invoke-Preflight($c, [string]$ModelFile) {
         MaxRuntimeHours = [int](Get-Setting $infra $m 'max_runtime_hours' 8)
         SessionComputeCapUsd = [double](Get-Setting $infra $m 'session_compute_cap_usd' 5)
     }
+    $retained = Get-RetainedResources
+    foreach ($key in $retained.Keys) { $p[$key] = $retained[$key] }
     if ((Get-Setting $infra $m 'associate_public_ip' $false) -eq $true) { $p.AssociatePublicIp = $true }
     if ($AcknowledgeUnverifiedChecks) { $p.AcknowledgeUnverifiedChecks = $true }
     & (Join-Path $Root 'preflight.ps1') @p | Out-Host
@@ -190,10 +212,55 @@ function Confirm-Paid([string]$Word, [string]$Summary, [switch]$AllowYes) {
     if ($answer -cne $Word) { Fail 'Not confirmed; nothing applied' }
 }
 
+function Get-LaunchFailureClass([string]$Text) {
+    switch -Regex ($Text) {
+        'InsufficientInstanceCapacity|capacity-not-available' { return 'CAPACITY_UNAVAILABLE' }
+        'SpotMaxPriceTooLow|price-too-low' { return 'PRICE_ABOVE_LIMIT' }
+        'MaxSpotInstanceCountExceeded|VcpuLimitExceeded|InstanceLimitExceeded' { return 'QUOTA_EXCEEDED' }
+        'UnauthorizedOperation|AccessDenied' { return 'AUTHORIZATION_DENIED' }
+        'RequestLimitExceeded|Throttl' { return 'THROTTLED' }
+        default { return 'UNKNOWN' }
+    }
+}
+
+function Invoke-LaunchDiagnostics($c) {
+    $awsArgs = @('--region','eu-north-1','--profile',$c.profile,'--output','json','--no-cli-pager')
+    $identity = aws sts get-caller-identity @awsArgs | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $identity.Account -ne $c.expectedAccountId) { Fail 'Cannot verify approved AWS account' }
+    $infra = Read-TfVars $c.infraVarFile
+    $m = Get-Content -LiteralPath (Get-ModelVarFile $c) -Raw | ConvertFrom-Json
+    $type = Get-Setting $infra $m 'instance_type' 'g7.4xlarge'
+    $since = [datetime]::UtcNow.AddMinutes(-60).ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $events = aws cloudtrail lookup-events --lookup-attributes AttributeKey=EventName,AttributeValue=RunInstances --start-time $since @awsArgs | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { Fail 'CloudTrail lookup failed; inspect permissions' }
+    $matches = @($events.Events | ForEach-Object {
+        $event = $_.CloudTrailEvent | ConvertFrom-Json
+        $req = $event.requestParameters
+        $subnets = @($req.subnetId) + @($req.networkInterfaceSet.items | ForEach-Object { $_.subnetId })
+        $types = @($req.instanceType) + @($req.instancesSet.items | ForEach-Object { $_.instanceType })
+        if ($event.recipientAccountId -eq $c.expectedAccountId -and $event.errorCode -and $types -contains $type -and $subnets -contains $infra['subnet_id'] -and $event.errorCode -notmatch 'DryRunOperation') {
+            [pscustomobject]@{ Time = $event.eventTime; Category = Get-LaunchFailureClass ([string]$event.errorCode) }
+        }
+    })
+    if ($matches.Count) { $matches | Format-Table -AutoSize | Out-Host }
+    else { Write-Host 'No matching error with exact account/type/subnet found in the last hour; CloudTrail delivery or request fields may be incomplete.' }
+    Write-Host 'Read-only diagnostic. No raw authorization messages or automatic retry; verify status before any new launch.'
+}
+
 function Invoke-Apply([string]$PlanFile) {
     # Applies only the saved, reviewed plan. Never retried automatically.
-    terraform "-chdir=$Root" apply -input=false -no-color $PlanFile | Out-Host
-    if ($LASTEXITCODE -ne 0) { Fail 'terraform apply failed. Do not retry blindly: run llm.ps1 status and review docs/reliability.md.' }
+    $PSNativeCommandUseErrorActionPreference = $false
+    $classification = 'UNKNOWN'
+    terraform "-chdir=$Root" apply -input=false -no-color $PlanFile 2>&1 | ForEach-Object {
+        $line = [string]$_
+        $category = Get-LaunchFailureClass $line
+        if ($category -ne 'UNKNOWN') { $classification = $category }
+        Write-Host $line
+    }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "Apply failure classification: $classification. Run llm.ps1 launch-diagnostics for recent AWS events."
+        Fail 'terraform apply failed. Do not retry blindly: run llm.ps1 status and review docs/reliability.md.'
+    }
 }
 
 function Wait-SsmReady($c, [int]$Minutes = 20) {
@@ -228,6 +295,8 @@ function Invoke-Start($c, [switch]$RequireStorage) {
 Paid launch review
   model profile : $([IO.Path]::GetFileNameWithoutExtension([IO.Path]::GetFileNameWithoutExtension($modelFile)))  context $($m.context_size)  sha256 $($m.model_sha256.Substring(0,12))...
   instance      : $(Get-Setting $infra $m 'instance_type' 'g7.4xlarge') one-time Spot, max `$$price/h
+  placement     : $(if ($infra.ContainsKey('authorized_az')) { $infra['authorized_az'] } else { 'eu-north-1a' })
+  create timeout: $(Get-Setting $infra $m 'instance_create_timeout_minutes' 5) min (provider timeout, not a hard billing deadline)
   limits        : hard deadline ${hours}h; idle ${idle} min (${connectedIdle} min while an SSM session is open)
   max compute   : `$$([Math]::Round($price * $hours, 2)) for this launch (estimate; EBS, transfer and snapshots extra)
   plan          : $($reviewed.File) ($($reviewed.Changes) resource changes)
@@ -345,4 +414,5 @@ switch ($Command) {
     'stop'        { Invoke-Stop $cfg }
     'models'      { Invoke-Models $cfg }
     'diagnostics' { Invoke-Diagnostics $cfg }
+    'launch-diagnostics' { Invoke-LaunchDiagnostics $cfg }
 }
