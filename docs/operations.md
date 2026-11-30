@@ -21,7 +21,7 @@ For existing storage, retain its AZ. Example infrastructure settings (review aga
 ~~~hcl
 authorized_az                   = "eu-north-1a"
 instance_create_timeout_minutes = 5
-ssm_instance_profile            = "sec-ai-eval-ssm-role"
+ssm_instance_profile            = "sec-ai-eval-ssm-profile"   # instance profile name, may differ from the role name
 ~~~
 
 The CLI reads the authorized AZ, subnet and instance profile from infrastructure tfvars, not model profiles. The AZ defaults to eu-north-1a. An explicitly authorized different AZ is supported for fresh storage, but not an implicit migration of an existing disk.
@@ -76,7 +76,7 @@ An open tunnel is evidence that the operator is still connected, not that work i
 
 Preflight queries Linux/UNIX Spot prices and requires the latest returned price in the exact configured type/AZ pool to be at or below the approved max. Missing/unreadable price data blocks start. Other g6e quotes are informational: price, offering, quota, authorization and capacity are distinct. An acceptable quote or successful dry run does not guarantee capacity. If Terraform state has an existing model volume, preflight also requires it to be encrypted, available and in the configured AZ; it uses the retained security group ID for the RunInstances dry run when available. Before the first storage creation no exact security group ID exists, so dry-run SG parity remains unverified. Dry run is not exact parity for every tag, network interface or later attachment call.
 
-The default instance provider create timeout is 5 minutes (configurable integer 2–30); provider retry behavior and guest deadlines are not a hard wall-clock or billing guarantee. After failure do not rerun blindly or raise the max price. Run `llm.ps1 status`, then `llm.ps1 launch-diagnostics` for recent RunInstances errors matching the selected account/type/subnet. CloudTrail may be delayed or omit request fields. The diagnostic reports classifications, not raw authorization messages. No automatic fallback, retry, price increase, or AZ change.
+`instance_create_timeout_minutes` (default 5, integer 2–30) bounds only the wait for a created instance to reach running. A rejected launch such as `InsufficientInstanceCapacity` is an AWS API error that the provider retries separately; `max_retries = 3` in the provider makes it fail within seconds instead of retrying with backoff (a live launch once retried for over 30 minutes with the default of 25). Guest deadlines are not a hard wall-clock or billing guarantee. A passing RunInstances dry run does not evaluate capacity. After failure do not rerun blindly or raise the max price. Run `llm.ps1 status`, then `llm.ps1 launch-diagnostics` for recent RunInstances errors matching the selected account/type/subnet. CloudTrail may be delayed or omit request fields. The diagnostic reports classifications, not raw authorization messages. No automatic fallback, retry, price increase, or AZ change.
 
 The per-session compute allowance is an estimate, not a cumulative spending limit. Review remaining credits, AWS Billing/Budgets, EBS, public IP, transfer and snapshot charges before each paid launch. AWS Budgets notifications may lag and do not guarantee a hard cap.
 

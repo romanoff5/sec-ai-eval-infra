@@ -296,7 +296,7 @@ Paid launch review
   model profile : $([IO.Path]::GetFileNameWithoutExtension([IO.Path]::GetFileNameWithoutExtension($modelFile)))  context $($m.context_size)  sha256 $($m.model_sha256.Substring(0,12))...
   instance      : $(Get-Setting $infra $m 'instance_type' 'g7.4xlarge') one-time Spot, max `$$price/h
   placement     : $(if ($infra.ContainsKey('authorized_az')) { $infra['authorized_az'] } else { 'eu-north-1a' })
-  create timeout: $(Get-Setting $infra $m 'instance_create_timeout_minutes' 5) min (provider timeout, not a hard billing deadline)
+  create timeout: $(Get-Setting $infra $m 'instance_create_timeout_minutes' 5) min waiting for a created instance; capacity errors fail after 3 provider retries
   limits        : hard deadline ${hours}h; idle ${idle} min (${connectedIdle} min while an SSM session is open)
   max compute   : `$$([Math]::Round($price * $hours, 2)) for this launch (estimate; EBS, transfer and snapshots extra)
   plan          : $($reviewed.File) ($($reviewed.Changes) resource changes)

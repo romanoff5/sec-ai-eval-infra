@@ -11,6 +11,10 @@ provider "aws" {
   region              = "eu-north-1"
   profile             = var.aws_profile
   allowed_account_ids = [var.expected_account_id]
+  # Fail fast. RunInstances InsufficientInstanceCapacity is an HTTP 5xx that the SDK
+  # retries with backoff; with the default of 25 a live Spot launch kept retrying for
+  # over 30 minutes, ignoring the instance create timeout. No blind launch retries.
+  max_retries = 3
   default_tags {
     tags = { Project = "sec-ai-eval-infra", ManagedBy = "Terraform" }
   }

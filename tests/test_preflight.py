@@ -22,6 +22,14 @@ class PreflightTests(unittest.TestCase):
                          "'--iam-instance-profile',\"Name=$InstanceProfile\"", "--associate-public-ip-address"):
             self.assertIn(fragment, PREFLIGHT)
 
+    def test_provider_fails_fast_on_rejected_launch(self):
+        # The instance create timeout does not bound SDK retries of RunInstances 5xx errors
+        # (InsufficientInstanceCapacity); a live launch retried for over 30 minutes.
+        provider = re.search(r'provider "aws" \{(.*?)\n\}', (ROOT / "main.tf").read_text(encoding="utf-8"), re.S).group(1)
+        retries = re.search(r"^\s*max_retries\s*=\s*(\d+)\s*$", provider, re.M)
+        self.assertIsNotNone(retries, "provider max_retries must be explicit")
+        self.assertTrue(1 <= int(retries.group(1)) <= 5)
+
     def test_dry_run_classifier(self):
         pwsh = shutil.which("pwsh")
         if not pwsh:
