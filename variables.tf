@@ -56,6 +56,15 @@ variable "spot_max_price" {
     error_message = "Specify a positive USD hourly price."
   }
 }
+variable "reasoning" {
+  type        = string
+  default     = "auto"
+  description = "llama-server --reasoning: auto (template default) or off. off avoids llama.cpp b12855 Anthropic stream block ordering and parsing of tool calls drafted inside reasoning (see docs/claude-compatibility.md)."
+  validation {
+    condition     = contains(["auto", "off"], var.reasoning)
+    error_message = "reasoning must be auto or off."
+  }
+}
 variable "purchase_option" {
   type        = string
   default     = "spot"

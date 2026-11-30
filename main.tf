@@ -68,6 +68,7 @@ locals {
     model_sha256         = lower(var.model_sha256)
     image                = var.llama_image
     context_size         = var.context_size
+    reasoning            = var.reasoning
     gpu_layers           = var.gpu_layers
     max_runtime_hours    = var.max_runtime_hours
     idle_timeout_minutes = var.idle_timeout_minutes
@@ -207,6 +208,9 @@ output "model_api_alias" {
 }
 output "llama_image" {
   value = var.compute_enabled ? var.llama_image : null
+}
+output "llama_reasoning" {
+  value = var.compute_enabled ? var.reasoning : null
 }
 output "model_artifact_sha256" {
   value = var.compute_enabled ? lower(var.model_sha256) : null

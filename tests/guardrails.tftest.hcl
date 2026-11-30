@@ -250,3 +250,11 @@ run "purchase_option_is_restricted" {
   }
   expect_failures = [var.purchase_option]
 }
+
+run "reasoning_mode_is_restricted" {
+  command = plan
+  variables {
+    reasoning = "on"
+  }
+  expect_failures = [var.reasoning]
+}
