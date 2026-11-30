@@ -1,0 +1,187 @@
+"""Offline SQLite and reporting tests using real v0.6 journal output."""
+import copy
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import evaluate
+import results
+from evaluation.journal import parse_journal
+from evaluation.reporting import comparison_rows, dashboard
+from evaluation.runner import build_plan
+from evaluation.scoring import load_dataset
+from evaluation.store import import_snapshot, open_db, runs, trials
+from test_evaluation import SHA, CTX, fake_api, reply
+
+
+class ResultsTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        (self.root / "private").mkdir()
+        self.journal = self.root / "private/run.jsonl"
+        self.db = self.root / "private/results.sqlite3"
+        data, _ = load_dataset()
+        case = build_plan(data, 42, 1, limit=1)[0][1]
+        api = fake_api()
+        api.post.side_effect = [{"input_tokens": 100}, reply(case["expected"])]
+        with patch.object(evaluate, "ROOT", self.root), patch.object(evaluate, "LocalAPI", return_value=api):
+            self.assertEqual(evaluate.main([
+                "run", "--approved-live", "--sha256", SHA, "--context", str(CTX),
+                "--runtime-image", "ghcr.io/ggml-org/llama.cpp@sha256:" + "b" * 64,
+                "--instance-type", "g7.4xlarge", "--gpu-layers", "auto", "--limit", "1",
+                "--hourly-usd", "0.60", "--report", str(self.journal)]), 0)
+        self.raw = self.journal.read_bytes()
+        self.records = [json.loads(line) for line in self.raw.splitlines()]
+
+    def write(self, records):
+        self.journal.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in records), encoding="utf-8")
+
+    def snapshot(self, partial=False):
+        return parse_journal(self.journal, partial)
+
+    def test_roundtrip_real_v06_journal(self):
+        s = self.snapshot()
+        self.assertEqual(s["status"], "complete")
+        self.assertEqual(s["computed"]["metrics"]["passed"], 1)
+        self.assertEqual(s["computed"]["observed_usage"]["output_tokens"], 30)
+
+    def test_import_idempotent(self):
+        with open_db(self.db) as c:
+            s = self.snapshot()
+            self.assertEqual(import_snapshot(c, s), "imported")
+            self.assertEqual(import_snapshot(c, s), "unchanged")
+            self.assertEqual(len(runs(c)), 1)
+            self.assertEqual(len(trials(c, s["header"]["run_id"])), 1)
+
+    def test_interrupted_requires_opt_in(self):
+        self.write(self.records[:2])
+        with self.assertRaises(ValueError):
+            self.snapshot()
+        s = self.snapshot(True)
+        self.assertEqual(s["status"], "interrupted")
+        self.assertIsNone(s["computed"]["estimated_benchmark_compute_usd"])
+
+    def test_torn_tail_and_append(self):
+        prefix = b"".join(self.raw.splitlines(keepends=True)[:2])
+        self.journal.write_bytes(prefix + b'{"type":')
+        s = self.snapshot(True)
+        self.assertEqual(s["prefix"], prefix)
+        with open_db(self.db) as c:
+            self.assertEqual(import_snapshot(c, s), "imported")
+            self.journal.write_bytes(self.raw)
+            self.assertEqual(import_snapshot(c, self.snapshot()), "extended")
+            self.assertEqual(runs(c)[0]["status"], "complete")
+            self.assertEqual(len(trials(c, s["header"]["run_id"])), 1)
+
+    def test_modified_run_rejected(self):
+        with open_db(self.db) as c:
+            import_snapshot(c, self.snapshot())
+            altered = copy.deepcopy(self.records)
+            altered[0]["artifact_sha256"] = "c" * 64
+            self.write(altered)
+            with self.assertRaises(ValueError):
+                import_snapshot(c, self.snapshot())
+            self.assertEqual(runs(c)[0]["header"]["artifact_sha256"], SHA)
+
+    def test_score_tampering(self):
+        self.records[1]["score"]["passed"] = False
+        self.write(self.records)
+        with self.assertRaises(ValueError):
+            self.snapshot()
+
+    def test_summary_tampering(self):
+        self.records[2]["metrics"]["passed"] = 0
+        self.write(self.records)
+        with self.assertRaises(ValueError):
+            self.snapshot()
+
+    def test_dataset_hash_mismatch(self):
+        self.records[0]["dataset_sha256"] = "c" * 64
+        self.write(self.records)
+        with self.assertRaises(ValueError):
+            self.snapshot()
+
+    def test_duplicate_trial_rejected(self):
+        self.write(self.records[:2] + self.records[1:])
+        with self.assertRaises(ValueError):
+            self.snapshot()
+
+    def test_unknown_fields_not_stored(self):
+        self.records[0]["raw_prompt"] = "PRIVATE_SENTINEL"
+        self.records[1]["raw_response"] = "PRIVATE_SENTINEL"
+        self.write(self.records)
+        with open_db(self.db) as c:
+            import_snapshot(c, self.snapshot())
+            row = runs(c)[0]
+            self.assertNotIn("PRIVATE_SENTINEL", json.dumps(row))
+            self.assertNotIn("PRIVATE_SENTINEL", json.dumps(trials(c, row["run_id"])))
+
+    def test_cohort_changes_with_generation_settings(self):
+        original = self.snapshot()["cohort_sha256"]
+        self.records[0]["max_tokens"] += 1
+        self.write(self.records)
+        self.assertNotEqual(self.snapshot()["cohort_sha256"], original)
+
+    def test_cohort_same_for_other_model(self):
+        original = self.snapshot()["cohort_sha256"]
+        self.records[0]["artifact_sha256"] = "c" * 64
+        self.write(self.records)
+        self.assertEqual(self.snapshot()["cohort_sha256"], original)
+
+    def test_readonly_report_and_dashboard(self):
+        with open_db(self.db) as c:
+            import_snapshot(c, self.snapshot())
+        c = open_db(self.db, readonly=True)
+        self.addCleanup(c.close)
+        selected = runs(c)
+        r = comparison_rows(selected)[0]
+        self.assertTrue(r["eligible_for_complete_comparison"])
+        self.assertEqual(r["end_to_end_pass_rate"], 1)
+        html = dashboard(selected)
+        self.assertIn("Content-Security-Policy", html)
+        self.assertIn("Confusion matrix", html)
+        self.assertNotIn("<script", html)
+        self.assertNotIn("https://", html)
+
+    def test_partial_not_eligible(self):
+        self.write(self.records[:2])
+        with open_db(self.db) as c:
+            import_snapshot(c, self.snapshot(True))
+            r = comparison_rows(runs(c))[0]
+            self.assertFalse(r["eligible_for_complete_comparison"])
+            self.assertIsNone(r["output_tokens_per_benchmark_second"])
+            self.assertIsNone(r["estimated_compute_usd_per_pass"])
+
+    def test_html_escapes(self):
+        with open_db(self.db) as c:
+            import_snapshot(c, self.snapshot())
+            row = runs(c)[0]
+            row["header"]["instance_type_declared"] = "<script>alert(1)</script>"
+            html = dashboard([row])
+            self.assertNotIn("<script>", html)
+            self.assertIn("&lt;script&gt;", html)
+
+    def test_cli_private_paths_and_no_overwrite(self):
+        with patch.object(results, "ROOT", self.root):
+            self.assertEqual(results.main(["--db", str(self.db), "import", str(self.journal)]), 0)
+            out = self.root / "private/dashboard.html"
+            self.assertEqual(results.main(["--db", str(self.db), "dashboard", "--out", str(out)]), 0)
+            original = out.read_bytes()
+            self.assertEqual(results.main(["--db", str(self.db), "dashboard", "--out", str(out)]), 1)
+            self.assertEqual(out.read_bytes(), original)
+            self.assertEqual(results.main(["--db", str(self.db), "dashboard", "--out",
+                                          str(self.root / "outside.html")]), 1)
+            self.assertFalse((self.root / "outside.html").exists())
+
+    def test_readonly_missing_db_no_creation(self):
+        with patch.object(results, "ROOT", self.root):
+            self.assertEqual(results.main(["--db", str(self.db), "list"]), 1)
+        self.assertFalse(self.db.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
