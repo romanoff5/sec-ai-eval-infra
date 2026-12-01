@@ -9,9 +9,10 @@ param(
     # Capture independent routing evidence: one tool-less synthetic Claude CLI request while the
     # process tree's TCP connections are recorded. Writes private/routing-evidence/<utc>.json.
     [switch]$RoutingEvidence,
-    # With -RoutingEvidence: temporary Windows Firewall rule blocking claude.exe outbound to all
-    # non-loopback addresses for the capture (requires an elevated PowerShell; removed afterwards).
+    # With -RoutingEvidence: verify the persistent program-specific outbound block.
     [switch]$EnforceOutboundBlock,
+    [string]$ClaudeExe,
+    [string]$RoutingEvidencePath,
     # Run the full synthetic API suite even when matching recent evidence exists.
     [switch]$FullCheck,
     [ValidateRange(1024,65535)][int]$LocalPort = 8080,
@@ -22,11 +23,9 @@ param(
     [string[]]$ClaudeArgs = @()
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'routing-guard.ps1')
 if (@($VerifyOnly, $SyntheticSmoke, $RoutingEvidence | Where-Object { $_ }).Count -gt 1) { throw 'Choose one of VerifyOnly, SyntheticSmoke or RoutingEvidence.' }
 if ($EnforceOutboundBlock -and -not $RoutingEvidence) { throw '-EnforceOutboundBlock applies only to -RoutingEvidence.' }
-if ($EnforceOutboundBlock -and -not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw '-EnforceOutboundBlock needs an elevated PowerShell (Run as administrator) to add the temporary firewall rule.'
-}
 # RoutingEvidence is the step that produces the routing evidence; it sends no tools and one fixed prompt.
 if (-not $VerifyOnly -and -not $RoutingEvidence -and (-not $ApprovedLocalRouting -or -not $NetworkIsolationVerified)) {
     throw 'Interactive/CLI smoke launch requires approved routing and independently verified outbound isolation. Read docs/claude-compatibility.md.'
@@ -62,9 +61,22 @@ if (-not $VerifyOnly) {
     if ($env:ANTHROPIC_BASE_URL -and $env:ANTHROPIC_BASE_URL.TrimEnd('/') -ne $baseUrl) {
         throw 'Existing nonlocal ANTHROPIC_BASE_URL; review approved configuration first.'
     }
-    $null = Get-Command claude -ErrorAction Stop
-    $claudeVersion = ((& claude --version) -join ' ').Trim()
+    if (-not $IsWindows) { throw 'This launcher requires Windows for native routing verification.' }
+    if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Run Claude Code in a non-elevated PowerShell; install the firewall rule separately as administrator.'
+    }
+    $claudeExe = Resolve-LocalClaudeExe $ClaudeExe
+    $firewallRule = $null
+    if (-not $RoutingEvidence -or $EnforceOutboundBlock) {
+        $firewallRule = Assert-ClaudeFirewall $claudeExe
+    }
+    $claudeVersion = ((& $claudeExe --version) -join ' ').Trim()
     if ($LASTEXITCODE -ne 0 -or -not $claudeVersion) { throw 'Cannot determine installed Claude Code version' }
+    $claudeHash = (Get-FileHash -LiteralPath $claudeExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    if (-not $RoutingEvidence) {
+        $evidence = Read-RoutingEvidence $RoutingEvidencePath
+        Assert-RoutingEvidence $evidence $claudeExe $claudeVersion $claudeHash $alias $image $reasoning $LocalPort $firewallRule $EvidenceMaxAgeDays
+    }
 }
 # Evidence of a full synthetic API pass is bound to model hash+context (alias), runtime image
 # digest, server reasoning mode and the exact client version. Any change requires the full suite again.
@@ -161,23 +173,17 @@ function Get-ProcessTree([int]$RootId) {
     return [int[]]@($ids)
 }
 function Invoke-RoutingEvidence {
-    $claudeExe = (Get-Command claude -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     $dir = Join-Path $PSScriptRoot 'private/routing-evidence'
     $work = Join-Path $dir ('workspace-' + [guid]::NewGuid().ToString('N'))
     $null = New-Item -ItemType Directory -Force -Path $work
     $observed = [System.Collections.Generic.HashSet[string]]::new()
     # Includes TCP state, e.g. SynSent for attempts the firewall blocked.
     $attempts = [System.Collections.Generic.HashSet[string]]::new()
-    $rule = $null
+    $proc = $null
     $timedOut = $false
     $stderrTail = ''
     try {
-        if ($EnforceOutboundBlock) {
-            $rule = 'sec-ai-eval-routing-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
-            # Loopback (127.0.0.0/8, ::1) stays reachable; everything else is blocked for claude.exe.
-            New-NetFirewallRule -Name $rule -DisplayName $rule -Direction Outbound -Action Block -Profile Any -Program $claudeExe `
-                -RemoteAddress @('0.0.0.0-126.255.255.255', '128.0.0.0-255.255.255.255', '::', '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff') -ErrorAction Stop | Out-Null
-        }
+        if ($EnforceOutboundBlock) { $null = Assert-ClaudeFirewall $claudeExe }
         $before = Get-PromptTokensTotal
         $psi = [Diagnostics.ProcessStartInfo]::new($claudeExe)
         # The debug log (private, per run) shows what the client waits on; blocked connects leave no TCP entry.
@@ -207,21 +213,27 @@ function Invoke-RoutingEvidence {
         $stderrTail = $err.Substring([Math]::Max(0, $err.Length - 800)).Trim()
         $delta = (Get-PromptTokensTotal) - $before
     } finally {
-        if ($rule) { Remove-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue }
+        if ($proc) {
+            if (-not $proc.HasExited) { $proc.Kill($true); $proc.WaitForExit() }
+            $proc.Dispose()
+        }
+        # Never remove the persistent rule here; only the administrator manages it.
     }
+    if ($EnforceOutboundBlock) { $null = Assert-ClaudeFirewall $claudeExe }
+    if ((Get-FileHash -LiteralPath $claudeExe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $claudeHash) { throw 'Claude executable changed during routing check.' }
     $verdict = Get-RoutingVerdict @($observed) $LocalPort $replyOk $delta $timedOut
     $report = Join-Path $dir ([datetime]::UtcNow.ToString('yyyyMMddTHHmmssZ') + '.json')
     [ordered]@{
-        schema_version = 1; kind = 'claude-routing-evidence'; status = $verdict.Status; reasons = $verdict.Reasons
+        schema_version = 2; kind = 'claude-routing-evidence'; status = $verdict.Status; reasons = $verdict.Reasons
         completed_utc = [datetime]::UtcNow.ToString('o'); claude_version = $claudeVersion
-        claude_exe_sha256 = (Get-FileHash -LiteralPath $claudeExe -Algorithm SHA256).Hash.ToLowerInvariant()
+        claude_exe_sha256 = $claudeHash; claude_exe_path = $claudeExe; firewall_rule = $firewallRule
         alias = $alias; image = $image; reasoning = $reasoning; local_port = $LocalPort
         outbound_block_enforced = [bool]$EnforceOutboundBlock; samples = $samples
         observed_endpoints = @($observed); external_endpoints = $verdict.External; connection_attempts = @($attempts)
         timed_out = $timedOut; timeout_seconds = $TimeoutSeconds; prompt_tokens_delta = $delta; stderr_tail = $stderrTail
         debug_log = $debugLog
         tools = 'none (--tools "")'
-        limitations = 'TCP polling of the claude process tree can miss very short-lived connections and does not attribute DNS lookups; -EnforceOutboundBlock closes that gap for claude.exe. Re-run after Claude Code updates.'
+        limitations = 'TCP polling can miss connections and cannot attribute DNS lookups. The persistent rule covers this exact executable path, not other tools, processes, local proxies or remote hosts. Re-run after any client/runtime change.'
     } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $report -Encoding utf8
     Write-Host "Routing evidence $($verdict.Status): $report"
     if ($verdict.Status -ne 'PASS') { throw ('Routing evidence failed: ' + ($verdict.Reasons -join '; ')) }
@@ -242,7 +254,8 @@ try {
         $null = New-Item -ItemType Directory -Path $smokeDir
         Push-Location $smokeDir
         $pushed = $true
-        $reply = & claude --bare --model $alias --print --tools "" --max-turns 1 'Return exactly the word READY.'
+        $null = Assert-ClaudeFirewall $claudeExe
+        $reply = & $claudeExe --bare --model $alias --print --tools "" --max-turns 1 'Return exactly the word READY.'
         if ($LASTEXITCODE -ne 0 -or ($reply -join [Environment]::NewLine).Trim() -cne 'READY') {
             throw 'Synthetic Claude CLI smoke test failed'
         }
@@ -254,7 +267,9 @@ try {
         # role=system message mid-conversation (HTTP 500 from the chat template) and user-level
         # context from unrelated projects reached the prompt. Pass assessment instructions explicitly,
         # e.g. -- --append-system-prompt '...'.
-        & claude --bare --model $alias @ClaudeArgs
+        $null = Assert-ClaudeFirewall $claudeExe
+        if ((Get-FileHash -LiteralPath $claudeExe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $claudeHash) { throw 'Claude executable changed before launch.' }
+        & $claudeExe --bare --model $alias @ClaudeArgs
         if ($LASTEXITCODE -ne 0) { throw 'Claude Code exited unsuccessfully; no alternate provider attempted by wrapper.' }
     }
 } finally {
