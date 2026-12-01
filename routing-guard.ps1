@@ -13,7 +13,9 @@ function Resolve-LocalClaudeExe([string]$Path) {
 
 function Get-ClaudeFirewallName([string]$Exe) {
     $bytes = [Text.Encoding]::UTF8.GetBytes($Exe.ToUpperInvariant())
-    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    try { $hash = ([BitConverter]::ToString($algorithm.ComputeHash($bytes)) -replace '-','').ToLowerInvariant() }
+    finally { $algorithm.Dispose() }
     return 'sec-ai-eval-claude-egress-' + $hash.Substring(0,24)
 }
 
@@ -143,17 +145,19 @@ function Assert-RoutingEvidence($Evidence, [string]$Exe, [string]$Version, [stri
     if (-not $observed.Count -or @($observed | Where-Object { $_ -notin $allowed }).Count) {
         throw 'Routing evidence has missing or unexpected observed endpoints.'
     }
-    $when = [datetimeoffset]::Parse([string]$Evidence.completed_utc, [Globalization.CultureInfo]::InvariantCulture)
+    $when = if ($Evidence.completed_utc -is [datetime]) { [datetimeoffset]$Evidence.completed_utc }
+        elseif ($Evidence.completed_utc -is [datetimeoffset]) { $Evidence.completed_utc }
+        else { [datetimeoffset]::Parse([string]$Evidence.completed_utc, [Globalization.CultureInfo]::InvariantCulture) }
     $age = [datetimeoffset]::UtcNow - $when
     if ($age.TotalSeconds -lt 0 -or $age.TotalDays -gt $MaxAgeDays) { throw 'Routing evidence is stale or future-dated; repeat the enforced check.' }
 }
 function Read-RoutingEvidence([string]$Path) {
     if (-not $Path -or -not [IO.Path]::IsPathFullyQualified($Path) -or [IO.Path]::GetExtension($Path) -ine '.json' -or
-        -not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        $Path -notmatch '^[A-Za-z]:[\\/]' -or $Path.Substring(2).Contains(':')) {
         throw 'routingEvidenceRef must be an existing absolute local JSON file; no generic acknowledgement.'
     }
     # Exclude UNC paths and alternate streams; no remote fetching.
-    if ($Path -notmatch '^[A-Za-z]:[\\/]' -or $Path.Substring(2).Contains(':')) { throw 'Routing evidence must be on a local Windows drive.' }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw 'Routing evidence file is missing.' }
     $file = Get-Item -LiteralPath $Path -ErrorAction Stop
     if ($file.Length -gt 1MB) { throw 'Routing evidence exceeds size limit.' }
     return (Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop)
