@@ -57,40 +57,59 @@ The request field `thinking` is not read by this endpoint. Set `reasoning = "off
 
 Claude Code also clamps `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to at least 100k tokens, so `claude-local.ps1` refuses server contexts below 100k plus the maximum output (use the 131072 profiles).
 
+## Routing boundary and persistent Windows Firewall rule
+
+The AWS EC2 instance provides inference only; SSM forwards HTTP to the runtime. Claude Code runs locally, and tools it starts (native executables, WSL/Kali/Ubuntu, scripts, MCP tools) retain their existing network access and execution location. There is deliberately **no tool allowlist and no blanket child-process block**. The rule applies only to the exact native Claude executable path, including any child using that same path. It does not cover differently installed binaries, scripts, local proxies, DNS via another process, tools or remote hosts. This is a direct client egress control, not a sandbox or DLP guarantee. Keep authorized assessment scope and independently managed network policy in force.
+
+A Windows administrator explicitly installs the rule once. If using the ordinary cloud client as well, choose an independently approved native client installation/path for local inference; do not install the block on a shared path unless blocking all direct external traffic from that executable is intended. Set the private config field localClaudeExe to the absolute path (when empty, the native claude resolved from PATH is used). The launcher always uses the same resolved executable for the check and session. Do not copy or modify managed software or override an administrator's policy.
+
+In an authorized elevated PowerShell 7 terminal, using the reviewed native path:
+
+~~~powershell
+$LocalClaude = 'C:\approved\local-client\claude.exe' # replace with the real approved path
+.\claude-firewall.ps1 -Action Install -ClaudeExe $LocalClaude -WhatIf
+.\claude-firewall.ps1 -Action Install -ClaudeExe $LocalClaude
+.\claude-firewall.ps1 -Action Status -ClaudeExe $LocalClaude
+~~~
+
+This creates a persistent outbound Block rule for that program's non-loopback IPv4/IPv6 traffic, all protocols and profiles. It does not disable/replace any other firewall rule, change default policy or elevate the agent. Review actual ActiveStore filters and effective policy; if querying them fails, launch is refused. Admin installation/removal are separate from everyday operation. The rule remains in place on exit, interruption and timeout. Remove only when explicitly authorized and all sessions using that binary have stopped:
+
+~~~powershell
+.\claude-firewall.ps1 -Action Remove -ClaudeExe $LocalClaude -WhatIf
+# Run without -WhatIf only after separate approval.
+~~~
+
 ## Routing evidence (llm.ps1 routing-check)
 
-`llm.ps1 claude` requires `routingEvidenceRef`. `llm.ps1 routing-check` produces local evidence for it:
+In a **non-elevated** PowerShell 7 terminal, with the approved SSM tunnel already open and the persistent rule installed:
 
-1. Requires the tunnel and a passing synthetic API suite (it runs `wait`, then the suite).
-2. Starts `claude --print --tools "" --max-turns 1 'Return exactly the word READY.'` in an empty workspace under `private/routing-evidence/`, with exactly the environment `llm.ps1 claude` uses (loopback base URL, model alias, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`). No tools are available to the model, so nothing it generates is executed.
-3. While it runs, the TCP connections of the claude.exe process tree are sampled. PASS requires: every observed remote endpoint is `127.0.0.1` or `::1` on the tunnel port, at least one such connection was seen, the reply is exactly `READY`, and llama.cpp `prompt_tokens_total` increased (the request reached the self-hosted model).
-4. `-EnforceOutboundBlock` (run from an elevated PowerShell) adds a temporary Windows Firewall rule that blocks claude.exe outbound to every non-loopback address for the capture and removes it afterwards. Use it for acceptance: sampling alone can miss very short connections and cannot attribute DNS lookups, while the rule guarantees nothing leaves even if Claude Code tries.
-5. The JSON report records the verdict, Claude Code version, claude.exe SHA256, model alias, image, reasoning mode and observed endpoints. Review it, then set `routingEvidenceRef` to its path. `llm.ps1 claude` refuses a referenced report that is not a PASS or was captured with a different Claude Code version; re-run the check after every Claude Code update.
+~~~powershell
+.\llm.ps1 routing-check -EnforceOutboundBlock
+~~~
 
-The check covers claude.exe and its child processes only. Extensions, hooks, MCP servers or plugins configured for the assessment workspace can open their own connections; review them separately (AGENTS.md).
+1. The script runs readiness/compatibility checks and verifies the effective firewall rule before the Claude executable is invoked.
+2. It starts a bare, one-turn synthetic READY request in an empty private workspace, with tools disabled.
+3. It samples the process tree TCP endpoints. PASS requires a tunnel connection, no other observed endpoint, exact READY and increased llama.cpp prompt token count. Sampling can miss short-lived connections; it does not prove child-process containment.
+4. The persistent rule is rechecked after the capture; no rule is installed or removed by the capture itself. A monitor-only report cannot authorize interactive launch.
+5. The local schema-v2 JSON report binds the executable path, SHA256, version, runtime model alias, image, reasoning mode, port and firewall rule. Set routingEvidenceRef in the private config to its absolute local file path. Existing schema-v1 evidence must be regenerated. Missing, invalid, stale (default seven days), monitor-only, mismatched or failed reports block launch. The report is local evidence, not signed attestation; protect it from modification.
 
 ## CLI acceptance
-Review the installed Claude Code version and effective managed/user/project settings with the administrator. Verify the approved network boundary prevents unintended external inference and other unapproved external connections; preserve required SSM connectivity. The wrapper does not implement that network boundary. Only after approval and independent verification run:
+
+The ordinary non-elevated workflow is:
 
 ~~~powershell
-.\claude-local.ps1 -SyntheticSmoke -ApprovedLocalRouting -NetworkIsolationVerified
+.\llm.ps1 claude
 ~~~
 
-The smoke mode uses a new temporary directory, a synthetic prompt, tools disabled and one turn. User/managed settings can still apply; inspect the retained directory and approved network evidence. The wrapper restores process environment after exit. It makes no persistent changes to Claude settings. Do not override controls if the CLI refuses routing or authentication.
-
-For an authorized interactive session on a synthetic repository first:
+The lower-level claude-local.ps1 also requires the same evidence and active firewall for CLI smoke and interactive launch; acknowledgement flags alone are insufficient. For direct smoke, supply the approved path and report explicitly:
 
 ~~~powershell
-.\claude-local.ps1 -ApprovedLocalRouting -NetworkIsolationVerified
+.\claude-local.ps1 -SyntheticSmoke -ApprovedLocalRouting -NetworkIsolationVerified -ClaudeExe $LocalClaude -RoutingEvidencePath 'C:\path\to\reviewed-report.json'
 ~~~
 
-From another approved test directory, invoke the script via its full path (or `llm.ps1 claude`). The current directory remains the working directory for interactive mode. The wrapper runs the full API suite before starting the CLI the first time for each model alias + runtime image digest + Claude Code version, records that PASS in private/compat-state/, and for up to 7 days afterwards verifies only runtime identity; -FullCheck forces the suite and any failure deletes the record. It also caps CLAUDE_CODE_MAX_OUTPUT_TOKENS at min(16384, context/4) so responses stay inside the self-hosted window. Environment variable names used by the wrapper were confirmed present in Claude Code 2.1.311; their effect is a live acceptance item. There is no automatic cloud fallback in the wrapper. An external routing override or tunnel loss is not automatically monitored after launch; stop the session if routing is uncertain. Before client work, separately verify:
-- CLI smoke returns READY and independent network evidence confirms the intended destination.
-- A simple read-only tool reads a synthetic file and correctly returns its marker, without external actions.
-- Streaming output and multiple tool interactions behave correctly with the exact installed CLI.
-- Manual /compact and automatic compaction retain an agreed synthetic marker. The wrapper requests a 75% compaction window; actual behavior is not established by that setting.
-- Tunnel interruption causes failure rather than external inference; after an explicitly approved reconnection repeat readiness and compatibility tests.
-- Record CLI version, exact image digest, model checksum, context, probe results and independent network evidence. Review the result before client use.
+The launcher verifies the rule and exact client identity before launching. A persistent firewall rule protects that client while it runs, provided administrator policy remains active. It does not monitor every policy change continuously, forbid access to other loopback services, or isolate arbitrary descendants. No automatic alternate inference provider is configured. If the SSM tunnel or effective rule is uncertain, stop the session. Do not elevate the agent or disable managed network controls.
+
+Before using customer data, independently validate the Windows rule (including non-elevated read access and policy precedence), an interactive synthetic session, permitted tool egress to a controlled test endpoint, denial of unintended external client traffic, compaction, and loss of tunnel. Keep evidence private. No real assessment data or live third-party probing is needed for these tests.
 
 ## Offline validation record
 23 compatibility unit tests executed successfully with mocked transport and synthetic fixtures. The four local Python files were verified against GitHub blob SHA1 before execution. No AWS resources were created and no live inference or Claude CLI was run. Terraform and PowerShell validation still require a local environment with those tools.
