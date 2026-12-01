@@ -396,8 +396,8 @@ function Invoke-Stop($c) {
 }
 
 function Invoke-Claude($c) {
-    if (-not $c.routingEvidenceRef -or -not [IO.Path]::IsPathFullyQualified([string]$c.routingEvidenceRef) -or
-        -not (Test-Path -LiteralPath ([string]$c.routingEvidenceRef) -PathType Leaf)) {
+    if (-not $c.routingEvidenceRef -or [string]$c.routingEvidenceRef -notmatch '^[A-Za-z]:[\\/]' -or
+        [IO.Path]::GetExtension([string]$c.routingEvidenceRef) -ine '.json') {
         Fail 'routingEvidenceRef must be an existing absolute local JSON file. Run llm.ps1 routing-check again.'
     }
     # The lower-level launcher validates evidence and active firewall itself; direct invocation is not a bypass.
