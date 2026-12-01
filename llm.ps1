@@ -18,7 +18,7 @@ param(
     [switch]$Yes,
     # Second, explicit gate for a profile with purchase_option = on-demand (start/resume only).
     [switch]$AllowOnDemand,
-    # routing-check: temporary firewall block for claude.exe to non-loopback addresses (elevated shell).
+    # routing-check: verify an independently installed persistent program-specific firewall block.
     [switch]$EnforceOutboundBlock,
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest = @()
 )
@@ -63,6 +63,7 @@ Other:
   llm.ps1 diagnostics [-Remote]  Local tool/tunnel/identity checks; -Remote adds guest logs via SSM
   llm.ps1 launch-diagnostics     Read-only recent RunInstances errors for selected type/subnet
   llm.ps1 routing-check [-EnforceOutboundBlock]  Tool-less Claude CLI request with connection capture;
+                                 use claude-firewall.ps1 -Action Install separately as administrator;
                                  writes private/routing-evidence/<utc>.json for routingEvidenceRef
 
 Paid operations always show the reviewed plan and require typing START. stop accepts -Yes.
@@ -395,18 +396,13 @@ function Invoke-Stop($c) {
 }
 
 function Invoke-Claude($c) {
-    if (-not $c.routingEvidenceRef -or "$($c.routingEvidenceRef)".Trim().Length -eq 0) {
-        Fail 'routingEvidenceRef is empty in config. Record your independent routing/egress verification reference there first (docs/claude-compatibility.md).'
+    if (-not $c.routingEvidenceRef -or -not [IO.Path]::IsPathFullyQualified([string]$c.routingEvidenceRef) -or
+        -not (Test-Path -LiteralPath ([string]$c.routingEvidenceRef) -PathType Leaf)) {
+        Fail 'routingEvidenceRef must be an existing absolute local JSON file. Run llm.ps1 routing-check again.'
     }
-    # A local routing report must be a PASS for the installed Claude Code version.
-    $ref = "$($c.routingEvidenceRef)".Trim()
-    if ($ref -match '[.]json$' -and (Test-Path -LiteralPath $ref -PathType Leaf)) {
-        $r = Get-Content -LiteralPath $ref -Raw | ConvertFrom-Json
-        $installed = ((& claude --version) -join ' ').Trim()
-        if ($r.kind -ne 'claude-routing-evidence' -or $r.status -ne 'PASS') { Fail "routingEvidenceRef report is not a PASS: $ref" }
-        if ($r.claude_version -cne $installed) { Fail "Routing evidence was captured with Claude Code '$($r.claude_version)', installed is '$installed'. Run llm.ps1 routing-check again." }
-    }
-    $p = @{ ApprovedLocalRouting = $true; NetworkIsolationVerified = $true; LocalPort = $LocalPort; ClaudeArgs = $Rest }
+    # The lower-level launcher validates evidence and active firewall itself; direct invocation is not a bypass.
+    $p = @{ ApprovedLocalRouting = $true; NetworkIsolationVerified = $true; RoutingEvidencePath = [string]$c.routingEvidenceRef; LocalPort = $LocalPort; ClaudeArgs = $Rest }
+    if ($c.localClaudeExe) { $p.ClaudeExe = [string]$c.localClaudeExe }
     if ($FullCheck) { $p.FullCheck = $true }
     & (Join-Path $Root 'claude-local.ps1') @p
 }
@@ -508,6 +504,7 @@ switch ($Command) {
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         $p = @{ RoutingEvidence = $true; LocalPort = $LocalPort }
         if ($EnforceOutboundBlock) { $p.EnforceOutboundBlock = $true }
+        if ($cfg.localClaudeExe) { $p.ClaudeExe = [string]$cfg.localClaudeExe }
         & (Join-Path $Root 'claude-local.ps1') @p
     }
     'stop'        { Invoke-Stop $cfg }
