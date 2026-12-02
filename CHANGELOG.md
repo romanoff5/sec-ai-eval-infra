@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased — integration stabilization
+- Security P1: require local schema-v2 enforced routing evidence bound to the exact client executable/runtime and active persistent program-specific Windows Firewall rule; remove acknowledgement-only bypass and keep interactive sessions non-elevated. Administrator manages the exact-program rule separately, leaving other tools and SSM unaffected. No full process-tree isolation is claimed.
 - Added: exact-pool Spot price gate and informational alternatives, explicit authorized AZ, retained EBS/AZ checks, existing SG dry-run parity, bounded provider create timeout and read-only launch failure diagnostics.
 - Fixed: Claude Code runs with `--bare` (no user/plugin hooks, OAuth/keychain reads, prefetches or CLAUDE.md discovery). A plugin SessionStart hook injected a mid-conversation system message (HTTP 500 from the chat template) and unrelated user-level context reached the prompt. Contexts below Claude Code's 100k compaction floor are refused. routing-check records timeouts, connection attempts, a stderr tail and a debug log; operator scripts require PowerShell 7.
 - Added: `llm.ps1 routing-check [-EnforceOutboundBlock]`: tool-less Claude CLI request with process-tree TCP capture, optional temporary firewall block and llama.cpp token proof; writes a JSON report for `routingEvidenceRef`, which `llm.ps1 claude` validates (PASS, same Claude Code version).

@@ -1,0 +1,95 @@
+"""Offline behavioral tests for the routing boundary; no network or firewall changes."""
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+PWSH = shutil.which("pwsh")
+
+
+@unittest.skipUnless(PWSH, "PowerShell 7 required")
+class RoutingGuardTests(unittest.TestCase):
+    def run_ps(self, body):
+        guard = str(ROOT / "routing-guard.ps1").replace("'", "''")
+        with tempfile.TemporaryDirectory() as tmp:
+            script = pathlib.Path(tmp) / "test.ps1"
+            script.write_bytes(("$ErrorActionPreference='Stop'\n. '" + guard + "'\n" + body).encode("utf-8"))
+            result = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(script)],
+                                    capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+        return result.stdout.decode().splitlines()
+
+    def test_numeric_firewall_coverage(self):
+        self.assertEqual(self.run_ps("""
+$expected = (Get-FirewallCoverage (Get-ClaudeBlockedAddresses)) -join '|'
+$equivalent = (Get-FirewallCoverage @('0.0.0.0-126.255.255.255','128.0.0.0/1','::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')) -join '|'
+if ($expected -ceq $equivalent) { 'EQUAL' }
+$gap = (Get-FirewallCoverage @('0.0.0.0-126.255.255.254','128.0.0.0/1','::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')) -join '|'
+if ($expected -cne $gap) { 'GAP' }
+$mask = (Get-FirewallCoverage @('128.0.0.0/128.0.0.0')) -join '|'
+$prefix = (Get-FirewallCoverage @('128.0.0.0/1')) -join '|'
+if ($mask -ceq $prefix) { 'MASK' }
+"""), ["EQUAL", "GAP", "MASK"])
+
+    def test_evidence_fail_closed(self):
+        self.assertEqual(self.run_ps("""
+$exe='C:\\approved\\claude.exe'
+$hash='a'*64
+$alias='local-'+('b'*64)+'-c131072'
+$rule='test-rule'
+$image='sha256:'+('c'*64)
+$e=[pscustomobject]@{
+  schema_version=2; kind='claude-routing-evidence'; status='PASS'
+  outbound_block_enforced=$true; firewall_rule=$rule; claude_exe_path=$exe
+  claude_version='2.1.311'; claude_exe_sha256=$hash; alias=$alias; image=$image
+  reasoning='off'; local_port=8080; timed_out=$false; samples=1
+  prompt_tokens_delta=136; tools='none (--tools "")'; external_endpoints=@()
+  reasons=@(); observed_endpoints=@('127.0.0.1|8080')
+  completed_utc=[datetimeoffset]::UtcNow.ToString('o')
+}
+function Check($obj) {
+  try { Assert-RoutingEvidence $obj $exe '2.1.311' $hash $alias $image 'off' 8080 $rule; 'PASS' }
+  catch { 'FAIL' }
+}
+Check $e
+foreach ($change in @(
+    @{k='schema_version';v=1}, @{k='status';v='FAIL'}, @{k='outbound_block_enforced';v=$false},
+    @{k='outbound_block_enforced';v='true'}, @{k='claude_exe_sha256';v=('d'*64)},
+    @{k='claude_exe_path';v='C:\\other\\claude.exe'}, @{k='claude_version';v='2.1.312'},
+    @{k='alias';v='different'}, @{k='image';v='other'}, @{k='reasoning';v='auto'},
+    @{k='local_port';v=8081}, @{k='firewall_rule';v='other'},
+    @{k='observed_endpoints';v=@()}, @{k='observed_endpoints';v=@('192.0.2.1|443')},
+    @{k='external_endpoints';v=@('192.0.2.1|443')}, @{k='prompt_tokens_delta';v=0},
+    @{k='timed_out';v=$true}, @{k='samples';v=0}, @{k='tools';v='all'},
+    @{k='completed_utc';v=[datetimeoffset]::UtcNow.AddDays(-8).ToString('o')},
+    @{k='completed_utc';v=[datetimeoffset]::UtcNow.AddDays(1).ToString('o')}
+)) {
+    $copy=$e | ConvertTo-Json -Depth 5 | ConvertFrom-Json
+    $copy.($change.k)=$change.v
+    Check $copy
+}
+"""), ["PASS"] + ["FAIL"] * 21)
+
+    def test_missing_and_nonlocal_report_rejected(self):
+        self.assertEqual(self.run_ps("""
+foreach ($p in @('', 'anything', 'missing.json', 'https://example.invalid/report.json', '\\\\server\\share\\report.json')) {
+    try { Read-RoutingEvidence $p | Out-Null; 'PASS' } catch { 'FAIL' }
+}
+"""), ["FAIL"] * 5)
+
+    def test_scope_and_lifecycle(self):
+        firewall = (ROOT / "claude-firewall.ps1").read_text(encoding="utf-8")
+        local = (ROOT / "claude-local.ps1").read_text(encoding="utf-8")
+        self.assertIn("-Program $exe", firewall)
+        self.assertIn("-PolicyStore PersistentStore", firewall)
+        self.assertNotIn("New-NetFirewallRule", local)
+        self.assertNotIn("Remove-NetFirewallRule", local)
+        self.assertIn("& $claudeExe --bare --model $alias @ClaudeArgs", local)
+        self.assertIn("Assert-RoutingEvidence $evidence", local)
+        self.assertIn("Run Claude Code in a non-elevated PowerShell", local)
+
+
+if __name__ == "__main__":
+    unittest.main()

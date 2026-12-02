@@ -9,8 +9,8 @@
    - infrastructure tfvars (subnet, authorized_az, instance profile, instance type, public IP decision, limits);
    - model profiles `models\<name>.tfvars.json` exported by `model_manager.py export` (see model-management.md);
    - `llm.config.json` from [llm.config.example.json](llm.config.example.json).
-3. `llm.config.json` fields: `expectedAccountId` (approved account), `profile` (AWS CLI profile), `infraVarFile`, `modelsDir`, `defaultModel`, `amiId` (reviewed immutable AMI), `localPort` (default 8080; choose another port if a local proxy such as Burp uses 8080), `routingEvidenceRef`.
-4. `routingEvidenceRef` stays empty until the Claude Code routing and egress boundary has been independently verified (claude-compatibility.md); `llm.ps1 routing-check -EnforceOutboundBlock` (elevated PowerShell, tunnel open) produces a local report for it. `llm.ps1 claude` refuses to launch while it is empty. It records where that evidence is kept; it is not a substitute for it.
+3. `llm.config.json` fields: `expectedAccountId` (approved account), `profile` (AWS CLI profile), `infraVarFile`, `modelsDir`, `defaultModel`, `amiId` (reviewed immutable AMI), `localPort` (default 8080; choose another port if a local proxy such as Burp uses 8080), `routingEvidenceRef`, `localClaudeExe` (optional absolute approved native executable path).
+4. Install the exact-program persistent firewall block separately using `claude-firewall.ps1 -Action Install` from an authorized elevated PowerShell. Use an approved separate native executable path when the ordinary cloud client must retain its network access. From non-elevated PowerShell with the tunnel open, run `llm.ps1 routing-check -EnforceOutboundBlock` and set `routingEvidenceRef` to the resulting absolute local schema-v2 JSON path. Both launcher entry points require matching recent enforced evidence and an active rule. No restriction is applied to other assessment tools; see claude-compatibility.md.
 
 ### Dedicated guest instance profile (operator creates manually)
 
