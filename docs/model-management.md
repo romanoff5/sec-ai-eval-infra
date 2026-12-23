@@ -13,7 +13,10 @@ Current scope: one NVIDIA GPU, x86_64, single-file GGUF, one inference slot, q8_
 - performance-32k: Q4_K_M, 32768 tokens
 - balanced-64k: Q6_K, 65536 tokens
 - balanced-128k: Q6_K, 131072 tokens (hybrid-attention models with small KV, e.g. Qwen3.8-27B: about 28.2 GiB full-GPU estimate, fits a 32 GiB GPU; dense models usually do not)
+- performance-128k: Q4_K_M, 131072 tokens
 - long-context-64k: Q4_K_M, 65536 tokens
+
+Claude Code needs at least 116384 tokens of server context, so only the 128k profiles work with `llm.ps1 claude`. The smaller profiles are for API and evaluation use; `llm.ps1 start` refuses them without `-AllowSmallContext`.
 
 Quantization describes model weights, not the KV cache. All profiles retain q8_0 K/V. The declared model context limit must cover the selected profile.
 
@@ -56,7 +59,7 @@ Qwen/Qwen3.8-27B (config.json) has 64 layers of which 16 are full attention (ful
 Sizes and SHA256 come from the Hugging Face LFS metadata of the pinned revision (`/api/models/<repo>/revision/<sha>?blobs=true`). With 31 GiB usable VRAM assumed on the 32 GiB RTX PRO 4500: Q8_0 at 32K is HYBRID_REVIEW (partial CPU offload, not recommended); Q6_K at 64K is FULL_GPU_ESTIMATE on g7.4xlarge; Q4_K_M at 64K is FULL_GPU_ESTIMATE on g7.2xlarge (30 GiB usable RAM assumed). On g6e.xlarge (L40S, about 44 GiB usable VRAM, 30 GiB usable RAM assumed) Q8_0 is FULL_GPU_ESTIMATE at 32K and 64K under the full-offload host rule (about 15 GiB host). Export with `--instance-type` to bind a profile to the hardware it was sized for:
 
 ~~~powershell
-python model_manager.py export --manifest $HOME\.sec-ai-eval\models\qwen3.8-27b-q6_k.manifest.json --profile balanced-64k --ram-mib 61440 --vram-mib 31744 --disk-gib 200 --instance-type g7.4xlarge --out $HOME\.sec-ai-eval\models\qwen38-27b-q6k-64k.tfvars.json
+python model_manager.py export --manifest $HOME\.sec-ai-eval\models\qwen3.8-27b-q6_k.manifest.json --profile balanced-128k --ram-mib 61440 --vram-mib 31744 --disk-gib 200 --instance-type g7.4xlarge --out $HOME\.sec-ai-eval\models\qwen38-27b-q6k-128k.tfvars.json
 ~~~
 
 ## Preflight and launch

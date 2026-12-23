@@ -4,7 +4,7 @@
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('help','status','preflight','plan','start','resume','connect','wait','verify','claude','stop','models','diagnostics','launch-diagnostics','routing-check')]
+    [ValidateSet('help','status','preflight','plan','start','resume','connect','wait','verify','claude','stop','models','diagnostics','launch-diagnostics','routing-check','orphans')]
     [string]$Command = 'help',
     # Private configuration (never in Git). See docs/operations.md.
     [string]$Config = (Join-Path $HOME '.sec-ai-eval/llm.config.json'),
@@ -18,12 +18,17 @@ param(
     [switch]$Yes,
     # Second, explicit gate for a profile with purchase_option = on-demand (start/resume only).
     [switch]$AllowOnDemand,
+    # start/resume: permit a profile whose context Claude Code refuses (API-only or evaluation use).
+    [switch]$AllowSmallContext,
+    # start: permit a new deployment although project-tagged resources exist without local state.
+    [switch]$AllowSecondDeployment,
     # routing-check: verify an independently installed persistent program-specific firewall block.
     [switch]$EnforceOutboundBlock,
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest = @()
 )
 $ErrorActionPreference = 'Stop'
 $Root = $PSScriptRoot
+. (Join-Path $Root 'client-limits.ps1')
 
 # Terminals opened before a tool was installed keep a stale PATH. If the Session Manager
 # plugin is missing, append any persisted Machine/User PATH entries this process lacks
@@ -52,6 +57,8 @@ Daily workflow (from any directory):
 Other:
   llm.ps1 resume [-Model NAME]   Like start, but requires existing retained storage
   -AllowOnDemand                 start/resume: required for a profile with purchase_option = on-demand
+  -AllowSmallContext             start/resume: accept a context Claude Code refuses (API/evaluation only)
+  -AllowSecondDeployment         start: accept existing project resources that are not in local state
   -Model auto                    start/resume/preflight/plan: pick the cheapest eligible profile from
                                  config autoCandidates (current Spot price <= profile max, placement
                                  score >= autoMinPlacementScore, vCPUs within Spot quota)
@@ -61,6 +68,7 @@ Other:
   llm.ps1 verify [-FullCheck]    Full synthetic API compatibility suite (no Claude launch)
   llm.ps1 models                 List private model profiles and the deployed model
   llm.ps1 diagnostics [-Remote]  Local tool/tunnel/identity checks; -Remote adds guest logs via SSM
+  llm.ps1 orphans                Read-only list of project-tagged AWS resources missing from local state
   llm.ps1 launch-diagnostics     Read-only recent RunInstances errors for selected type/subnet
   llm.ps1 routing-check [-EnforceOutboundBlock]  Tool-less Claude CLI request with connection capture;
                                  use claude-firewall.ps1 -Action Install separately as administrator;
@@ -88,10 +96,11 @@ function Get-Config {
 # Pure selection over operator-approved candidates (unit-tested offline). A row is eligible only
 # with a valid quote at or below its profile's max price, a known placement score at or above
 # the minimum, and vCPUs within the Spot quota. Cheapest wins; ties go to the higher score.
-function Select-AutoCandidate($Rows, [int]$MinScore) {
+function Select-AutoCandidate($Rows, [int]$MinScore, [bool]$RequireClientContext = $false) {
     foreach ($r in $Rows) {
         $r | Add-Member -NotePropertyName Reason -NotePropertyValue '' -Force
         if ($r.Market -eq 'on-demand') { $r.Reason = 'on-demand is never auto-selected' }
+        elseif ($RequireClientContext -and -not (Get-ClaudeContextLimits $r.Context).Fits) { $r.Reason = 'context too small for Claude Code' }
         elseif ($null -eq $r.Price) { $r.Reason = 'no Spot quote' }
         elseif ($r.Price -gt $r.MaxPrice) { $r.Reason = 'price above profile max' }
         elseif ($null -eq $r.Score) { $r.Reason = 'placement score unavailable' }
@@ -107,7 +116,7 @@ function Select-AutoModel($c) {
     if ($names.Count -eq 0) { Fail 'Config autoCandidates (approved model profile names) is required for -Model auto' }
     $minScore = if ($c.autoMinPlacementScore) { [int]$c.autoMinPlacementScore } else { 5 }
     $infra = Read-TfVars $c.infraVarFile
-    $az = if ($infra.ContainsKey('authorized_az')) { $infra['authorized_az'] } else { 'eu-north-1a' }
+    $az = Get-AuthorizedAz $infra
     $aws = @('--region','eu-north-1','--profile',$c.profile,'--output','json','--no-cli-pager')
     $identity = aws sts get-caller-identity @aws | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or $identity.Account -ne $c.expectedAccountId) { Fail 'Cannot verify approved AWS account' }
@@ -137,7 +146,7 @@ function Select-AutoModel($c) {
         if ($q) { $r.Price = [double]::Parse($q.SpotPrice, [Globalization.CultureInfo]::InvariantCulture) }
         if ($scores.ContainsKey($r.Type)) { $r.Score = $scores[$r.Type] }
     }
-    $pick = Select-AutoCandidate $rows $minScore
+    $pick = Select-AutoCandidate $rows $minScore (-not $AllowSmallContext)
     $rows | Format-Table Profile, Type, Context, Price, MaxPrice, Score, VCpus, Reason -AutoSize | Out-Host
     Write-Host "Placement score is AWS's 1-10 likelihood estimate for $az, not a capacity guarantee; Spot quota $quota vCPU."
     if (-not $pick) { Fail 'No eligible candidate now. Nothing launched; retry later or review autoCandidates.' }
@@ -167,6 +176,11 @@ function Read-TfVars([string]$Path) {
     return $vars
 }
 
+function Get-AuthorizedAz($infra) {
+    if ($infra.ContainsKey('authorized_az')) { return $infra['authorized_az'] }
+    return 'eu-north-1a'
+}
+
 function Get-Setting($infra, $model, [string]$Name, $Default) {
     if ($model.PSObject.Properties.Name -contains $Name) { return $model.$Name }
     if ($infra.ContainsKey($Name)) { return $infra[$Name] }
@@ -178,7 +192,7 @@ function Get-TerraformVarArgs($c, [string]$ModelFile, [bool]$ComputeOn) {
     if ($ModelFile) { $tfVarArgs += "-var-file=$ModelFile" }
     # Command-line -var values take precedence over var files.
     $infra = Read-TfVars $c.infraVarFile
-    $az = if ($infra.ContainsKey('authorized_az')) { $infra['authorized_az'] } else { 'eu-north-1a' }
+    $az = Get-AuthorizedAz $infra
     # Infrastructure identity and placement are operator-owned, not model-profile overrides.
     $tfVarArgs += @("-var=expected_account_id=$($c.expectedAccountId)", "-var=aws_profile=$($c.profile)",
         "-var=authorized_az=$az", "-var=subnet_id=$($infra['subnet_id'])", "-var=ssm_instance_profile=$($infra['ssm_instance_profile'])")
@@ -204,7 +218,7 @@ function Invoke-Status($c, [switch]$Quiet) {
         if (-not $Quiet) { Write-Host 'status: NO_STATE (nothing deployed from this checkout; first start creates storage and compute)' }
         return 'NO_STATE'
     }
-    $json = & (Join-Path $Root 'status.ps1') -ExpectedAccountId $c.expectedAccountId -Profile $c.profile -Json
+    $json = & (Join-Path $Root 'status.ps1') -ExpectedAccountId $c.expectedAccountId -Profile $c.profile -AuthorizedAz (Get-AuthorizedAz (Read-TfVars $c.infraVarFile)) -Json
     $s = ($json | Out-String | ConvertFrom-Json)
     if (-not $Quiet) { $s | Format-List | Out-Host }
     return $s.status
@@ -224,6 +238,59 @@ function Get-RetainedResources {
     return $resources
 }
 
+# Read-only inventory by the provider's default Project tag. Any failed query stops the caller:
+# an incomplete inventory must not be mistaken for an empty account.
+function Get-ProjectResources($c, [string[]]$Types = @('instance','volume','snapshot','security-group','launch-template')) {
+    $aws = @('--region','eu-north-1','--profile',$c.profile,'--output','json','--no-cli-pager')
+    $identity = aws sts get-caller-identity @aws | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $identity.Account -ne $c.expectedAccountId) { Fail 'Cannot verify approved AWS account' }
+    $tag = 'Name=tag:Project,Values=sec-ai-eval-infra'
+    foreach ($type in $Types) {
+        $query = switch ($type) {
+            'instance'        { @('describe-instances','--filters',$tag,'Name=instance-state-name,Values=pending,running,stopping,stopped') }
+            'volume'          { @('describe-volumes','--filters',$tag) }
+            'snapshot'        { @('describe-snapshots','--owner-ids','self','--filters',$tag) }
+            'security-group'  { @('describe-security-groups','--filters',$tag) }
+            'launch-template' { @('describe-launch-templates','--filters',$tag) }
+            default           { Fail "Unknown resource type: $type" }
+        }
+        $raw = aws ec2 @query @aws
+        if ($LASTEXITCODE -ne 0) { Fail "Cannot list project resources ($type); inventory incomplete" }
+        $r = $raw | ConvertFrom-Json
+        switch ($type) {
+            'instance'        { $r.Reservations.Instances | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Type = $type; Id = $_.InstanceId; State = $_.State.Name; Detail = "$($_.InstanceType) $($_.Placement.AvailabilityZone)" } } }
+            'volume'          { $r.Volumes | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Type = $type; Id = $_.VolumeId; State = $_.State; Detail = "$($_.Size) GiB $($_.AvailabilityZone)" } } }
+            'snapshot'        { $r.Snapshots | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Type = $type; Id = $_.SnapshotId; State = $_.State; Detail = "$($_.VolumeSize) GiB source" } } }
+            'security-group'  { $r.SecurityGroups | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Type = $type; Id = $_.GroupId; State = 'n/a'; Detail = 'not billed' } } }
+            'launch-template' { $r.LaunchTemplates | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Type = $type; Id = $_.LaunchTemplateId; State = 'n/a'; Detail = 'not billed' } } }
+        }
+    }
+}
+
+function Get-ManagedResourceIds {
+    if (-not (Test-StatePresent)) { return @() }
+    $raw = terraform "-chdir=$Root" show -json
+    if ($LASTEXITCODE -ne 0) { Fail 'Cannot inspect local Terraform state' }
+    foreach ($r in ($raw | ConvertFrom-Json).values.root_module.resources) {
+        if ($r.mode -ne 'managed') { continue }
+        $r.values.id
+        # The root volume is tagged like the instance but is not a resource of its own.
+        if ($r.type -eq 'aws_instance') { $r.values.root_block_device | ForEach-Object { $_.volume_id } }
+    }
+}
+
+function Select-UnmanagedResources($Found, $ManagedIds) {
+    return @($Found | Where-Object { $_ -and $_.Id -notin @($ManagedIds) })
+}
+
+function Invoke-Orphans($c) {
+    $unmanaged = Select-UnmanagedResources (Get-ProjectResources $c) (Get-ManagedResourceIds)
+    if ($unmanaged.Count -eq 0) { Write-Host 'No project-tagged resources outside local Terraform state (eu-north-1).'; return 0 }
+    $unmanaged | Format-Table Type, Id, State, Detail -AutoSize | Out-Host
+    Write-Warning 'These resources are not in this checkout''s state. They may belong to another checkout. Nothing was changed; review before removing anything.'
+    return 1
+}
+
 function Invoke-Preflight($c, [string]$ModelFile) {
     $infra = Read-TfVars $c.infraVarFile
     $m = Get-Content -LiteralPath $ModelFile -Raw | ConvertFrom-Json
@@ -231,7 +298,7 @@ function Invoke-Preflight($c, [string]$ModelFile) {
     $p = @{
         Profile = $c.profile; ExpectedAccountId = $c.expectedAccountId
         SubnetId = $infra['subnet_id']; InstanceProfile = $infra['ssm_instance_profile']; AmiId = $c.amiId
-        AuthorizedAz = $(if ($infra.ContainsKey('authorized_az')) { $infra['authorized_az'] } else { 'eu-north-1a' })
+        AuthorizedAz = (Get-AuthorizedAz $infra)
         ModelUrl = $m.model_url; ModelSha256 = $m.model_sha256; Image = $m.llama_image
         ModelSizeBytes = [long]$m.model_size_bytes; MinHostRamMib = [int]$m.min_host_ram_mib; MinGpuVramMib = [int]$m.min_gpu_vram_mib
         InstanceType = (Get-Setting $infra $m 'instance_type' 'g7.4xlarge')
@@ -355,6 +422,20 @@ function Invoke-Start($c, [switch]$RequireStorage) {
     $state = Invoke-Status $c
     if ($RequireStorage -and $state -ne 'STORAGE_ONLY') { Fail "resume requires STORAGE_ONLY (retained model volume, no compute); current: $state" }
     if ($state -notin @('NO_STATE','STORAGE_ONLY')) { Fail "start requires NO_STATE or STORAGE_ONLY; current: $state. Run llm.ps1 stop or reconcile first." }
+    # Refuse before any paid step: the client launcher would reject this deployment.
+    $context = [int](Get-Content -LiteralPath $modelFile -Raw | ConvertFrom-Json).context_size
+    $limits = Get-ClaudeContextLimits $context
+    if (-not $limits.Fits -and -not $AllowSmallContext) {
+        Fail "Profile context $context is below the $($limits.Required) tokens Claude Code needs; llm.ps1 claude would refuse it. Use a 131072 profile, or -AllowSmallContext for API/evaluation use only."
+    }
+    # NO_STATE only means this checkout has no state file. Do not create a second billable volume.
+    if ($state -eq 'NO_STATE' -and -not $AllowSecondDeployment) {
+        $existing = @(Get-ProjectResources $c @('instance','volume'))
+        if ($existing.Count -gt 0) {
+            $existing | Format-Table Type, Id, State, Detail -AutoSize | Out-Host
+            Fail 'This checkout has no Terraform state, but project resources already exist. Run from the checkout that holds the state, or restore it. -AllowSecondDeployment is only for a reviewed separate deployment (docs/reliability.md).'
+        }
+    }
     Write-Step 'preflight (read-only)'
     $pf = Invoke-Preflight $c $modelFile
     if ($pf -ne 0) { Fail "Preflight exit $pf. Resolve FAIL items; review UNKNOWN items and only then pass -AcknowledgeUnverifiedChecks." }
@@ -371,7 +452,7 @@ function Invoke-Start($c, [switch]$RequireStorage) {
 Paid launch review
   model profile : $([IO.Path]::GetFileNameWithoutExtension([IO.Path]::GetFileNameWithoutExtension($modelFile)))  context $($m.context_size)  sha256 $($m.model_sha256.Substring(0,12))...
   instance      : $(Get-Setting $infra $m 'instance_type' 'g7.4xlarge') $(if ($market -eq 'on-demand') { "ON-DEMAND, reviewed price `$$price/h" } else { "one-time Spot, max `$$price/h" })
-  placement     : $(if ($infra.ContainsKey('authorized_az')) { $infra['authorized_az'] } else { 'eu-north-1a' })
+  placement     : $(Get-AuthorizedAz $infra)
   create timeout: $(Get-Setting $infra $m 'instance_create_timeout_minutes' 5) min waiting for a created instance; capacity errors fail after 3 provider retries
   limits        : hard deadline ${hours}h; idle ${idle} min (${connectedIdle} min while an SSM session is open)
   max compute   : `$$([Math]::Round($price * $hours, 2)) for this launch (estimate; EBS, transfer and snapshots extra)
@@ -511,4 +592,5 @@ switch ($Command) {
     'models'      { Invoke-Models $cfg }
     'diagnostics' { Invoke-Diagnostics $cfg }
     'launch-diagnostics' { Invoke-LaunchDiagnostics $cfg }
+    'orphans'     { exit (Invoke-Orphans $cfg) }
 }

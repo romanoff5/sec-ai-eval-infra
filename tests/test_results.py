@@ -11,7 +11,7 @@ from unittest.mock import patch
 import evaluate
 import results
 from evaluation.journal import latency_summary, parse_journal
-from evaluation.reporting import comparison_rows, dashboard
+from evaluation.reporting import comparison_rows, dashboard, f1, unit_cost
 from evaluation.runner import build_plan
 from evaluation.scoring import load_dataset
 from evaluation.store import import_snapshot, open_db, runs, trials
@@ -148,6 +148,24 @@ class ResultsTests(unittest.TestCase):
         self.assertIn("Confusion matrix", html)
         self.assertNotIn("<script", html)
         self.assertNotIn("https://", html)
+
+    def test_unit_costs_and_f1(self):
+        self.assertAlmostEqual(f1(0.5, 1.0), 2 / 3)
+        self.assertEqual(f1(0.0, 0.0), 0.0)
+        self.assertIsNone(f1(None, 1.0))
+        self.assertAlmostEqual(unit_cost(0.5, 250_000, 1_000_000), 2.0)
+        self.assertIsNone(unit_cost(0.5, 0))
+        self.assertIsNone(unit_cost(None, 10))
+        with closing(open_db(self.db)) as c:
+            import_snapshot(c, self.snapshot())
+            row = runs(c)[0]
+        row["estimated_benchmark_compute_usd"] = 0.5
+        row["observed_usage"]["output_tokens"] = 1000
+        row["metrics"]["binary_counts"]["tp"] = 2
+        r = comparison_rows([row])[0]
+        self.assertEqual(r["estimated_usd_per_million_output_tokens"], 500)
+        self.assertEqual(r["estimated_usd_per_confirmed_detection"], 0.25)
+        self.assertIn("USD/M output tok est.", dashboard([row]))
 
     def test_partial_not_eligible(self):
         self.write(self.records[:2])

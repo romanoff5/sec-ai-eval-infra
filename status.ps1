@@ -3,6 +3,8 @@
 param(
     [Parameter(Mandatory)][ValidatePattern('^[0-9]{12}$')][string]$ExpectedAccountId,
     [string]$Profile,
+    # Must match the approved authorized_az; llm.ps1 passes it from the infrastructure tfvars.
+    [ValidatePattern('^eu-north-1[a-z]$')][string]$AuthorizedAz = 'eu-north-1a',
     [switch]$Json
 )
 # Read-only: never refresh/apply state, attach, detach, or terminate anything.
@@ -41,7 +43,7 @@ try {
     if (@($volumes).Count -ne 1 -or $volumes[0].VolumeId -ne $volumeId) { throw 'Volume identity not confirmed' }
     $v = $volumes[0]
     $result.volume_state = $v.State
-    if ($v.Encrypted -ne $true -or $v.AvailabilityZone -ne 'eu-north-1a' -or
+    if ($v.Encrypted -ne $true -or $v.AvailabilityZone -ne $AuthorizedAz -or
         -not ($v.Tags | Where-Object { $_.Key -eq 'Project' -and $_.Value -eq 'sec-ai-eval-infra' })) {
         $result.status = 'UNSAFE'
         $result.detail = 'Unexpected encryption, AZ, or project tag; do not attach or launch'

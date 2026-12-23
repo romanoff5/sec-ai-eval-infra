@@ -51,10 +51,17 @@ Run from any directory, using the script's full path (or add the repository to P
 
 ~~~powershell
 llm.ps1 status                    # read-only: NO_STATE, STORAGE_ONLY, WAIT, SSM_READY, RECONCILE_REQUIRED, UNSAFE
-llm.ps1 start                     # or: llm.ps1 resume -Model qwen38-27b-q6k-64k
+llm.ps1 start                     # or: llm.ps1 resume -Model qwen38-27b-q6k-128k
 ~~~
 
 `start` runs preflight, saves a plan under `private/plans/`, rejects plans that would modify or delete the model volume, prints the launch limits and estimated maximum compute cost, and applies only after you type `START`. It then polls (read-only) until SSM is online. Preflight exit 2 (UNKNOWN items) stops the launch; after reviewing those items, rerun with `-AcknowledgeUnverifiedChecks`. `resume` additionally requires retained storage (`STORAGE_ONLY`) so it can never create a second model volume.
+
+Two further checks run before preflight, so nothing is paid for first:
+
+- **Context.** Claude Code needs at least 116384 tokens of server context, so `start` and `resume` refuse smaller profiles and `-Model auto` skips them. `-AllowSmallContext` accepts one for API or evaluation use only.
+- **Second deployment.** `NO_STATE` only means that this checkout has no state file. If project-tagged instances or volumes already exist in eu-north-1, `start` stops instead of creating a second billable volume. Run it from the checkout that holds the state. `-AllowSecondDeployment` is for a reviewed separate deployment, such as the AZ migration in reliability.md.
+
+`llm.ps1 orphans` lists project-tagged instances, volumes, snapshots, security groups and launch templates that are missing from this checkout's state. It is read-only, exits 1 when it finds any, and covers eu-north-1 only.
 
 Terminal 1 (keep open):
 

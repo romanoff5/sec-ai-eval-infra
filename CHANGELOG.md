@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased — v1.1 groundwork
+- Added: v1.1 architecture audit and roadmap (docs/v1.1-architecture-audit.md, docs/v1.1-roadmap.md).
+- Fixed: `llm.ps1 start`/`resume` refuse a profile whose context Claude Code would reject, before any paid step (`-AllowSmallContext` for API/evaluation use); `-Model auto` skips such profiles. Example config and README now use a 128K profile; added `performance-128k`.
+- Fixed: `start` without local state refuses to create a second deployment when project-tagged instances or volumes exist (`-AllowSecondDeployment` for a reviewed separate one). Added read-only `llm.ps1 orphans`.
+- Fixed: `status.ps1` checks the configured authorized AZ instead of a fixed eu-north-1a.
+- Security: llama-server runs with `--cors-origins localhost --no-ui --no-slots`, so web pages cannot read the unauthenticated API through the tunnel. Requires an image that supports these flags (documented at b12855); changes user data; not yet run live.
+- Added: F1, cost per confirmed detection and cost per million output tokens in evaluation reports.
+
 ## Unreleased — integration stabilization
 - Security P1: require local schema-v2 enforced routing evidence bound to the exact client executable/runtime and active persistent program-specific Windows Firewall rule; remove acknowledgement-only bypass and keep interactive sessions non-elevated. Administrator manages the exact-program rule separately, leaving other tools and SSM unaffected. No full process-tree isolation is claimed.
 - Added: exact-pool Spot price gate and informational alternatives, explicit authorized AZ, retained EBS/AZ checks, existing SG dry-run parity, bounded provider create timeout and read-only launch failure diagnostics.

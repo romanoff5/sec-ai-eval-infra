@@ -50,7 +50,7 @@ class PreflightTests(unittest.TestCase):
     def test_operator_scripts_require_powershell_7(self):
         # Windows PowerShell 5.1 (the default "Run as administrator" shell) lacks Start-ThreadJob,
         # ProcessStartInfo.ArgumentList and -NoProxy; fail at parse time with a clear message.
-        for name in ['llm.ps1', 'claude-local.ps1', 'connect.ps1', 'wait-ready.ps1', 'status.ps1', 'preflight.ps1', 'watch-spot-quota.ps1', 'ci-local.ps1']:
+        for name in ['llm.ps1', 'claude-local.ps1', 'connect.ps1', 'wait-ready.ps1', 'status.ps1', 'preflight.ps1', 'watch-spot-quota.ps1', 'ci-local.ps1', 'client-limits.ps1']:
             first = (ROOT / name).read_text(encoding="utf-8").splitlines()[0]
             self.assertEqual(first, "#Requires -Version 7.0", name)
 

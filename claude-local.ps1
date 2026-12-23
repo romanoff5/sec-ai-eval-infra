@@ -24,6 +24,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'routing-guard.ps1')
+. (Join-Path $PSScriptRoot 'client-limits.ps1')
 if (@($VerifyOnly, $SyntheticSmoke, $RoutingEvidence | Where-Object { $_ }).Count -gt 1) { throw 'Choose one of VerifyOnly, SyntheticSmoke or RoutingEvidence.' }
 if ($EnforceOutboundBlock -and -not $RoutingEvidence) { throw '-EnforceOutboundBlock applies only to -RoutingEvidence.' }
 # RoutingEvidence is the step that produces the routing evidence; it sends no tools and one fixed prompt.
@@ -115,16 +116,12 @@ if ($LASTEXITCODE -ne 0) {
 }
 if (-not $quick -and -not $VerifyOnly) { Write-CompatEvidence }
 if ($VerifyOnly) { return }
-# Keep per-response output well inside the small self-hosted window.
-$maxOutput = [int][Math]::Min(16384, [Math]::Floor([int]$context / 4))
-# Claude Code 2.1.311 clamps CLAUDE_CODE_AUTO_COMPACT_WINDOW to at least 100k tokens (observed live,
-# 2026-12-01). A smaller server context would overflow before compaction, so refuse it.
-$minCompact = 100000
-if ([int]$context -lt $minCompact + $maxOutput) {
-    throw "Context $context is too small for Claude Code: it compacts no earlier than $minCompact tokens plus $maxOutput output. Use a profile with at least 131072."
+$limits = Get-ClaudeContextLimits ([int]$context)
+if (-not $limits.Fits) {
+    throw "Context $context is too small for Claude Code: it compacts no earlier than $($limits.MinCompact) tokens plus $($limits.MaxOutput) output. Use a profile with at least 131072."
 }
-$compactWindow = [string][int][Math]::Max($minCompact, [Math]::Floor([int]$context * 0.75))
-$maxOutput = [string]$maxOutput
+$compactWindow = [string][int][Math]::Max($limits.MinCompact, [Math]::Floor([int]$context * 0.75))
+$maxOutput = [string]$limits.MaxOutput
 $settings = @{
     ANTHROPIC_BASE_URL = $baseUrl
     # --bare reads only ANTHROPIC_API_KEY (never OAuth or keychain). llama-server runs without

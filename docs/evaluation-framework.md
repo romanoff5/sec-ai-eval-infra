@@ -51,6 +51,7 @@ A valid answer is exactly four fields: verdict, severity, evidence (list of know
 | False confirmation on unknown | Confirmed predictions / valid gold insufficient-evidence trials |
 | Insufficient-evidence accuracy | Correct insufficient-evidence verdicts / valid gold insufficient-evidence trials |
 | Severity accuracy on gold confirmed | Exact severity matches / valid gold confirmed trials |
+| Confirmed F1 (reports only) | Harmonic mean of confirmed precision and confirmed detection rate |
 | Evidence precision/recall | Micro-averaged selected evidence ID intersections over valid trials |
 | Binary decision coverage | Non-abstaining predictions / valid trials with confirmed or not-confirmed gold verdict |
 

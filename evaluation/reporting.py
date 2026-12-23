@@ -12,11 +12,22 @@ def decimal(value, digits=3):
     return "N/A" if value is None else f"{value:.{digits}f}"
 
 
+def f1(precision, recall):
+    if precision is None or recall is None:
+        return None
+    return 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+
+
+def unit_cost(cost, count, scale=1):
+    return cost * scale / count if cost is not None and count else None
+
+
 def comparison_rows(runs):
     rows = []
     for r in runs:
         h, m, u = r["header"], r["metrics"], r["observed_usage"]
         elapsed = r["elapsed_seconds"]
+        cost = r["estimated_benchmark_compute_usd"]
         rows.append({
             "run_id": r["run_id"], "cohort_sha256": r["cohort_sha256"], "started_utc": h["started_utc"],
             "artifact_sha256": h["artifact_sha256"], "context": h["context"],
@@ -35,7 +46,10 @@ def comparison_rows(runs):
             "latency": r["latency"],
             "output_tokens_per_benchmark_second": u["output_tokens"] / elapsed if elapsed else None,
             "hourly_usd_declared": h["hourly_usd_declared"],
-            "estimated_benchmark_compute_usd": r["estimated_benchmark_compute_usd"],
+            "confirmed_f1": f1(m["confirmed_precision"], m["confirmed_detection_rate"]),
+            "estimated_benchmark_compute_usd": cost,
+            "estimated_usd_per_million_output_tokens": unit_cost(cost, u["output_tokens"], 1_000_000),
+            "estimated_usd_per_confirmed_detection": unit_cost(cost, m["binary_counts"]["tp"]),
             "estimated_compute_usd_per_pass": r["estimated_compute_usd_per_pass"],
             "eligible_for_complete_comparison": r["status"] == "complete" and m["scored"] == m["planned"],
         })
@@ -84,19 +98,21 @@ Hardware, image and offload are declared; runtime identity is self-reported. Pub
         rows = comparison_rows(group)
         parts.append(table(
             ["Run / model hash", "Hardware / offload", "Context", "Status", "Scored / planned", "Coverage",
-             "Passed", "E2E pass", "Scored pass", "Detection", "Negative FP", "Unknown FP", "Unknown accuracy",
-             "Input / output tokens", "Seconds", "Gen. p50 s", "Gen. p95 s", "Output tok/s (run)", "USD est.", "USD/pass est."],
+             "Passed", "E2E pass", "Scored pass", "Detection", "F1", "Negative FP", "Unknown FP", "Unknown accuracy",
+             "Input / output tokens", "Seconds", "Gen. p50 s", "Gen. p95 s", "Output tok/s (run)", "USD est.", "USD/pass est.", "USD/detection est.", "USD/M output tok est."],
             [[r["run_id"][:8] + " / " + r["artifact_sha256"][:12], r["instance_type_declared"] + " / " + r["gpu_layers_declared"],
               r["context"], r["status"] + ("" if r["eligible_for_complete_comparison"] else " *"),
               f"{r['scored']}/{r['planned']}", percent(r["coverage"]), r["passed"],
               percent(r["end_to_end_pass_rate"]), percent(r["scored_pass_rate"]),
-              percent(r["confirmed_detection_rate"]), percent(r["negative_false_positive_rate"]),
+              percent(r["confirmed_detection_rate"]), percent(r["confirmed_f1"]), percent(r["negative_false_positive_rate"]),
               percent(r["false_confirmation_on_unknown_rate"]), percent(r["insufficient_evidence_accuracy"]),
               f"{r['input_tokens']} / {r['output_tokens']}", decimal(r["elapsed_seconds"], 1),
               decimal(r["latency"]["generation_requests_with_usage"]["p50_seconds"], 3),
               decimal(r["latency"]["generation_requests_with_usage"]["p95_seconds"], 3),
               decimal(r["output_tokens_per_benchmark_second"], 2), decimal(r["estimated_benchmark_compute_usd"], 6),
-              decimal(r["estimated_compute_usd_per_pass"], 6)] for r in rows]))
+              decimal(r["estimated_compute_usd_per_pass"], 6),
+              decimal(r["estimated_usd_per_confirmed_detection"], 6),
+              decimal(r["estimated_usd_per_million_output_tokens"], 2)] for r in rows]))
         parts.append("<p class='muted'>* Partial or incomplete scored coverage; not eligible for complete-run comparison.</p>")
         for r in group:
             h, m = r["header"], r["metrics"]

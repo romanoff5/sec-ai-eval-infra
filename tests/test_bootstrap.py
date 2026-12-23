@@ -114,6 +114,8 @@ class BootstrapTests(unittest.TestCase):
         self.assertLess(len(rendered.encode("utf-8")), 16384)
         self.assertIn("Unexpected files under unmounted /models", rendered)
         self.assertIn("--log-opt max-size=10m", rendered)
+        # The API has no key: do not let arbitrary web pages reach it through the tunnel.
+        self.assertIn("--cors-origins localhost --no-ui --no-slots", rendered)
         self.assertIn("partial_size >= expected_size", rendered)
 
 

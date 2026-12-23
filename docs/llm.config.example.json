@@ -3,11 +3,11 @@
   "profile": "YOUR_AWS_PROFILE",
   "infraVarFile": "C:\\Users\\YOU\\.sec-ai-eval\\infra.tfvars",
   "modelsDir": "C:\\Users\\YOU\\.sec-ai-eval\\models",
-  "defaultModel": "qwen38-27b-q6k-64k",
+  "defaultModel": "qwen38-27b-q6k-128k",
   "amiId": "ami-REPLACE_WITH_REVIEWED_IMMUTABLE_ID",
   "localPort": 8080,
   "routingEvidenceRef": "",
   "localClaudeExe": "",
-  "autoCandidates": ["qwen38-27b-q6k-64k"],
+  "autoCandidates": ["qwen38-27b-q6k-128k"],
   "autoMinPlacementScore": 5
 }
