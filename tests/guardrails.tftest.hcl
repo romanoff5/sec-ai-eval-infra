@@ -258,3 +258,85 @@ run "reasoning_mode_is_restricted" {
   }
   expect_failures = [var.reasoning]
 }
+
+run "split_model_plans" {
+  command = plan
+  variables {
+    compute_enabled  = true
+    model_url        = "https://huggingface.co/example/mock/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/Q4/m-00001-of-00003.gguf"
+    model_size_bytes = 27010000000
+    model_sha256     = "8f5e74ae47c610bd7254240bb986d4c37b65e4617a0e947b36bde875e1de4adb"
+    model_parts = [
+      { sha256 = "1111111111111111111111111111111111111111111111111111111111111111", size_bytes = 10000000 },
+      { sha256 = "2222222222222222222222222222222222222222222222222222222222222222", size_bytes = 20000000000 },
+      { sha256 = "3333333333333333333333333333333333333333333333333333333333333333", size_bytes = 7000000000 },
+    ]
+  }
+  assert {
+    condition     = output.model_cache_filename == "8f5e74ae47c610bd7254240bb986d4c37b65e4617a0e947b36bde875e1de4adb-00001-of-00003.gguf" && output.model_artifact_sha256 == "8f5e74ae47c610bd7254240bb986d4c37b65e4617a0e947b36bde875e1de4adb"
+    error_message = "A split model must be cached and identified by the ordered part checksums."
+  }
+  assert {
+    condition = split("\n", local.model_downloads)[2] == join(" ", [
+      "3333333333333333333333333333333333333333333333333333333333333333", "7000000000", "8f5e74ae47c610bd7254240bb986d4c37b65e4617a0e947b36bde875e1de4adb-00003-of-00003.gguf",
+      "https://huggingface.co/example/mock/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/Q4/m-00003-of-00003.gguf",
+    ])
+    error_message = "Every part needs its own checksum, size, cache name and URL."
+  }
+}
+
+run "split_model_reordered_parts" {
+  command = plan
+  variables {
+    compute_enabled  = true
+    model_url        = "https://huggingface.co/example/mock/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/Q4/m-00001-of-00003.gguf"
+    model_size_bytes = 27010000000
+    model_sha256     = "8f5e74ae47c610bd7254240bb986d4c37b65e4617a0e947b36bde875e1de4adb"
+    model_parts = [
+      { sha256 = "2222222222222222222222222222222222222222222222222222222222222222", size_bytes = 20000000000 },
+      { sha256 = "1111111111111111111111111111111111111111111111111111111111111111", size_bytes = 10000000 },
+      { sha256 = "3333333333333333333333333333333333333333333333333333333333333333", size_bytes = 7000000000 },
+    ]
+  }
+  expect_failures = [aws_instance.llm]
+}
+
+run "split_model_missing_part" {
+  command = plan
+  variables {
+    compute_enabled  = true
+    model_url        = "https://huggingface.co/example/mock/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/Q4/m-00001-of-00003.gguf"
+    model_size_bytes = 20010000000
+    model_sha256     = "8f5e74ae47c610bd7254240bb986d4c37b65e4617a0e947b36bde875e1de4adb"
+    model_parts = [
+      { sha256 = "1111111111111111111111111111111111111111111111111111111111111111", size_bytes = 10000000 },
+      { sha256 = "2222222222222222222222222222222222222222222222222222222222222222", size_bytes = 20000000000 },
+    ]
+  }
+  expect_failures = [aws_instance.llm]
+}
+
+run "split_model_wrong_total" {
+  command = plan
+  variables {
+    compute_enabled  = true
+    model_url        = "https://huggingface.co/example/mock/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/Q4/m-00001-of-00003.gguf"
+    model_size_bytes = 27010000001
+    model_sha256     = "8f5e74ae47c610bd7254240bb986d4c37b65e4617a0e947b36bde875e1de4adb"
+    model_parts = [
+      { sha256 = "1111111111111111111111111111111111111111111111111111111111111111", size_bytes = 10000000 },
+      { sha256 = "2222222222222222222222222222222222222222222222222222222222222222", size_bytes = 20000000000 },
+      { sha256 = "3333333333333333333333333333333333333333333333333333333333333333", size_bytes = 7000000000 },
+    ]
+  }
+  expect_failures = [aws_instance.llm]
+}
+
+run "split_url_without_parts" {
+  command = plan
+  variables {
+    compute_enabled = true
+    model_url       = "https://huggingface.co/example/mock/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/m-00001-of-00003.gguf"
+  }
+  expect_failures = [aws_instance.llm]
+}

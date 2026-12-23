@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline model selection and conservative resource estimates. Never calls AWS."""
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -28,19 +29,76 @@ def match(obj, key, pattern):
     return value
 
 
+MAX_PARTS = 16
+SPLIT = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]{0,134})-(\d{5})-of-(\d{5})[.]gguf")
+# llama.cpp reads tensors on demand from disk by default only when they are larger than this.
+LAZY_THRESHOLD = 4 * GIB
+
+
+def validate_parts(m):
+    """Schema 2: every part of a split GGUF, in order, from one repository revision."""
+    require(not any(k in m for k in ("filename", "sha256", "size_bytes")), "Schema 2 lists files; remove single-file fields")
+    if "subdir" in m:
+        require(match(m, "subdir", r"[A-Za-z0-9._-]{1,64}") not in (".", ".."), "Invalid subdir")
+    files = m.get("files")
+    require(isinstance(files, list) and 2 <= len(files) <= MAX_PARTS, f"Split GGUF needs 2..{MAX_PARTS} files")
+    prefixes = set()
+    for number, part in enumerate(files, 1):
+        require(isinstance(part, dict) and set(part) == {"filename", "sha256", "size_bytes"}, "Invalid file entry")
+        found = SPLIT.fullmatch(part["filename"]) if isinstance(part["filename"], str) else None
+        require(found is not None and (int(found[2]), int(found[3])) == (number, len(files)),
+                "Files must be every -0000N-of-0000M.gguf part, in order")
+        prefixes.add(found[1])
+        match(part, "sha256", r"[a-fA-F0-9]{64}")
+        integer(part, "size_bytes", 1, 1024 * GIB)
+    require(len(prefixes) == 1 and "-00001-of-" not in found[1], "Parts belong to different models")
+    require(len({p["sha256"].lower() for p in files}) == len(files), "Duplicate part checksum")
+    total = sum(p["size_bytes"] for p in files)
+    require(total <= 1024 * GIB, "Model exceeds supported size")
+    if "lazy_bytes" in m:
+        integer(m, "lazy_bytes", LAZY_THRESHOLD + 1, total - 1)
+
+
+def artifact_id(hashes):
+    """Identity of a split model: SHA256 over the ordered part checksums. Terraform recomputes it."""
+    return hashlib.sha256("".join(h.lower() + "\n" for h in hashes).encode("ascii")).hexdigest()
+
+
+def artifact(m):
+    """The same view of a single-file (schema 1) or split (schema 2) model."""
+    if m["schema_version"] == 1:
+        return {"filename": m["filename"], "path": m["filename"], "sha256": m["sha256"].lower(),
+                "size_bytes": m["size_bytes"], "lazy_bytes": 0, "parts": []}
+    files = m["files"]
+    first = files[0]["filename"]
+    return {"filename": first, "path": f"{m['subdir']}/{first}" if "subdir" in m else first,
+            "sha256": artifact_id(p["sha256"] for p in files), "size_bytes": sum(p["size_bytes"] for p in files),
+            "lazy_bytes": m.get("lazy_bytes", 0),
+            "parts": [{"sha256": p["sha256"].lower(), "size_bytes": p["size_bytes"]} for p in files]}
+
+
+def model_url(m):
+    return f"https://huggingface.co/{m['repo']}/resolve/{m['revision']}/{artifact(m)['path']}"
+
+
 def validate(m):
-    require(isinstance(m, dict) and type(m.get("schema_version")) is int and m["schema_version"] == 1, "Unsupported manifest schema")
+    require(isinstance(m, dict) and type(m.get("schema_version")) is int and m["schema_version"] in (1, 2), "Unsupported manifest schema")
     match(m, "model_id", r"[a-z0-9][a-z0-9._-]{0,79}")
     match(m, "quantization", r"[A-Z0-9_]{2,20}")
     repo = match(m, "repo", r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
     require(all(x not in (".", "..") for x in repo.split("/")), "Invalid repository path")
     match(m, "revision", r"[a-fA-F0-9]{40}")
     require(len(repo) <= 240, "Repository path exceeds supported URL budget")
-    match(m, "sha256", r"[a-fA-F0-9]{64}")
-    match(m, "filename", r"[A-Za-z0-9][A-Za-z0-9._-]{1,149}[.]gguf")
-    require(not re.search(r"-\d{5}-of-\d{5}[.]gguf$", m["filename"]), "Split GGUF unsupported")
+    if m["schema_version"] == 2:
+        validate_parts(m)
+    else:
+        require("files" not in m and "lazy_bytes" not in m, "files and lazy_bytes need schema_version 2")
+        match(m, "sha256", r"[a-fA-F0-9]{64}")
+        match(m, "filename", r"[A-Za-z0-9][A-Za-z0-9._-]{1,149}[.]gguf")
+        require(not SPLIT.fullmatch(m["filename"]), "Split GGUF needs schema_version 2 with every part listed")
+        integer(m, "size_bytes", 1, 1024 * GIB)
+    require(len(model_url(m)) <= 512, "Model URL exceeds supported length")
     match(m, "image", r"ghcr[.]io/ggml-org/llama[.]cpp@sha256:[a-f0-9]{64}")
-    integer(m, "size_bytes", 1, 1024 * GIB)
     integer(m, "max_context", 2048, 262144)
     for key in ("license", "metadata_source"):
         value = m.get(key)
@@ -82,11 +140,13 @@ def estimate(m, profile, ram_mib, vram_mib, disk_gib, gpu_count=1):
     require(profile["quantization"] == m["quantization"], "Manifest quantization does not match profile")
     context = profile["context_size"]
     require(type(context) is int and 2048 <= context <= m["max_context"], "Context exceeds declared model limit")
-    weights = m["size_bytes"]
+    model = artifact(m)
+    weights, lazy = model["size_bytes"], model["lazy_bytes"]
     kv = kv_bytes(m, context)
     # Conservative planning heuristic, not a measured runtime requirement.
     overhead = max(2 * GIB, ceildiv(weights + kv, 10))
-    full_gpu = ceildiv(weights + kv + overhead, MIB)
+    # Tables read on demand from the mapped file (llama.cpp --lazy-mode auto) stay off the GPU.
+    full_gpu = ceildiv(weights - lazy + kv + overhead, MIB)
     disk = ceildiv(weights + 4 * GIB, GIB)
     full_fits = vram_mib >= full_gpu
     if full_fits:
@@ -108,10 +168,10 @@ def estimate(m, profile, ram_mib, vram_mib, disk_gib, gpu_count=1):
         reasons.append("GPU memory below planning floor")
     if disk_gib < disk:
         reasons.append("Disk too small for one artifact and reserve")
-    status = "REJECT" if reasons else ("FULL_GPU_ESTIMATE" if full_fits else "HYBRID_REVIEW")
+    status = "REJECT" if reasons else ("HYBRID_REVIEW" if not full_fits else "LAZY_TABLE_REVIEW" if lazy else "FULL_GPU_ESTIMATE")
     return {
         "status": status, "reasons": reasons, "model_id": m["model_id"],
-        "context_size": context, "weights_bytes": weights, "kv_bytes": kv,
+        "context_size": context, "weights_bytes": weights, "lazy_bytes": lazy, "kv_bytes": kv,
         "runtime_overhead_bytes": overhead, "full_gpu_estimate_mib": full_gpu,
         "min_host_ram_mib": host, "host_ram_policy": host_policy, "min_gpu_vram_mib": gpu_floor,
         "min_disk_gib": disk, "gpu_layers": "all" if full_fits else "auto",
@@ -123,17 +183,22 @@ def estimate(m, profile, ram_mib, vram_mib, disk_gib, gpu_count=1):
 INSTANCE_TYPE = r"(g[0-9][a-z0-9]*|vt[0-9][a-z0-9]*)[.][a-z0-9]+"
 
 
-def terraform_vars(m, result, allow_hybrid=False, instance_type=None):
+def terraform_vars(m, result, allow_hybrid=False, instance_type=None, allow_lazy=False):
     require(result["status"] != "REJECT", "Rejected sizing estimate")
     require(result["status"] != "HYBRID_REVIEW" or allow_hybrid, "Hybrid sizing requires --allow-hybrid")
+    require(not result["lazy_bytes"] or allow_lazy,
+            "lazy_bytes assumes the pinned runtime reads that table on demand; confirm and pass --allow-lazy")
+    model = artifact(m)
     data = {
-        "model_id": m["model_id"], "model_filename": m["filename"],
-        "model_url": f"https://huggingface.co/{m['repo']}/resolve/{m['revision']}/{m['filename']}",
-        "model_sha256": m["sha256"].lower(), "model_size_bytes": m["size_bytes"],
+        "model_id": m["model_id"], "model_filename": model["filename"],
+        "model_url": model_url(m),
+        "model_sha256": model["sha256"], "model_size_bytes": model["size_bytes"],
         "llama_image": m["image"], "context_size": result["context_size"],
         "gpu_layers": result["gpu_layers"], "min_host_ram_mib": result["min_host_ram_mib"],
         "min_gpu_vram_mib": result["min_gpu_vram_mib"],
     }
+    if model["parts"]:
+        data["model_parts"] = model["parts"]
     if instance_type is not None:
         # Binds the profile to the hardware it was sized for; Terraform/preflight still verify.
         require(isinstance(instance_type, str) and re.fullmatch(INSTANCE_TYPE, instance_type) is not None,
@@ -161,6 +226,7 @@ def main(argv=None):
         p.add_argument("--gpu-count", type=int, default=1)
         if command == "export":
             p.add_argument("--allow-hybrid", action="store_true")
+            p.add_argument("--allow-lazy", action="store_true", help="Accept sizing that keeps lazy_bytes off the GPU")
             p.add_argument("--instance-type", help="Optional G/VT instance type the sizing was reviewed for")
             p.add_argument("--out", required=True, type=Path)
     args = parser.parse_args(argv)
@@ -175,7 +241,7 @@ def main(argv=None):
         if args.command == "estimate":
             print(json.dumps(result, indent=2))
             return 1 if result["status"] == "REJECT" else 0
-        data = terraform_vars(m, result, args.allow_hybrid, args.instance_type)
+        data = terraform_vars(m, result, args.allow_hybrid, args.instance_type, args.allow_lazy)
         name = args.out.name.lower()
         require(name.endswith(".tfvars.json") and not name.endswith(".auto.tfvars.json") and name != "terraform.tfvars.json",
                 "Use explicit non-auto *.tfvars.json output")

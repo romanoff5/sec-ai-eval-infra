@@ -93,52 +93,64 @@ gpu_free=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits | aw
 nvidia-ctk runtime configure --runtime=docker
 systemctl enable docker
 systemctl restart docker
-model='/models/${model_filename}'
-sha='${model_sha256}'
-expected_size=${model_size_bytes}
+# One line per file: sha256 size cache-name url
+downloads='${model_downloads}'
 verify_model() {
-  [[ -s "$1" && $(stat -c %s "$1") == "$expected_size" && $(head -c 4 "$1") == GGUF ]] &&
-    echo "$sha  $1" | sha256sum --check --status -
+  [[ -s "$1" && $(stat -c %s "$1") == "$3" && $(head -c 4 "$1") == GGUF ]] &&
+    echo "$2  $1" | sha256sum --check --status -
 }
-for p in "$model" "$model.part" "$model.part.sha256"; do
-  [[ ! -L "$p" && ( ! -e "$p" || -f "$p" ) ]] || { echo 'Unexpected model path type'; exit 1; }
-done
-if [[ -e "$model" ]] && ! verify_model "$model"; then
-  quarantine="$model.corrupt.$(date -u +%Y%m%dT%H%M%SZ).$$"
-  mv -n -- "$model" "$quarantine"
-  [[ ! -e "$model" ]] || exit 1
-  echo 'Cached model quarantined; operator review required before relaunch'
-  exit 1
-fi
-if [[ ! -s "$model" ]]; then
+need=0
+todo=''
+# Check every file before downloading any, so a bad cache or a full disk fails early.
+while read -r sha size name url; do
+  model="/models/$name"
+  for p in "$model" "$model.part" "$model.part.sha256"; do
+    [[ ! -L "$p" && ( ! -e "$p" || -f "$p" ) ]] || { echo 'Unexpected model path type'; exit 1; }
+  done
+  if [[ -e "$model" ]]; then
+    if verify_model "$model" "$sha" "$size"; then continue; fi
+    quarantine="$model.corrupt.$(date -u +%Y%m%dT%H%M%SZ).$$"
+    mv -n -- "$model" "$quarantine"
+    [[ ! -e "$model" ]] || exit 1
+    echo 'Cached model quarantined; operator review required before relaunch'
+    exit 1
+  fi
   # Only resume a partial file associated with this exact checksum.
   if [[ -e "$model.part" ]] && [[ $(cat "$model.part.sha256" 2>/dev/null || true) != "$sha" ]]; then
     rm -f -- "$model.part"
   fi
   partial_size=0
   if [[ -f "$model.part" ]]; then partial_size=$(stat -c %s "$model.part"); fi
-  if (( partial_size >= expected_size )) && ! verify_model "$model.part"; then
+  if (( partial_size >= size )) && ! verify_model "$model.part" "$sha" "$size"; then
     rm -f -- "$model.part"
     partial_size=0
   fi
+  need=$(( need + size - partial_size ))
+  todo+="$sha $size $name $url"$'\n'
+done <<< "$downloads"
+if [[ -n "$todo" ]]; then
   free_bytes=$(df -PB1 /models | awk 'NR==2 {print $4}')
   [[ "$free_bytes" =~ ^[0-9]+$ ]] || exit 1
-  (( free_bytes >= expected_size - partial_size + 4294967296 )) || { echo 'Insufficient free model disk space'; exit 1; }
+  (( free_bytes >= need + 4294967296 )) || { echo 'Insufficient free model disk space'; exit 1; }
+fi
+while read -r sha size name url; do
+  [[ -n "$sha" ]] || continue
+  model="/models/$name"
   printf '%s\n' "$sha" > "$model.part.sha256"
   # A previous interrupted launch may already have downloaded the complete file.
-  if ! verify_model "$model.part"; then
+  if ! verify_model "$model.part" "$sha" "$size"; then
     download_rc=0
-    http_code=$(curl --fail --location --proto '=https' --proto-redir '=https' --connect-timeout 30 --max-time 3600 --retry 2 --retry-delay 5 --continue-at - --output "$model.part" --write-out '%%{http_code}' '${model_url}') || download_rc=$?
+    get=(curl --fail --location --proto '=https' --proto-redir '=https' --connect-timeout 30 --max-time 3600 --output "$model.part")
+    http_code=$("$${get[@]}" --retry 2 --retry-delay 5 --continue-at - --write-out '%%{http_code}' "$url") || download_rc=$?
     if (( download_rc == 33 )) || [[ "$http_code" == 416 ]]; then
+      # Range rejected: one fresh download. Removing the partial frees the space it needs.
       rm -f -- "$model.part"
-      free_bytes=$(df -PB1 /models | awk 'NR==2 {print $4}')
-      [[ "$free_bytes" =~ ^[0-9]+$ ]] && (( free_bytes >= expected_size + 4294967296 )) || exit 1
-      curl --fail --location --proto '=https' --proto-redir '=https' --connect-timeout 30 --max-time 3600 --retry 1 --output "$model.part" '${model_url}'
+      "$${get[@]}" --retry 1 "$url"
     elif (( download_rc != 0 )); then
       exit "$download_rc"
     fi
   fi
-  if ! verify_model "$model.part"; then
+  if ! verify_model "$model.part" "$sha" "$size"; then
     rm -f -- "$model.part" "$model.part.sha256"
     echo 'Downloaded model failed integrity check'
     exit 1
@@ -147,7 +159,7 @@ if [[ ! -s "$model" ]]; then
   mv "$model.part" "$model"
   rm -f -- "$model.part.sha256"
   sync -f /models
-fi
+done <<< "$todo"
 docker image inspect '${image}' >/dev/null 2>&1 || docker pull '${image}'
 PREPARE
 chmod 0755 /opt/local-llm/prepare.sh

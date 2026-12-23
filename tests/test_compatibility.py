@@ -64,6 +64,20 @@ class ContractTests(unittest.TestCase):
     def test_identity_matches(self):
         self.assertEqual(identity(fake_api(), SHA, CTX), ALIAS)
 
+    def test_split_model_path(self):
+        def props(path):
+            return [{"status": "ok"}, {"data": [{"id": ALIAS}]},
+                    {"model_path": path, "total_slots": 1, "default_generation_settings": {"n_ctx": CTX}}]
+        api = fake_api()
+        api.get.side_effect = props(f"/models/{SHA}-00001-of-00003.gguf")
+        self.assertEqual(identity(api, SHA, CTX), ALIAS)
+        for bad in (f"/models/{SHA}-00002-of-00003.gguf", f"/models/{SHA}-00001-of-00001.gguf",
+                    f"/models/{SHA}-00001-of-00017.gguf", f"/models/{'b' * 64}-00001-of-00003.gguf", None):
+            with self.subTest(bad=bad):
+                api.get.side_effect = props(bad)
+                with self.assertRaises(ContractError):
+                    identity(api, SHA, CTX)
+
     def test_wrong_hash(self):
         with self.assertRaises(ContractError):
             identity(fake_api(), "b" * 64, CTX)

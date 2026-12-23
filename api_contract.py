@@ -18,7 +18,10 @@ def identity(api, sha, context):
     require(ids == [alias] and len(models["data"]) == 1, "unexpected model list or alias")
     props = api.get("/props")
     require(isinstance(props, dict), "invalid server properties")
-    require(props.get("model_path") == f"/models/{sha}.gguf", "unexpected model path")
+    # A split model is loaded from its first part; the prefix is still the full artifact identity.
+    path = props.get("model_path")
+    require(isinstance(path, str) and re.fullmatch(rf"/models/{sha}(-00001-of-000(0[2-9]|1[0-6]))?[.]gguf", path),
+            "unexpected model path")
     require(props.get("total_slots") == 1, "unexpected slot count")
     settings = props.get("default_generation_settings")
     require(isinstance(settings, dict) and settings.get("n_ctx") == context, "runtime context mismatch")

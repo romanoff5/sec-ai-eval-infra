@@ -6,7 +6,9 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^subnet-[a-f0-9]{8,17}$')][string]$SubnetId,
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9_+=,.@-]{1,128}$')][string]$InstanceProfile,
     [Parameter(Mandatory)][ValidatePattern('^ami-[a-f0-9]{8,17}$')][string]$AmiId,
-    [Parameter(Mandatory)][ValidatePattern('^https://huggingface\.co/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/resolve/[a-fA-F0-9]{40}/[A-Za-z0-9._-]+[.]gguf$')][string]$ModelUrl,
+    [Parameter(Mandatory)][ValidatePattern('^https://huggingface\.co/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/resolve/[a-fA-F0-9]{40}/([A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+[.]gguf$')][string]$ModelUrl,
+    # Split GGUF only: every part in order, as objects with sha256 and size_bytes (from model.tfvars.json).
+    [object[]]$ModelParts = @(),
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ModelSha256,
     [Parameter(Mandatory)][ValidatePattern('^ghcr\.io/ggml-org/llama\.cpp@sha256:[a-f0-9]{64}$')][string]$Image,
     [ValidatePattern('^(g[0-9][a-z0-9]*|vt[0-9][a-z0-9]*)[.]')][string]$InstanceType = 'g7.4xlarge',
@@ -83,6 +85,25 @@ function Get-OnDemandPriceVerdict($PriceList, [decimal]$Limit) {
     if ($Limit -lt $price) { return [pscustomobject]@{ Status = 'FAIL'; Detail = "$detail; on_demand_price_usd understates the cost" } }
     return [pscustomobject]@{ Status = 'PASS'; Detail = $detail }
 }
+# One entry per file to download. Throws unless count, total size and identity all agree.
+function Get-ModelDownloads([string]$Url, [string]$Sha256, [long]$Size, $Parts) {
+    $list = @($Parts | Where-Object { $_ })
+    if ($list.Count -eq 0) {
+        if ($Url -match '-[0-9]{5}-of-[0-9]{5}[.]gguf$') { throw 'Split model URL without model_parts' }
+        return @([pscustomobject]@{ Url = $Url; Size = $Size })
+    }
+    $suffix = '-00001-of-{0:d5}.gguf' -f $list.Count
+    if ($list.Count -lt 2 -or -not $Url.EndsWith($suffix, [StringComparison]::Ordinal) -or [regex]::Matches($Url, '-00001-of-').Count -ne 1) {
+        throw 'model_parts does not match the part count in the URL'
+    }
+    if (@($list | Where-Object { $_.sha256 -cnotmatch '^[a-f0-9]{64}$' -or [long]$_.size_bytes -le 0 }).Count) { throw 'Invalid model part' }
+    if ([long]($list | Measure-Object -Property size_bytes -Sum).Sum -ne $Size) { throw 'Model part sizes do not add up to the total' }
+    $text = -join ($list | ForEach-Object { $_.sha256 + "`n" })
+    $id = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::ASCII.GetBytes($text)))
+    if ($id -ine $Sha256) { throw 'Model identity does not match the ordered part checksums' }
+    $n = 0
+    return @($list | ForEach-Object { $n++; [pscustomobject]@{ Url = $Url.Replace('-00001-of-', ('-{0:d5}-of-' -f $n)); Size = [long]$_.size_bytes } })
+}
 function Get-ProfileVerdict($Attached, $Inline) {
     $arns = @($Attached | ForEach-Object { $_.PolicyArn })
     if ($arns.Count -eq 1 -and $arns[0] -eq 'arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore' -and @($Inline | Where-Object { $_ }).Count -eq 0) {
@@ -99,6 +120,7 @@ function Get-VolumeVerdict($Volume, [string]$Az) {
 function Test-Check([string]$Name,[scriptblock]$Test) {
     try { & $Test } catch { Add-Check $Name UNKNOWN 'Check could not be completed; inspect permissions and connectivity privately.' }
 }
+$downloads = @(Get-ModelDownloads $ModelUrl $ModelSha256 $ModelSizeBytes $ModelParts)
 foreach ($tool in @('aws','terraform','session-manager-plugin')) {
     if (Get-Command $tool -ErrorAction SilentlyContinue) { Add-Check "tool:$tool" PASS 'Available' }
     else { Add-Check "tool:$tool" FAIL 'Required local tool not found' }
@@ -247,11 +269,18 @@ if (Get-Command docker -ErrorAction SilentlyContinue) {
     }
 } else { Add-Check container UNKNOWN 'Docker unavailable locally; verify container digest separately' }
 Test-Check model {
-    $r = Invoke-WebRequest -Method Head -Uri $ModelUrl -TimeoutSec 30 -MaximumRedirection 5
-    $length = [long]($r.Headers['Content-Length'] | Select-Object -First 1)
-    if ($length -le 0) { Add-Check model UNKNOWN 'Model length unavailable' }
-    elseif ($length -ne $ModelSizeBytes) { Add-Check model FAIL 'Reported model length differs from trusted manifest' }
-    else { Add-Check model PASS 'Pinned URL reachable and exact reported size matches; checksum verified during bootstrap' }
+    $status = 'PASS'
+    foreach ($file in $downloads) {
+        $r = Invoke-WebRequest -Method Head -Uri $file.Url -TimeoutSec 30 -MaximumRedirection 5
+        $length = [long]($r.Headers['Content-Length'] | Select-Object -First 1)
+        if ($length -gt 0 -and $length -ne $file.Size) { $status = 'FAIL'; break }
+        if ($length -le 0) { $status = 'UNKNOWN' }
+    }
+    switch ($status) {
+        'FAIL'    { Add-Check model FAIL 'Reported model length differs from trusted manifest' }
+        'UNKNOWN' { Add-Check model UNKNOWN 'Model length unavailable' }
+        'PASS'    { Add-Check model PASS "$($downloads.Count) pinned file(s) reachable and exact reported sizes match; checksums verified during bootstrap" }
+    }
 }
 if ($ModelSizeBytes + 4GB -gt $ModelsDiskGiB * 1GB) { Add-Check disk FAIL 'Model plus reserve exceeds nominal EBS capacity' }
 else { Add-Check disk PASS 'Nominal disk size sufficient; actual free space checked in guest' }

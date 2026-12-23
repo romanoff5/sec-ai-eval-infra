@@ -300,6 +300,7 @@ function Invoke-Preflight($c, [string]$ModelFile) {
         SubnetId = $infra['subnet_id']; InstanceProfile = $infra['ssm_instance_profile']; AmiId = $c.amiId
         AuthorizedAz = (Get-AuthorizedAz $infra)
         ModelUrl = $m.model_url; ModelSha256 = $m.model_sha256; Image = $m.llama_image
+        ModelParts = @($m.model_parts | Where-Object { $_ })
         ModelSizeBytes = [long]$m.model_size_bytes; MinHostRamMib = [int]$m.min_host_ram_mib; MinGpuVramMib = [int]$m.min_gpu_vram_mib
         InstanceType = (Get-Setting $infra $m 'instance_type' 'g7.4xlarge')
         ModelsDiskGiB = [int](Get-Setting $infra $m 'models_disk_gib' 200)

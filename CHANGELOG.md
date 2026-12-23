@@ -6,6 +6,7 @@
 - Fixed: `start` without local state refuses to create a second deployment when project-tagged instances or volumes exist (`-AllowSecondDeployment` for a reviewed separate one). Added read-only `llm.ps1 orphans`.
 - Fixed: `status.ps1` checks the configured authorized AZ instead of a fixed eu-north-1a.
 - Security: llama-server runs with `--cors-origins localhost --no-ui --no-slots`, so web pages cannot read the unauthenticated API through the tunnel. Requires an image that supports these flags (documented at b12855); changes user data; not yet run live.
+- Added: split GGUF models (manifest schema 2, `model_parts`): identity over the ordered part checksums, per-part verification, space check for the whole model before any download, resume of missing parts only, one repository subfolder. Optional `lazy_bytes` sizing needs `--allow-lazy`. Single-file profiles and caches are unchanged; user data changes. Not run live.
 - Changed: `ci-local.ps1` runs the Python suite on 3.13 and 3.14 in parallel when installed and records the versions in the evidence file.
 - Added: F1, cost per confirmed detection and cost per million output tokens in evaluation reports.
 

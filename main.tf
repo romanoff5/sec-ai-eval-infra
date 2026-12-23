@@ -55,17 +55,27 @@ resource "aws_ebs_volume" "models" {
 }
 locals {
   model_api_alias = "local-${lower(var.model_sha256)}-c${var.context_size}"
+  # llama.cpp opens part 1 and derives its siblings from the name, so cached parts share the
+  # model identity as prefix: <id>-00001-of-0000N.gguf. A single file stays <sha256>.gguf.
+  model_part_count = length(var.model_parts)
+  model_cache_file = local.model_part_count == 0 ? "${lower(var.model_sha256)}.gguf" : format("%s-00001-of-%05d.gguf", lower(var.model_sha256), local.model_part_count)
+  # One line per file: sha256 size cache-name url
+  model_downloads = join("\n", tolist(local.model_part_count == 0 ? [
+    "${lower(var.model_sha256)} ${var.model_size_bytes} ${local.model_cache_file} ${var.model_url}"
+    ] : [for i, p in var.model_parts : join(" ", [
+      p.sha256, p.size_bytes,
+      replace(local.model_cache_file, "-00001-of-", format("-%05d-of-", i + 1)),
+      replace(var.model_url, "-00001-of-", format("-%05d-of-", i + 1)),
+  ])]))
   # Normalize line endings: a CRLF checkout would otherwise produce a "#!/bin/bash<CR>" shebang
   # that never runs, leaving the instance without its deadline, idle and Spot handlers.
   bootstrap = replace(templatefile("${path.module}/bootstrap.sh.tftpl", {
     volume_id            = aws_ebs_volume.models.id
-    model_url            = var.model_url
-    model_filename       = "${lower(var.model_sha256)}.gguf"
+    model_downloads      = local.model_downloads
+    model_filename       = local.model_cache_file
     model_alias          = local.model_api_alias
-    model_size_bytes     = var.model_size_bytes
     min_host_ram_mib     = var.min_host_ram_mib
     min_gpu_vram_mib     = var.min_gpu_vram_mib
-    model_sha256         = lower(var.model_sha256)
     image                = var.llama_image
     context_size         = var.context_size
     reasoning            = var.reasoning
@@ -144,6 +154,16 @@ resource "aws_instance" "llm" {
       error_message = "Compute requires reviewed model sizing and sufficient EBS capacity (including 4 GiB reserve)."
     }
     precondition {
+      # The part count in the URL, the total size and the ordered checksums must all agree.
+      condition = local.model_part_count == 0 ? !can(regex("-[0-9]{5}-of-[0-9]{5}[.]gguf$", var.model_url)) : (
+        endswith(var.model_url, format("-00001-of-%05d.gguf", local.model_part_count)) &&
+        length(regexall("-00001-of-", var.model_url)) == 1 &&
+        sum(concat([0], var.model_parts[*].size_bytes)) == var.model_size_bytes &&
+        sha256(join("", [for p in var.model_parts : "${p.sha256}\n"])) == lower(var.model_sha256)
+      )
+      error_message = "A split model needs every part in model_parts, matching the URL part count, total size and model_sha256."
+    }
+    precondition {
       condition     = !strcontains(local.bootstrap, "\r")
       error_message = "Rendered EC2 user data must use LF line endings only."
     }
@@ -194,7 +214,7 @@ output "model_id" {
   value = var.compute_enabled ? var.model_id : null
 }
 output "model_cache_filename" {
-  value = var.compute_enabled ? "${lower(var.model_sha256)}.gguf" : null
+  value = var.compute_enabled ? local.model_cache_file : null
 }
 output "model_source_filename" {
   value = var.compute_enabled ? var.model_filename : null

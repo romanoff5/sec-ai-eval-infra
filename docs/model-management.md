@@ -1,9 +1,9 @@
 # v0.4 model management
 
 ## Scope and trust boundary
-The public catalog (models/registry.json) lists planning candidates and runtime profiles; none is a verified artifact or a recommendation to deploy. Use any single-file GGUF from an approved Hugging Face repository with a compatible pinned official llama.cpp CUDA image. The operator must independently verify repository revision, artifact SHA256, exact bytes, license, model limits, architecture metadata and image support. The local CLI validates syntax and consistency, not authenticity. No downloads, AWS calls, credentials or automatic deploys from the CLI.
+The public catalog (models/registry.json) lists planning candidates and runtime profiles; none is a verified artifact or a recommendation to deploy. Use any GGUF, in one file or split into parts, from an approved Hugging Face repository with a compatible pinned official llama.cpp CUDA image. The operator must independently verify repository revision, artifact SHA256, exact bytes, license, model limits, architecture metadata and image support. The local CLI validates syntax and consistency, not authenticity. No downloads, AWS calls, credentials or automatic deploys from the CLI.
 
-Current scope: one NVIDIA GPU, x86_64, single-file GGUF, one inference slot, q8_0 K/V cache. Multi-GPU tensor splitting, split GGUF, vLLM and other engines are deferred. The example manifest intentionally contains invalid placeholders. Do not treat Qwen candidate names as verified file listings.
+Current scope: one NVIDIA GPU, x86_64, GGUF in one file or 2-16 parts, one inference slot, q8_0 K/V cache. Multi-GPU tensor splitting, vLLM and other engines are deferred. The example manifest intentionally contains invalid placeholders. Do not treat Qwen candidate names as verified file listings.
 
 ## Profiles
 - quality-16k: Q8_0, 16384 tokens
@@ -47,6 +47,18 @@ python model_manager.py export --manifest private/model.manifest.json --profile 
 ~~~
 
 FULL_GPU_ESTIMATE selects gpu_layers=all. HYBRID_REVIEW selects gpu_layers=auto only after explicit --allow-hybrid during export. REJECT never exports. A hybrid estimate does not establish a viable layer placement or performance. The output cannot overwrite an existing file, cannot be an auto-loaded tfvars file and never sets compute_enabled or account fields. Use a fresh output filename for a different profile.
+
+## Split models (manifest schema 2)
+Large models are often published as several files named `<name>-0000N-of-0000M.gguf`. Copy models/manifest.split.example.json and list every part in order, each with its own SHA256 and exact size. Schema 1 manifests and existing single-file profiles are unchanged.
+
+- **Identity.** `model_sha256` is the SHA256 over the ordered part checksums (each in lowercase, followed by a newline). Python, Terraform and preflight each compute it, so a missing, reordered or changed part is rejected before anything is paid for.
+- **Cache.** Parts are stored as `/models/<identity>-0000N-of-0000M.gguf`, because llama.cpp finds the other parts from the name of the first. The guest checks cached parts and total free space before it downloads anything, fetches only missing parts and resumes partial ones.
+- **Location.** `subdir` holds one repository folder, if the files are in one.
+- **Part count.** The part list travels in EC2 user data, which is limited to 16 KiB. With long file names about 4 parts fit; Terraform rejects a larger configuration at plan time.
+
+`lazy_bytes` is optional. Some models carry a large lookup table that recent llama.cpp builds read from disk on demand (`--lazy-mode auto`, for tensors over 4 GiB), so it need not fit on the GPU. Set it to the size of that table, rounded down. The estimate then reports `LAZY_TABLE_REVIEW`, and export requires `--allow-lazy`. Use it only when the pinned image supports that mode: b12855 predates Qwen4-35B-A3B support, and the mode was confirmed only in the b13645 documentation. If the table is loaded onto the GPU after all, the model will probably not fit.
+
+Example, sizing only: unsloth's Qwen4-35B-A3B UD-Q4_K_M (2 parts, 32.8 GiB) at 131072 tokens is HYBRID_REVIEW on a 32 GiB card without `lazy_bytes`, and LAZY_TABLE_REVIEW at about 26.2 GiB of VRAM with it. This assumes 10,880 KV bytes per token and 512 MiB of fixed state, and leaves out the sparse-attention index cache. It has not been run.
 
 ## Sizing method
 Weights use exact GGUF bytes. For dense GQA, q8_0 stores 34 bytes per 32 values; approximate K/V allocation = context * layers * KV heads * (ceil(K head dimension/32) + ceil(V head dimension/32)) * 34. Manual metadata instead gives context * bytes_per_token + fixed_bytes. Estimate runtime overhead as max(2 GiB, 10% of weights+KV). Full-GPU estimate adds weights, KV and overhead. Host RAM depends on placement: for FULL_GPU_ESTIMATE (host_ram_policy full-offload-mmap) it is max(8 GiB, overhead) + weights/4, because llama.cpp maps the GGUF (the bootstrap never passes --no-mmap or --mlock), weights stream through reclaimable page cache into VRAM and the KV cache lives on the GPU; for HYBRID_REVIEW (conservative-resident) it remains weights + KV + max(8 GiB, overhead) because CPU-resident layers stay in host memory. The full-offload rule was relaxed on 2026-11-30 at the operator's request to allow 27B Q8_0 on 32 GiB-RAM L40S instances; confirm peak RSS and MemAvailable during model load on the first live launch. Hybrid GPU floor is 4 GiB, not a proof of fit. Disk minimum = model bytes + 4 GiB reserve; actual space for existing artifacts/partials is checked at boot. CUDA buffers, tensor alignment, runtime allocation and available device memory vary; measure with the pinned runtime.

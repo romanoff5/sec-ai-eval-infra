@@ -95,7 +95,7 @@ variable "model_url" {
   type    = string
   default = ""
   validation {
-    condition     = var.model_url == "" || (length(var.model_url) <= 512 && can(regex("^https://huggingface\\.co/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/resolve/[a-fA-F0-9]{40}/[A-Za-z0-9._-]+[.]gguf$", var.model_url)) && length(regexall("(^|/)[.]{1,2}(/|$)", var.model_url)) == 0)
+    condition     = var.model_url == "" || (length(var.model_url) <= 512 && can(regex("^https://huggingface\\.co/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/resolve/[a-fA-F0-9]{40}/([A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+[.]gguf$", var.model_url)) && length(regexall("(^|/)[.]{1,2}(/|$)", var.model_url)) == 0)
     error_message = "Use a Hugging Face GGUF URL pinned to a full 40-character commit SHA."
   }
 }
@@ -110,7 +110,7 @@ variable "model_filename" {
 variable "model_sha256" {
   type        = string
   default     = ""
-  description = "Expected SHA256 from trusted model metadata; mandatory for compute."
+  description = "Expected SHA256 from trusted model metadata; mandatory for compute. For a split model, the SHA256 over the ordered part checksums (model_manager.py computes it)."
   validation {
     condition     = var.model_sha256 == "" || can(regex("^[a-fA-F0-9]{64}$", var.model_sha256))
     error_message = "Use an empty string or 64 hex characters."
@@ -192,6 +192,19 @@ variable "model_size_bytes" {
   validation {
     condition     = var.model_size_bytes >= 0 && var.model_size_bytes <= 1099511627776 && floor(var.model_size_bytes) == var.model_size_bytes
     error_message = "Specify a nonnegative integer file size in bytes."
+  }
+}
+variable "model_parts" {
+  type        = list(object({ sha256 = string, size_bytes = number }))
+  default     = []
+  description = "Every part of a split GGUF, in order. Empty for a single file. model_url is then the URL of part 1."
+  validation {
+    condition     = length(var.model_parts) == 0 || (length(var.model_parts) >= 2 && length(var.model_parts) <= 16)
+    error_message = "List 2 to 16 parts, or none for a single-file model."
+  }
+  validation {
+    condition     = alltrue([for p in var.model_parts : can(regex("^[a-f0-9]{64}$", p.sha256)) && p.size_bytes > 0 && floor(p.size_bytes) == p.size_bytes])
+    error_message = "Each part needs a lowercase SHA256 and a positive integer size."
   }
 }
 variable "min_host_ram_mib" {

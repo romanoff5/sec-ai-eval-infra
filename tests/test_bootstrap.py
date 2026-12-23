@@ -31,11 +31,10 @@ VALUES = {
     "volume_id": "vol-0123456789abcdef0",
     "model_filename": "a" * 64 + ".gguf",
     "model_alias": "local-" + "a" * 64 + "-c32768",
-    "model_size_bytes": "29120000000",
     "min_host_ram_mib": "40960",
     "min_gpu_vram_mib": "4096",
-    "model_url": "https://huggingface.co/example/mock/resolve/" + "a" * 40 + "/model.gguf",
-    "model_sha256": "a" * 64,
+    "model_downloads": " ".join(("a" * 64, "29120000000", "a" * 64 + ".gguf",
+                                 "https://huggingface.co/example/mock/resolve/" + "a" * 40 + "/model.gguf")),
     "image": "ghcr.io/ggml-org/llama.cpp@sha256:" + "a" * 64,
     "context_size": "32768",
     "gpu_layers": "auto",
@@ -116,7 +115,7 @@ class BootstrapTests(unittest.TestCase):
         self.assertIn("--log-opt max-size=10m", rendered)
         # The API has no key: do not let arbitrary web pages reach it through the tunnel.
         self.assertIn("--cors-origins localhost --no-ui --no-slots", rendered)
-        self.assertIn("partial_size >= expected_size", rendered)
+        self.assertIn("partial_size >= size", rendered)
 
 
 if __name__ == "__main__":
