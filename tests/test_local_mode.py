@@ -471,11 +471,53 @@ class OperatorTests(unittest.TestCase):
             calls = []
             record = lambda name: lambda *_: calls.append(name)
             with patch.object(llm_local, "is_running", return_value=running), patch.object(llm_local, "start", record("start")), \
+                    patch.object(llm_local, "start_search") as search, \
                     patch.object(llm_local, "wait", record("wait")), patch.object(llm_local, "vscode", record("vscode")):
                 self.assertEqual(self.run_cli("vscode", "--folder", str(self.home))[0], 0)
                 self.assertEqual(calls, expected)
+                search.assert_called_once()
                 self.assertIn("Folder not found", self.run_cli("vscode", "--folder", str(self.home / "absent"))[2])
                 self.assertEqual(calls, expected)
+
+    def test_search_container_is_started_when_needed(self):
+        cfg = self.cfg
+        cfg.search_url, cfg.search_container = "http://127.0.0.1:8888", "search-1"
+
+        def run(answers, results=()):
+            output = io.StringIO()
+            with patch.object(llm_local, "search_answers", side_effect=answers), patch.object(llm_local, "docker", side_effect=results) as docker, \
+                    patch.object(llm_local.time, "sleep"), contextlib.redirect_stdout(output):
+                llm_local.start_search(cfg)
+            return [call.args for call in docker.call_args_list], output.getvalue()
+
+        class Page(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Page) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            cfg.search_url = f"http://127.0.0.1:{server.server_port}"
+            self.assertTrue(llm_local.search_answers(cfg))
+            server.shutdown()
+        self.assertFalse(llm_local.search_answers(cfg))  # Port closed.
+        ok = (True, "")
+        self.assertEqual(run([True]), ([], ""))  # Already running: leave Docker alone.
+        calls, output = run([False, False, True], [ok, ok])
+        self.assertEqual(calls, [("version",), ("start", "search-1")])
+        self.assertIn("Search started.", output)
+        self.assertEqual(run([False, True], [(False, "no engine"), ok, ok])[0], [("version",), ("desktop", "start"), ("start", "search-1")])
+        self.assertIn("WARNING: Web search is not available: No such container", run([False], [ok, (False, "No such container")])[1])
+        self.assertIn("WARNING", run([False], [subprocess.TimeoutExpired("docker", 60)])[1])
+        cfg.search_container = ""
+        self.assertIn("no searchContainer", run([False])[1])
+        cfg.search_url = ""
+        self.assertEqual(run([]), ([], ""))
+        self.config.write_text(json.dumps({"homeDir": str(self.home), "searchContainer": "--privileged"}), encoding="utf-8")
+        self.assertIn("searchContainer", self.run_cli("status")[2])
 
     def test_desktop_shortcut(self):
         with patch.object(llm_local, "open_vscode") as opened, patch.object(llm_local, "desktop", side_effect=lambda work, home: work() and None or 0):

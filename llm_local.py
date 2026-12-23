@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
@@ -61,6 +62,8 @@ class Config:
         self.state, self.output = self.home / "runtime-state.json", self.home / "server-output.txt"
         self.default_model = data.get("defaultModel") or ""
         self.search_url = data.get("searchUrl") or ""
+        self.search_container = data.get("searchContainer") or ""
+        require(re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9_.-]*)?", self.search_container), "searchContainer must be a Docker container name")
         self.server_args = [str(a) for a in data.get("extraServerArgs") or [] if a not in ("", None)]
         self.claude_exe = data.get("localClaudeExe") or ""
         self.evidence = data.get("routingEvidenceRef") or ""
@@ -344,12 +347,52 @@ def vscode(cfg, folder):
     print(f"Opening VS Code on {folder.resolve() if folder else 'the last project'} with the local model. Use the Claude Code panel there.")
 
 
+def search_answers(cfg):
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(cfg.search_url, timeout=4) as response:
+            return response.status == 200
+    except (OSError, ValueError):
+        return False
+
+
+def docker(*arguments, timeout=60):
+    program = shutil.which("docker")
+    require(program, "Docker is not installed")
+    result = subprocess.run([program, *arguments], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                            errors="replace", timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return result.returncode == 0, (result.stderr.strip().splitlines() or [""])[-1]
+
+
+def start_search(cfg):
+    """Start the configured search container if search does not answer. The model works without it, so only warn."""
+    if not cfg.search_url or search_answers(cfg):
+        return
+    try:
+        require(cfg.search_container, "no searchContainer in the config")
+        if not docker("version")[0]:
+            print("Starting Docker for the search...")
+            ok, error = docker("desktop", "start", timeout=240)
+            require(ok, f"Docker did not start. {error}")
+        ok, error = docker("start", cfg.search_container)
+        require(ok, error or "the container did not start")
+        deadline = time.monotonic() + 60
+        while not search_answers(cfg):
+            require(time.monotonic() < deadline, f"no answer from {cfg.search_url}")
+            time.sleep(1)
+        print("Search started.")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"WARNING: Web search is not available: {exc}")
+
+
 def open_vscode(cfg, model, folder):
     require(folder is None or folder.is_dir(), f"Folder not found: {folder}")
+    search = threading.Thread(target=start_search, args=(cfg,), daemon=True)  # While the model loads.
+    search.start()
     if not is_running(cfg):
         start(cfg, load_profile(cfg, model), False)
     wait(cfg)
     vscode(cfg, folder)
+    search.join()
 
 
 class Progress:
@@ -405,6 +448,9 @@ def desktop(work, home):
             if errors:
                 failed = [line for line in progress.lines if " FAIL " in line]
                 tkinter.messagebox.showerror("Local model", "\n".join([errors[0], *failed]), parent=root)
+            for line in progress.lines:
+                if line.startswith("WARNING: "):
+                    tkinter.messagebox.showwarning("Local model", line.removeprefix("WARNING: "), parent=root)
             root.destroy()
 
     worker.start()

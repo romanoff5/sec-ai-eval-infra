@@ -3,6 +3,7 @@
   "defaultModel": "qwen4-35b-a3b-q4km-128k",
   "localPort": 8081,
   "searchUrl": "http://127.0.0.1:8888",
+  "searchContainer": "",
   "extraServerArgs": ["--cpu-moe", "--threads", "8", "--batch-size", "2048", "--ubatch-size", "2048"],
   "localClaudeExe": "",
   "routingEvidenceRef": ""
