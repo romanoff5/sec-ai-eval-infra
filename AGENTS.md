@@ -33,7 +33,7 @@ Do not turn every operational session into a benchmark. Keep the optional resear
 - preflight.ps1, watch-spot-quota.ps1, status.ps1, connect.ps1, wait-ready.ps1: operator lifecycle.
 - model_manager.py, models/: model manifests, profiles, resource sizing and private variable export.
 - claude-local.ps1, local_api.py, api_contract.py, compatibility_check.py: local client and API checks.
-- llm-local.ps1, runtime-identity.ps1, model_store.py, web_tools.py, models/local-runtime.json: workstation mode; the model runs on the operator's PC without AWS.
+- llm-local.ps1, runtime-identity.ps1, model_store.py, chat_template.py, web_tools.py, models/local-runtime.json: workstation mode; the model runs on the operator's PC without AWS.
 - evaluate.py, evaluation/, results.py: optional synthetic evaluation and offline reporting.
 - ci-local.ps1, tests/, release_gate.py: isolated local CI and release evidence.
 - docs/: deployment, reliability, model-management, compatibility, threat model and release acceptance runbooks.

@@ -6,6 +6,7 @@ import io
 import json
 import pathlib
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ import unittest
 import zipfile
 from unittest.mock import patch
 
+import chat_template
 import model_store
 import web_tools
 from api_contract import identity
@@ -212,6 +214,60 @@ class WebToolTests(unittest.TestCase):
         self.assertTrue(web_tools.call("", "search", {"query": "q"})["isError"])  # No search service configured.
 
 
+class ChatTemplateTests(unittest.TestCase):
+    TEMPLATE = ("{%- if x -%}\n" + chat_template.CONTENT_RULE + " ~ item) -}}\n            {%- endif -%}\n{%- endif -%}\n"
+                "{{- " + chat_template.EFFORT_RULE + " with') -}}\n")
+
+    @staticmethod
+    def gguf(template, version=3):
+        text = lambda value: struct.pack("<Q", len(value.encode())) + value.encode()
+        pairs = [text("general.architecture") + struct.pack("<I", 8) + text("qwen"),
+                 text("a.count") + struct.pack("<II", 4, 7), text("a.flag") + struct.pack("<I?", 7, True),
+                 text("tokenizer.tokens") + struct.pack("<IIQ", 9, 8, 2) + text("a") + text("bc"),
+                 text("tokenizer.types") + struct.pack("<IIQ", 9, 5, 3) + struct.pack("<3i", 1, 2, 3)]
+        if template is not None:
+            pairs.append(text(chat_template.KEY) + struct.pack("<I", 8) + text(template))
+        return b"GGUF" + struct.pack("<IQQ", version, 0, len(pairs)) + b"".join(pairs)
+
+    def run_main(self, data):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            sha = hashlib.sha256(data).hexdigest()
+            (root / f"{sha}.gguf").write_bytes(data)
+            (root / "p.json").write_text(json.dumps({"model_sha256": sha, "model_size_bytes": len(data),
+                "model_url": "https://huggingface.co/x/y/resolve/" + "a" * 40 + "/m.gguf"}), encoding="utf-8")
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = chat_template.main(["--profile", str(root / "p.json"), "--cache", tmp, "--out", str(root / "t.jinja")])
+            written = (root / "t.jinja").read_bytes().decode() if (root / "t.jinja").exists() else None
+        return code, out.getvalue(), written
+
+    def test_known_rules_are_adjusted(self):
+        code, out, written = self.run_main(self.gguf(self.TEMPLATE))
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(out)["template"].endswith("t.jinja"))
+        self.assertTrue(written.startswith(chat_template.EFFORT_FIX))
+        self.assertLess(written.index("'tool_reference'"), written.index("Unexpected content part type"))
+        # Nothing else changed.
+        self.assertEqual(written.replace(chat_template.EFFORT_FIX, "").replace(chat_template.CONTENT_FIX, ""), self.TEMPLATE)
+        self.assertIsNone(chat_template.adjust("{{ messages }}"))
+
+    def test_other_models_keep_their_template(self):
+        for template in ("{{ messages }}", None):
+            code, out, written = self.run_main(self.gguf(template))
+            self.assertEqual((code, json.loads(out)["template"], written), (0, None, None))
+
+    def test_damaged_header_stops_the_start(self):
+        good = self.gguf(self.TEMPLATE)
+        for bad in (good[:200], self.gguf("x", version=99), b"NOPE" + good[4:]):
+            code, _, written = self.run_main(bad)
+            self.assertEqual((code, written), (1, None))
+        text = (ROOT / "llm-local.ps1").read_text(encoding="utf-8")
+        start = text[text.index("function Invoke-Start("):text.index("function Invoke-Stop(")]
+        self.assertLess(start.index("$Store verify"), start.index("chat_template.py"))
+        self.assertLess(start.index("Could not read the chat template"), start.index("Start-Process -FilePath"))
+
+
 class OperatorTests(unittest.TestCase):
     def test_no_aws_or_terraform_path(self):
         code = "\n".join(line for line in (ROOT / "llm-local.ps1").read_text(encoding="utf-8").splitlines()
@@ -269,6 +325,22 @@ try { Assert-LocalServer $id } catch { 'STOPPED' }
         self.assertIn("--host 127.0.0.1 --port 8081", lines[2])
         self.assertTrue(lines[2].endswith("--jinja --reasoning off --offline --threads 8"))
         self.assertEqual(lines[3:], ["workstation 8081 2026-12-23T10:00:00.1234567Z", "OWNED", "Port 8081 is used by another program", "STOPPED"])
+
+    @unittest.skipUnless(shutil.which("pwsh"), "PowerShell 7 required")
+    def test_desktop_config(self):
+        script = "\n".join([function("llm-local.ps1", "Get-DesktopConfig"),
+            f"$p = [pscustomobject]@{{ model_sha256 = '{SHA}'; context_size = 196608 }}",
+            "foreach ($url in 'http://127.0.0.1:8888', '') {",
+            "Get-DesktopConfig $p 'm-192k' 8081 'C:\\py.exe' 'C:\\w.py' $url | ConvertTo-Json -Depth 6 -Compress }"])
+        out = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr.decode(errors="replace"))
+        first, second = map(json.loads, out.stdout.decode().splitlines())
+        self.assertEqual(first["inferenceGatewayBaseUrl"], "http://127.0.0.1:8081")
+        # The name must be the alias that `start` gives the server.
+        self.assertEqual([m["name"] for m in first["inferenceModels"]], [f"workstation-{SHA}-c196608"])
+        self.assertEqual(first["managedMcpServers"][0]["args"][1:], ["--search-url", "http://127.0.0.1:8888"])
+        self.assertEqual(len(second["managedMcpServers"][0]["args"]), 1)
+        self.assertIs(first["toolSearchEnabled"], False)
 
     def test_server_flags_match_the_aws_deployment(self):
         unit = (ROOT / "bootstrap.sh.tftpl").read_text(encoding="utf-8")

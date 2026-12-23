@@ -4,7 +4,7 @@
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('help','models','check','fetch','start','status','wait','verify','claude','routing-check','logs','stop')]
+    [ValidateSet('help','models','check','fetch','start','status','wait','verify','claude','routing-check','logs','stop','desktop-config')]
     [string]$Command = 'help',
     # Private configuration (never in Git). See docs/local-mode.md.
     [string]$Config = (Join-Path $HOME '.sec-ai-eval/local.config.json'),
@@ -37,6 +37,7 @@ Usage: llm-local.ps1 <command> [-Model NAME] [-Config PATH]
   wait      Wait until the model is loaded and its identity matches
   claude    Start Claude Code on the local model, with web search and fetch [-- claude args]
             -Isolated: no web tools; needs the firewall rule and routing evidence
+  desktop-config   Write a file that Claude Desktop can import to use this server
   verify    Full synthetic API suite, without Claude Code
   status, logs, stop, models
   routing-check [-EnforceOutboundBlock]   Routing evidence for claude -Isolated
@@ -138,8 +139,13 @@ function Invoke-Start($c, $m, [string]$ProfilePath) {
     Write-Host 'Verifying model checksums (reads every file)...'
     python $Store verify --profile $ProfilePath --cache $c.Cache | Out-Host
     if ($LASTEXITCODE -ne 0) { Fail 'Model verification failed; nothing started' }
+    # Claude clients send settings that some model templates reject; see chat_template.py.
+    $template = python (Join-Path $Root 'chat_template.py') --profile $ProfilePath --cache $c.Cache --out (Join-Path $c.Home 'chat-template.jinja') | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { Fail 'Could not read the chat template from the model; nothing started' }
+    $templateArgs = if ($template.template) { @('--chat-template-file', [string]$template.template) } else { @() }
     $alias = 'workstation-{0}-c{1}' -f $m.model_sha256, $m.context_size
-    $serverArgs = @(Get-LocalServerArgs $m (Join-Path $c.Cache $check.Facts.FirstFile) $c.Port $alias $c.ServerArgs) + @('--log-file', $c.Output, '--log-colors', 'off')
+    # extraServerArgs come last, so a --chat-template-file set there wins.
+    $serverArgs = @(Get-LocalServerArgs $m (Join-Path $c.Cache $check.Facts.FirstFile) $c.Port $alias ($templateArgs + $c.ServerArgs)) + @('--log-file', $c.Output, '--log-colors', 'off')
     if (Test-Path -LiteralPath $c.Output -PathType Leaf) { Clear-Content -LiteralPath $c.Output }
     # Start-Process joins arguments with spaces, so quote any that contain one.
     $quoted = $serverArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }
@@ -166,14 +172,29 @@ function Get-WebToolArgs($c) {
     $server = @((Join-Path $Root 'web_tools.py'))
     if ($c.SearchUrl) { $server += @('--search-url', $c.SearchUrl) }
     $file = Join-Path $c.Home 'web-tools.mcp.json'
-    @{ mcpServers = @{ web = @{ type = 'stdio'; command = (Get-Command python -CommandType Application | Select-Object -First 1).Source; args = $server } } } |
+    @{ mcpServers = @{ web = @{ type = 'stdio'; command = (Get-PythonPath); args = $server } } } |
         ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $file -Encoding utf8
     return @('--allowedTools', 'mcp__web__search,mcp__web__fetch', '--mcp-config', $file, '--strict-mcp-config')
 }
 
+function Get-PythonPath { (Get-Command python -CommandType Application | Select-Object -First 1).Source }
+
+# Settings for Claude Desktop's third-party inference mode. The app only offers models it recognises
+# as Claude, so this one is listed by name. The server has no key; the app needs one to be filled in.
+function Get-DesktopConfig($Profile, [string]$Name, [int]$Port, [string]$Python, [string]$WebTools, [string]$SearchUrl) {
+    $tools = @($WebTools) + $(if ($SearchUrl) { @('--search-url', $SearchUrl) } else { @() })
+    return [ordered]@{
+        inferenceProvider = 'gateway'; inferenceCredentialKind = 'static'
+        inferenceGatewayBaseUrl = "http://127.0.0.1:$Port"; inferenceGatewayApiKey = 'local'; inferenceGatewayAuthScheme = 'x-api-key'
+        inferenceModels = @([ordered]@{ name = ('workstation-{0}-c{1}' -f $Profile.model_sha256, $Profile.context_size); labelOverride = "Local $Name" })
+        modelDiscoveryEnabled = $false; toolSearchEnabled = $false
+        managedMcpServers = @([ordered]@{ name = 'web'; transport = 'stdio'; command = $Python; args = $tools })
+    }
+}
+
 if ($Command -eq 'help') { Show-Help; exit 0 }
 $cfg = Get-LocalConfig
-if ($Command -in 'check','fetch','start') {
+if ($Command -in 'check','fetch','start','desktop-config') {
     $profilePath = Get-ProfilePath $cfg
     $spec = Get-Content -LiteralPath $profilePath -Raw | ConvertFrom-Json
 }
@@ -192,6 +213,14 @@ switch ($Command) {
     'status' {
         try { $id = Get-RuntimeIdentity $Root $cfg.State; Assert-LocalServer $id } catch { Write-Host "status: STOPPED ($($_.Exception.Message))"; exit 1 }
         Write-Host "status: RUNNING  $($id.Alias)  127.0.0.1:$($id.Port)"
+    }
+    'desktop-config' {
+        $file = Join-Path $cfg.Home 'claude-desktop.json'
+        $name = [IO.Path]::GetFileName($profilePath) -replace '\.tfvars\.json$',''
+        Get-DesktopConfig $spec $name $cfg.Port (Get-PythonPath) (Join-Path $Root 'web_tools.py') $cfg.SearchUrl |
+            ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $file -Encoding utf8
+        Write-Host "Written: $file"
+        Write-Host 'Import it in Claude Desktop: see "Claude Desktop" in docs/local-mode.md. Start the server first.'
     }
     'wait'   { & (Join-Path $Root 'wait-ready.ps1') -LocalState $cfg.State; exit $LASTEXITCODE }
     'verify' { & $launcher -VerifyOnly -LocalState $cfg.State -TimeoutSeconds 600 }

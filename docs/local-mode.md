@@ -27,6 +27,22 @@ python model_manager.py export --manifest $HOME\.sec-ai-eval\local\profiles\MODE
 
 Extra Claude Code arguments follow `--`, for example `llm-local.ps1 claude -- --continue`. This works in a PowerShell session, but not with `pwsh -File`. `logs` shows the end of the server output, and `verify` runs the full API compatibility suite.
 
+## Claude Desktop
+
+Claude Desktop can use the local server through its third-party inference mode. In that mode the app uses the local model instead of your Claude account, and keeps its chats and settings in a separate folder (`%LOCALAPPDATA%\Claude-3p`).
+
+1. Start the server (`start`, then `wait`). Claude Desktop does not start it for you.
+2. Run `.\llm-local.ps1 desktop-config`. It writes `claude-desktop.json` to `homeDir`, with the server address, the model name and the web tools.
+3. In Claude Desktop, turn on Help > Troubleshooting > Enable Developer Mode, then open Developer > Configure Third-Party Inference.
+4. In the configuration picker at the top right, choose Import configuration, select the file and click Test connection.
+5. Click Apply Changes, then Relaunch now. This closes every open session in the app.
+
+To go back, choose the normal Anthropic sign-in on the app's sign-in screen. Run `desktop-config` and import again after changing the model, port or this folder's location.
+
+Limits: Anthropic does not support other companies' models in this mode. The app assumes a 200,000-token window for a model it does not know, slightly more than the 196,608 of the 192K profile, and it does not know about smaller profiles at all, so use the 192K profile here. The app's own web search needs a server that provides it; use the `web` tools instead.
+
+`start` also gives the server an adjusted copy of the model's chat template ([chat_template.py](../chat_template.py)). The original Qwen4 template stops with an error on the effort level that Claude clients send. The adjusted copy ignores effort while thinking is off, treats `medium` as `high` and `max` as `xhigh`, and accepts tool-search results. Models without these rules keep their own template.
+
 ## Internet access
 
 A model cannot open connections; its tools do. `claude` starts [web_tools.py](../web_tools.py), which gives the model two tools:
@@ -52,7 +68,7 @@ With thinking on, build b13645 sends stream blocks in an order that Claude Code 
 
 ## Validation
 
-Live on 2026-12-23: all seven API checks passed, and Claude Code 2.1.333 answered a question that needed one `search` and one `fetch` call correctly in about 40 seconds. That run used 131072 tokens. At 196608 tokens with the example options, the API checks passed three times out of three, a Claude Code web task succeeded, and a fact hidden in a 154,000-token prompt was recalled correctly. Long sessions, compaction and `-Isolated` have not been tested.
+Live on 2026-12-23: all seven API checks passed, and Claude Code 2.1.333 answered a question that needed one `search` and one `fetch` call correctly in about 40 seconds. That run used 131072 tokens. At 196608 tokens with the example options, the API checks passed three times out of three, a Claude Code web task succeeded, and a fact hidden in a 154,000-token prompt was recalled correctly. With the adjusted template, 25 of 25 request variations passed (effort levels, thinking settings, tool search, system messages between turns; 9 failed before), and Claude Code read a file correctly with effort `high`. Importing the configuration into Claude Desktop itself has not been tested. Long sessions, compaction and `-Isolated` have not been tested.
 
 ## How it differs from AWS mode
 
