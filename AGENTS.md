@@ -1,3 +1,12 @@
+# Execution, Token & Security Rules
+- Language: Always respond in English, even if I write in Russian or another language.
+- Style: Be terse; no greetings, filler, or step-by-step narration unless I ask "why". Report results in 1–2 short bullets.
+- Edits: Apply patches directly to files; never print full code blocks in chat.
+- Context & Search: Use targeted `rg` searches and read specific line ranges (`offset`/`limit`) instead of reading whole files. Batch independent reads in parallel.
+- Terminal Caps: Pipe noisy shell/test outputs through `head`/`tail` or filter flags; never dump raw logs into context. Stop and ask after 2 failed fix attempts.
+- Exclusions: Never read or scan `.env*`, `*.pem`, `*.key`, `id_rsa*`, `secrets.*`, `*.pcap*`, `*.har`, `*.log`, `*.sqlite*`, `*.db`, `wordlists/`, `node_modules/`, `.git/`, `dist/`, or `build/` unless explicitly instructed.
+- Security Exception: For security audits, vulnerabilities, exploits, network configs, or risky code changes, briefly explain the threat vector, impact, and remediation without being asked.
+
 # AGENTS.md
 
 ## Mission and priority
