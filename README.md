@@ -4,7 +4,7 @@ AWS infrastructure for connecting a local coding/security agent to a self-hosted
 
 **Primary workflow:** local Claude Code (agent and authorized tools on the workstation) -> local SSM port-forward -> llama.cpp inference on AWS EC2 Spot. The objective is convenient, reliable, cost-controlled operational use in an approved assessment workspace. Synthetic benchmarks, model comparison and reporting are optional research capabilities, not the primary workflow.
 
-Coding agents maintaining this repository should read [AGENTS.md](AGENTS.md). [CLAUDE.md](CLAUDE.md) imports the shared instructions. Codex can maintain the project; direct Codex inference-provider compatibility is not established by this repository.
+Coding agents maintaining this repository should read [AGENTS.md](AGENTS.md). It is the single source of project instructions for both Codex and Claude Code. Codex can maintain the project; direct Codex inference-provider compatibility is not established by this repository.
 
 ## Quick start (daily use)
 
