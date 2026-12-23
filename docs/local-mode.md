@@ -42,7 +42,7 @@ Web pages can contain text that tries to steer the model. Review what it propose
 
 The GPU takes as much of the model as fits, and the rest runs on the CPU. If free RAM is short, Windows reads model data from disk again and again, which is much slower; `check` warns about that. Close other programs or choose a smaller quantization. `extraServerArgs` passes further llama-server options.
 
-For mixture-of-experts models that do not fit on the GPU, use `--moe-cache-fit`, as in the example config. Measured once on 2026-12-23 with Qwen4-35B-A3B UD-Q4_K_M at 131072 tokens, build b13645, on a PC with an 8 GB laptop GPU and 48 GB of RAM:
+**Do not use `--moe-cache-fit` with build b13645:** with a small GPU cache it gave wrong answers and missed tool calls (live, 2026-12-23). Use the `--cpu-moe` options from the example config instead; with them, 192K context passed the API suite three times and a 154,000-token recall test at about 630 tokens/s. Earlier measurements, kept for comparison: Measured once on 2026-12-23 with Qwen4-35B-A3B UD-Q4_K_M at 131072 tokens, build b13645, on a PC with an 8 GB laptop GPU and 48 GB of RAM:
 
 | Setting | Reading a 4K prompt | Writing |
 |---|---|---|
