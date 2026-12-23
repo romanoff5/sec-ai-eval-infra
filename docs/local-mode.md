@@ -25,7 +25,7 @@ python model_manager.py export --manifest $HOME\.sec-ai-eval\local\profiles\MODE
 .\llm-local.ps1 stop      # frees the memory; model files stay
 ~~~
 
-Extra Claude Code arguments follow `--`, for example `llm-local.ps1 claude -- --continue`. `logs` shows the end of the server output, and `verify` runs the full API compatibility suite.
+Extra Claude Code arguments follow `--`, for example `llm-local.ps1 claude -- --continue`. This works in a PowerShell session, but not with `pwsh -File`. `logs` shows the end of the server output, and `verify` runs the full API compatibility suite.
 
 ## Internet access
 
@@ -40,7 +40,25 @@ Web pages can contain text that tries to steer the model. Review what it propose
 
 ## Speed and memory
 
-The GPU takes as much of the model as fits, and the rest runs on the CPU. If free RAM is short, Windows reads model data from disk again and again, which is much slower; `check` warns about that. Close other programs or choose a smaller quantization. `extraServerArgs` passes further llama-server options, for example `["--threads", "8"]`.
+The GPU takes as much of the model as fits, and the rest runs on the CPU. If free RAM is short, Windows reads model data from disk again and again, which is much slower; `check` warns about that. Close other programs or choose a smaller quantization. `extraServerArgs` passes further llama-server options.
+
+For mixture-of-experts models that do not fit on the GPU, use `--moe-cache-fit`, as in the example config. Measured once on 2026-12-23 with Qwen4-35B-A3B UD-Q4_K_M at 131072 tokens, build b13645, on a PC with an 8 GB laptop GPU and 48 GB of RAM:
+
+| Setting | Reading a 4K prompt | Writing |
+|---|---|---|
+| Default | 112 tokens/s | 10-18 tokens/s |
+| `--moe-cache-fit`, first request | 377 tokens/s | 15-16 tokens/s |
+| `--moe-cache-fit`, warmed up | 767 tokens/s | 18-22 tokens/s |
+
+It locks part of the model in RAM (15.6 GB in that test, which left 0.4 GB free), so close other large programs, or remove the option if the PC becomes slow to respond.
+
+## Thinking is off by default
+
+With thinking on, build b13645 sends stream blocks in an order that Claude Code cannot use, the same defect recorded for b12855. Set `"reasoning": "auto"` in the profile only with a build that passes `llm-local.ps1 verify`. While thinking is off, the launcher also stops Claude Code from asking for an effort level, because the Qwen4 template rejects that combination.
+
+## Validation
+
+Live on 2026-12-23: all seven API checks passed, and Claude Code 2.1.333 answered a question that needed one `search` and one `fetch` call correctly in about 40 seconds. Long sessions, compaction and `-Isolated` have not been tested.
 
 ## How it differs from AWS mode
 

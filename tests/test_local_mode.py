@@ -219,6 +219,13 @@ class OperatorTests(unittest.TestCase):
         self.assertNotRegex(code, r"(?mi)^\s*(\$\w+\s*=\s*)?(aws|terraform)\s")
         self.assertNotRegex(code, r"connect\.ps1|start-session|llm\.ps1'")
 
+    def test_client_requests_no_effort_when_thinking_is_off(self):
+        text = (ROOT / "claude-local.ps1").read_text(encoding="utf-8")
+        block = text[text.index("if ($reasoning -eq 'off') {"):text.index("# Pure verdict (unit-tested)")]
+        self.assertIn("$settings.CLAUDE_CODE_EFFORT_LEVEL = 'unset'", block)
+        self.assertIn("$settings.MAX_THINKING_TOKENS = '0'", block)
+        self.assertGreater(text.index("foreach ($key in $settings.Keys)"), text.index(block))
+
     def test_firewall_and_evidence_still_required_for_aws(self):
         text = (ROOT / "claude-local.ps1").read_text(encoding="utf-8")
         self.assertIn("$strict = -not $LocalState -or $Isolated", text)
@@ -234,7 +241,7 @@ class OperatorTests(unittest.TestCase):
             script = "\n".join([
                 "$ErrorActionPreference = 'Stop'", "$Build = 'b1'",
                 f". '{(ROOT / 'client-limits.ps1').as_posix()}'", f". '{(ROOT / 'runtime-identity.ps1').as_posix()}'",
-                function("llm-local.ps1", "Get-LocalVerdicts"), function("llm-local.ps1", "Get-LocalServerArgs"),
+                function("llm-local.ps1", "Get-LocalVerdicts"), "function Get-LocalReasoning($p) { if ($p.reasoning) { $p.reasoning } else { 'off' } }", function("llm-local.ps1", "Get-LocalServerArgs"),
                 "function terraform { throw 'TERRAFORM' }", "function aws { throw 'AWS' }", """
 $profile1 = '{"local_only":true,"context_size":131072,"model_size_bytes":35000000000,"min_gpu_vram_mib":4096,"min_host_ram_mib":32000,"gpu_layers":"auto","reasoning":"off"}' | ConvertFrom-Json
 $facts = [pscustomobject]@{ GpuCount=1; GpuFreeMib=6000; RamTotalMib=48000; RamFreeMib=40000; RuntimePresent=$true; MissingFiles=0; PortFree=$true }

@@ -135,6 +135,12 @@ $settings = @{
     CLAUDE_CODE_MAX_OUTPUT_TOKENS = $maxOutput
     NO_PROXY = (@($env:NO_PROXY,'127.0.0.1','localhost') | Where-Object { $_ }) -join ','
 }
+# With thinking off on the server, do not request an effort level or thinking: the Qwen4 chat template
+# rejects the combination (HTTP 500 on every request, live 2026-12-23).
+if ($reasoning -eq 'off') {
+    $settings.CLAUDE_CODE_EFFORT_LEVEL = 'unset'
+    $settings.MAX_THINKING_TOKENS = '0'
+}
 # Pure verdict (unit-tested): only loopback connections to the tunnel port are allowed, at least one
 # must be observed, the reply must be exact and the self-hosted server must have processed tokens.
 function Get-RoutingVerdict($Observed, [int]$Port, [bool]$ReplyOk, [double]$TokenDelta, [bool]$TimedOut = $false) {

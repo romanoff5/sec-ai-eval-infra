@@ -7,6 +7,7 @@
 - Fixed: `status.ps1` checks the configured authorized AZ instead of a fixed eu-north-1a.
 - Security: llama-server runs with `--cors-origins localhost --no-ui --no-slots`, so web pages cannot read the unauthenticated API through the tunnel. Requires an image that supports these flags (documented at b12855); changes user data; not yet run live.
 - Added: local mode (`llm-local.ps1`): runs a pinned llama.cpp build and verified model files on a Windows PC, without AWS or Terraform, and starts Claude Code with web search (SearXNG) and page-fetch tools. The server alias prefix keeps local and AWS sessions apart. `-Isolated` restores the firewall and evidence requirements.
+- Fixed: with server reasoning `off`, Claude Code no longer sends an effort level or thinking request, which the Qwen4 template rejects with HTTP 500. Applies to both modes; run live in local mode only.
 - Added: split GGUF models (manifest schema 2, `model_parts`): identity over the ordered part checksums, per-part verification, space check for the whole model before any download, resume of missing parts only, one repository subfolder. Optional `lazy_bytes` sizing needs `--allow-lazy`. Single-file profiles and caches are unchanged; user data changes. Not run live.
 - Changed: `ci-local.ps1` runs the Python suite on 3.13 and 3.14 in parallel when installed and records the versions in the evidence file.
 - Added: F1, cost per confirmed detection and cost per million output tokens in evaluation reports.

@@ -46,6 +46,10 @@ Pinned image `ghcr.io/ggml-org/llama.cpp@sha256:266c27c0...` is build b12855 (re
 
 The request field `thinking` is not read by this endpoint. Set `reasoning = "off"` in the model profile: llama-server then runs with `--reasoning off` (`enable_thinking=false`, verified in `common/arg.cpp` at 9a278b0). With that setting all synthetic checks passed live, including `streaming` and `multiple_tools`, without any proxy. The server reasoning mode is part of the cached compatibility evidence. Re-enable reasoning only with a llama.cpp build that fixes both defects and after the full suite passes.
 
+## Effort setting with thinking off (live finding, 2026-12-23)
+
+Claude Code sends `output_config.effort` and adaptive `thinking` with every request. The Qwen4 chat template rejects an effort level when thinking is off, so every request failed with HTTP 500. When the server reasoning mode is `off`, `claude-local.ps1` now sets `CLAUDE_CODE_EFFORT_LEVEL=unset` and `MAX_THINKING_TOKENS=0`, which removes both fields. Tested in local mode with Qwen4-35B-A3B; not yet run against AWS.
+
 ## Claude Code runs in --bare mode (live findings, 2026-12-01)
 
 `claude-local.ps1` starts Claude Code 2.1.311 with `--bare` for the interactive session, the synthetic smoke test and routing evidence. Without it, a captured request to the self-hosted model contained:

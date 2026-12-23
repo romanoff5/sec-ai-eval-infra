@@ -100,12 +100,15 @@ function Get-LocalFacts($c, [string]$ProfilePath) {
         MissingBytes = [long]$files.missing_bytes; FirstFile = [string]$files.first; PortFree = $free }
 }
 
+# Thinking is off unless the profile sets "reasoning": with it on, build b13645 still sends stream
+# blocks in an order that breaks the Anthropic protocol (live, 2026-12-23), which Claude Code needs.
+function Get-LocalReasoning($Profile) { if ($Profile.reasoning) { [string]$Profile.reasoning } else { 'off' } }
+
 function Get-LocalServerArgs($Profile, [string]$ModelPath, [int]$Port, [string]$Alias, [string[]]$Extra) {
-    $reasoning = if ($Profile.reasoning) { [string]$Profile.reasoning } else { 'auto' }
     return @('-m',$ModelPath,'--alias',$Alias,'--host','127.0.0.1','--port',[string]$Port,
         '--cors-origins','localhost','--no-ui','--no-slots','--ctx-size',[string]$Profile.context_size,'--parallel','1',
         '--n-gpu-layers',[string]$Profile.gpu_layers,'--metrics','--flash-attn','on','--cache-type-k','q8_0','--cache-type-v','q8_0',
-        '--jinja','--reasoning',$reasoning,'--offline') + @($Extra | Where-Object { $_ })
+        '--jinja','--reasoning',(Get-LocalReasoning $Profile),'--offline') + @($Extra | Where-Object { $_ })
 }
 
 function Invoke-Check($c, $m, [string]$ProfilePath) {
@@ -136,14 +139,15 @@ function Invoke-Start($c, $m, [string]$ProfilePath) {
     python $Store verify --profile $ProfilePath --cache $c.Cache | Out-Host
     if ($LASTEXITCODE -ne 0) { Fail 'Model verification failed; nothing started' }
     $alias = 'workstation-{0}-c{1}' -f $m.model_sha256, $m.context_size
-    $serverArgs = Get-LocalServerArgs $m (Join-Path $c.Cache $check.Facts.FirstFile) $c.Port $alias $c.ServerArgs
+    $serverArgs = @(Get-LocalServerArgs $m (Join-Path $c.Cache $check.Facts.FirstFile) $c.Port $alias $c.ServerArgs) + @('--log-file', $c.Output, '--log-colors', 'off')
+    if (Test-Path -LiteralPath $c.Output -PathType Leaf) { Clear-Content -LiteralPath $c.Output }
     # Start-Process joins arguments with spaces, so quote any that contain one.
     $quoted = $serverArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }
-    $p = Start-Process -FilePath $c.Exe -ArgumentList $quoted -WindowStyle Hidden -PassThru `
-        -RedirectStandardOutput ($c.Output + '.out') -RedirectStandardError $c.Output
+    # No output redirection: it would make the server inherit this shell's pipes and block callers.
+    $p = Start-Process -FilePath $c.Exe -ArgumentList $quoted -WindowStyle Hidden -PassThru
     [ordered]@{ schema_version = 1; mode = 'workstation'; process_id = $p.Id; started_utc = $p.StartTime.ToUniversalTime().ToString('o')
         sha256 = $m.model_sha256; context = [int]$m.context_size; alias = $alias; build = "llama.cpp-$Build"
-        reasoning = $(if ($m.reasoning) { $m.reasoning } else { 'auto' }); port = $c.Port
+        reasoning = (Get-LocalReasoning $m); port = $c.Port
     } | ConvertTo-Json | Set-Content -LiteralPath $c.State -Encoding utf8
     Write-Host "Server starting on 127.0.0.1:$($c.Port). Next: llm-local.ps1 wait" -ForegroundColor Green
 }
