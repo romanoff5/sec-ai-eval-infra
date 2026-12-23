@@ -113,14 +113,41 @@ try {
         if ($errors.Count -gt 0) { throw "PowerShell parse errors in $($script.Name)" }
     }
     $checks.Add('powershell_parse')
-    python -m unittest discover -s tests -p 'test_*.py' -v
-    if ($LASTEXITCODE -ne 0) { throw 'Offline Python tests failed' }
+    # Same interpreters as the GitHub workflow matrix, plus the default python. Suites are
+    # independent, so they run at the same time.
+    $supported = @('3.13','3.14')
+    $candidates = @(@{ File = 'python'; Prefix = @() })
+    foreach ($v in $supported) { $candidates += @{ File = "python$v"; Prefix = @() }, @{ File = 'py'; Prefix = @("-$v") } }
+    $suites = [ordered]@{}
+    foreach ($c in $candidates) {
+        if (-not (Get-Command $c.File -CommandType Application -ErrorAction SilentlyContinue)) { continue }
+        $version = & $c.File @($c.Prefix) -c 'import sys; print(sys.version_info[0], sys.version_info[1], sep=chr(46))' 2>$null
+        if ($LASTEXITCODE -ne 0 -or -not $version -or $suites.Contains([string]$version)) { continue }
+        $log = Join-Path $temp "python-$version"
+        $suites[[string]$version] = @{ Log = $log; Process = Start-Process -FilePath $c.File -WorkingDirectory $source -NoNewWindow -PassThru `
+            -ArgumentList ($c.Prefix + @('-m','unittest','discover','-s','tests','-p','test_*.py','-v')) `
+            -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err" }
+        $null = $suites[[string]$version].Process.Handle  # Keeps ExitCode readable after exit.
+    }
+    foreach ($s in $suites.Values) { $s.Process.WaitForExit() }
+    $failed = @()
+    foreach ($version in $suites.Keys) {
+        $s = $suites[$version]
+        Write-Host "--- Python $version (exit $($s.Process.ExitCode))"
+        Get-Content -LiteralPath "$($s.Log).err" | Out-Host
+        if ($s.Process.ExitCode -ne 0) { $failed += $version }
+    }
+    if ($suites.Count -eq 0) { throw 'No usable Python interpreter' }
+    if ($failed) { throw "Offline Python tests failed on: $($failed -join ', ')" }
+    $missing = @($supported | Where-Object { $_ -notin @($suites.Keys) })
+    if ($missing) { Write-Warning "Not tested: Python $($missing -join ', ') is not installed; the GitHub workflow covers it." }
     $checks.Add('python_tests')
     $record = [ordered]@{
         schema_version = 1
         commit = $commit
         status = 'PASS'
         checks = $checks.ToArray()
+        python_versions = @($suites.Keys)
         completed_utc = [datetime]::UtcNow.ToString('o')
     }
     $report = Join-Path $private ("ci-" + $commit.Substring(0,12) + "-" + [guid]::NewGuid().ToString('N') + ".json")
