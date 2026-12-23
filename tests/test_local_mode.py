@@ -410,6 +410,7 @@ class OperatorTests(unittest.TestCase):
         data = json.loads(settings.read_text(encoding="utf-8"))
         values = {v["name"]: v["value"] for v in data["claudeCode.environmentVariables"]}
         self.assertEqual((values["ANTHROPIC_MODEL"], values["CLAUDE_CONFIG_DIR"]), (self.STATE["alias"], str(claude_home)))
+        self.assertEqual(json.loads((claude_home / "settings.json").read_text(encoding="utf-8"))["permissions"]["deny"], ["WebSearch", "WebFetch"])
         # A second launch updates the server settings and keeps what the user changed.
         settings.write_text(json.dumps({**data, "editor.fontSize": 20}), encoding="utf-8")
         (claude_home / ".claude.json").write_text('{"kept": 1, "mcpServers": {"mine": {}}}', encoding="utf-8")
@@ -458,6 +459,18 @@ class OperatorTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 launch(**{name: value})
             self.assertEqual(len(calls), count)
+
+    def test_vscode_starts_the_model_when_needed(self):
+        (self.home / "profiles/m.tfvars.json").write_text(json.dumps(self.PROFILE), encoding="utf-8")
+        for running, expected in ((True, ["vscode"]), (False, ["start", "wait", "vscode"])):
+            calls = []
+            record = lambda name: lambda *_: calls.append(name)
+            with patch.object(llm_local, "is_running", return_value=running), patch.object(llm_local, "start", record("start")), \
+                    patch.object(llm_local, "wait", record("wait")), patch.object(llm_local, "vscode", record("vscode")):
+                self.assertEqual(self.run_cli("vscode", "--folder", str(self.home))[0], 0)
+                self.assertEqual(calls, expected)
+                self.assertIn("Folder not found", self.run_cli("vscode", "--folder", str(self.home / "absent"))[2])
+                self.assertEqual(calls, expected)
 
     def test_isolated_mode_keeps_the_firewall_and_evidence_checks(self):
         text = (ROOT / "claude-local.ps1").read_text(encoding="utf-8")

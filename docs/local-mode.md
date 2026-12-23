@@ -34,7 +34,7 @@ python llm_local.py vscode                  # the current folder
 python llm_local.py vscode --folder C:\work\project
 ~~~
 
-Opens a separate VS Code window where the Claude Code extension uses the local model, with file edits, commands, permission prompts and the web tools. It needs VS Code with the Claude Code extension installed. The editor profile is in `homeDir\vscode` and Claude's own settings are in `homeDir\vscode-claude`, so your normal VS Code, Claude sign-in, plugins and hooks are not used or changed. Run the command again after changing the model or port. Settings you change in that window are kept.
+Starts the model if it is not running (about a minute), then opens a separate VS Code window where the Claude Code extension uses the local model, with file edits, commands, permission prompts and the web tools. It needs VS Code with the Claude Code extension installed. The editor profile is in `homeDir\vscode` and Claude's own settings are in `homeDir\vscode-claude`, so your normal VS Code, Claude sign-in, plugins and hooks are not used or changed. Run the command again after changing the model or port. Settings you change in that window are kept. A VS Code window opened in the usual way is not connected to the local model.
 
 Anthropic does not support Claude Code with other companies' models.
 
@@ -71,7 +71,7 @@ With thinking on, build b13645 sends stream blocks in an order that Claude Code 
 
 ## Validation
 
-Live on 2026-12-23: all seven API checks passed, and Claude Code 2.1.333 answered a question that needed one `search` and one `fetch` call correctly in about 40 seconds. That run used 131072 tokens. At 196608 tokens with the example options, the API checks passed three times out of three, a Claude Code web task succeeded, and a fact hidden in a 154,000-token prompt was recalled correctly. With the adjusted template, 25 of 25 request variations passed (effort levels, thinking settings, tool search, system messages between turns; 9 failed before), and Claude Code read a file correctly with effort `high`. In a coding task, it ran a failing test, fixed the bug, ran the test again, fetched a page and wrote a file (29 seconds, no errors). The engine of the VS Code extension 2.1.314 also created and listed files in a separate profile; the extension's panel has not been tested. Long sessions, compaction and `--isolated` have not been tested.
+Live on 2026-12-23: all seven API checks passed, and Claude Code 2.1.333 answered a question that needed one `search` and one `fetch` call correctly in about 40 seconds. That run used 131072 tokens. At 196608 tokens with the example options, the API checks passed three times out of three, a Claude Code web task succeeded, and a fact hidden in a 154,000-token prompt was recalled correctly. With the adjusted template, 25 of 25 request variations passed (effort levels, thinking settings, tool search, system messages between turns; 9 failed before), and Claude Code read a file correctly with effort `high`. In a coding task, it ran a failing test, fixed the bug, ran the test again, fetched a page and wrote a file (29 seconds, no errors). The engines of the VS Code extension 2.1.314 and 2.1.357 also worked with files in a separate profile; the extension's panel has not been tested. Long sessions, compaction and `--isolated` have not been tested.
 
 ## Linux
 

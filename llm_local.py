@@ -35,8 +35,8 @@ HELP = """commands:
   wait             wait until the model is loaded and its identity matches
   claude           start Claude Code on the local model, with web search and fetch
                    (extra Claude Code arguments follow --, e.g. claude -- --continue)
-  vscode           open VS Code on the current folder (or --folder) with the Claude Code
-                   extension on the local model, in a separate profile
+  vscode           start the model if needed, then open VS Code on the current folder (or
+                   --folder) with the Claude Code extension on it, in a separate profile
   verify           full synthetic API suite, without Claude Code
   status, logs, stop, models
   routing-check    routing evidence for claude --isolated (Windows only)
@@ -216,7 +216,7 @@ def start(cfg, profile, small_context):
         "schema_version": 1, "mode": "workstation", "process_id": pid, "started_utc": found[1],
         "sha256": profile["model_sha256"], "context": profile["context_size"], "alias": alias_of(profile),
         "build": f"llama.cpp-{RUNTIME['build']}", "reasoning": reasoning_of(profile), "port": cfg.port}, indent=2), encoding="utf-8")
-    print(f"Server starting on 127.0.0.1:{cfg.port}. Next: wait")
+    print(f"Server starting on 127.0.0.1:{cfg.port}. Next: wait", flush=True)
 
 
 def stop(cfg):
@@ -246,7 +246,7 @@ def wait(cfg, timeout=900):
         if ready:
             # A healthy but wrong server is not ready.
             require(api_check(s, True, 30), "The server did not pass the model identity check")
-            print("Ready. Next: claude")
+            print("Ready. Next: claude or vscode", flush=True)
             return
         time.sleep(1)
     raise ValueError("The model did not load in time; see logs")
@@ -310,7 +310,9 @@ def vscode(cfg, folder):
         "claudeCode.environmentVariables": [{"name": k, "value": v} for k, v in env.items()], "claudeCode.disableLoginPrompt": True}))
     update_json(claude_home / ".claude.json", lambda d: d.setdefault("mcpServers", {}).update(web={"type": "stdio", **web_server(cfg)}))
     if not (claude_home / "settings.json").exists():  # Afterwards the file belongs to the user.
-        update_json(claude_home / "settings.json", lambda d: d.update(permissions={"allow": ["mcp__web__search", "mcp__web__fetch"]}))
+        # Claude Code's own web tools rely on Anthropic's servers; without the deny the model may pick them.
+        update_json(claude_home / "settings.json", lambda d: d.update(permissions={
+            "allow": ["mcp__web__search", "mcp__web__fetch"], "deny": ["WebSearch", "WebFetch"]}))
     # The extension itself also reads CLAUDE_CONFIG_DIR. Drop settings of a session this may run in.
     clean = {k: v for k, v in os.environ.items() if not k.upper().startswith(("ANTHROPIC_", "CLAUDE", "VSCODE_", "ELECTRON_"))}
     local_process.start_detached([program, "--user-data-dir", str(profile), "--new-window", str(folder.resolve())],
@@ -420,6 +422,10 @@ def dispatch(args, extra):
             p = read_json(path)
             print(f"  {path.name.removesuffix('.tfvars.json'):34} ctx {p['context_size']:<7} {p['model_size_bytes'] / 1024 ** 3:.1f} GiB")
     elif command == "vscode":
+        require(args.folder.is_dir(), f"Folder not found: {args.folder}")
+        if not is_running(cfg):
+            start(cfg, load_profile(cfg, args.model), False)
+            wait(cfg)
         vscode(cfg, args.folder)
     elif command == "claude":
         return (isolated if args.isolated else claude)(cfg, extra, args.full_check)
