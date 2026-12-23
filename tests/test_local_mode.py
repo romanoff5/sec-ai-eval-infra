@@ -413,16 +413,20 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual((values["ANTHROPIC_MODEL"], values["CLAUDE_CONFIG_DIR"]), (self.STATE["alias"], str(claude_home)))
         self.assertEqual(json.loads((claude_home / "settings.json").read_text(encoding="utf-8"))["permissions"]["deny"], ["WebSearch", "WebFetch"])
         # A second launch updates the server settings and keeps what the user changed.
-        settings.write_text(json.dumps({**data, "editor.fontSize": 20}), encoding="utf-8")
+        self.assertEqual(data["claudeCode.initialPermissionMode"], "default")
+        self.assertEqual((claude_home / "CLAUDE.md").read_text(encoding="utf-8"), llm_local.MODEL_NOTES)
+        (claude_home / "CLAUDE.md").write_text("mine", encoding="utf-8")
+        settings.write_text(json.dumps({**data, "editor.fontSize": 20, "claudeCode.initialPermissionMode": "acceptEdits"}), encoding="utf-8")
         (claude_home / ".claude.json").write_text('{"kept": 1, "mcpServers": {"mine": {}}}', encoding="utf-8")
         (claude_home / "settings.json").write_text('{"permissions": {}}', encoding="utf-8")
         launch({**self.STATE, "port": 9000})
         data = json.loads(settings.read_text(encoding="utf-8"))
-        self.assertEqual(data["editor.fontSize"], 20)
+        self.assertEqual((data["editor.fontSize"], data["claudeCode.initialPermissionMode"]), (20, "acceptEdits"))
         self.assertIn({"name": "ANTHROPIC_BASE_URL", "value": "http://127.0.0.1:9000"}, data["claudeCode.environmentVariables"])
         state = json.loads((claude_home / ".claude.json").read_text(encoding="utf-8"))
         self.assertEqual((state["kept"], sorted(state["mcpServers"])), (1, ["mine", "web"]))
         self.assertEqual((claude_home / "settings.json").read_text(encoding="utf-8"), '{"permissions": {}}')
+        self.assertEqual((claude_home / "CLAUDE.md").read_text(encoding="utf-8"), "mine")
         settings.write_text("{ // comment\n}", encoding="utf-8")
         for change in ({}, {"passes": False}, {"folder": self.home / "absent"}, {"state": {**self.STATE, "context": 65536}}):
             with self.assertRaises(ValueError):

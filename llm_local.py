@@ -293,6 +293,17 @@ def update_json(path, change):
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
+# Claude Code tells models to run untrusted downloads with "python -I". The local model sometimes applied
+# that to the project itself and repeated the failing command (13 times in one session, 2026-12-24).
+# It also often stopped after an edit without running the tests again.
+MODEL_NOTES = """# Notes for the local model
+
+- Run the project's own code the normal way, for example `python test_example.py`. The `-I` option is only for files downloaded from the internet: with it, Python cannot import the project's own modules.
+- If a command fails twice with the same error, do not repeat it. Find the cause or try a different command.
+- After changing code, run the tests again before saying that the work is done, and report what they printed.
+"""
+
+
 def find_vscode():
     found = shutil.which("code")
     require(found, "VS Code's 'code' command was not found")
@@ -313,7 +324,9 @@ def vscode(cfg, folder):
     require(api_check(s, True, 30), "The server did not pass the model identity check")
     profile, claude_home = cfg.home / "vscode", cfg.home / "vscode-claude"
     env = {**client_env(s), "CLAUDE_CONFIG_DIR": str(claude_home)}
+    # Not auto mode: its safety check runs on Anthropic's servers. A mode the user sets here is kept.
     update_json(profile / "User" / "settings.json", lambda d: d.update({
+        "claudeCode.initialPermissionMode": d.get("claudeCode.initialPermissionMode", "default"),
         "claudeCode.environmentVariables": [{"name": k, "value": v} for k, v in env.items()], "claudeCode.disableLoginPrompt": True,
         "window.openWithoutArgumentsInNewWindow": "off"}))  # A second start without a folder shows the open window.
     update_json(claude_home / ".claude.json", lambda d: d.setdefault("mcpServers", {}).update(web={"type": "stdio", **web_server(cfg)}))
@@ -321,6 +334,8 @@ def vscode(cfg, folder):
         # Claude Code's own web tools rely on Anthropic's servers; without the deny the model may pick them.
         update_json(claude_home / "settings.json", lambda d: d.update(permissions={
             "allow": ["mcp__web__search", "mcp__web__fetch"], "deny": ["WebSearch", "WebFetch"]}))
+    if not (claude_home / "CLAUDE.md").exists():
+        (claude_home / "CLAUDE.md").write_text(MODEL_NOTES, encoding="utf-8")
     # The extension itself also reads CLAUDE_CONFIG_DIR. Drop settings of a session this may run in.
     clean = {k: v for k, v in os.environ.items() if not k.upper().startswith(("ANTHROPIC_", "CLAUDE", "VSCODE_", "ELECTRON_"))}
     target = ["--new-window", str(folder.resolve())] if folder else []
