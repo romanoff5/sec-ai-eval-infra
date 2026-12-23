@@ -138,6 +138,23 @@ def port_free(port):
     return True
 
 
+def lock(path):
+    """Hold an exclusive lock until the returned file is closed or this process ends; None if it is taken."""
+    file = open(path, "a+b")
+    try:
+        if WINDOWS:
+            import msvcrt
+            file.seek(0)
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        file.close()
+        return None
+    return file
+
+
 def start_detached(command, env=None):
     """Start a program that outlives this one and holds none of its pipes or console."""
     options = ({"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}

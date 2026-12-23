@@ -403,6 +403,7 @@ class OperatorTests(unittest.TestCase):
             return start.call_args.args
         command, env = launch()
         self.assertEqual(command, ["code-program", "--user-data-dir", str(self.home / "vscode"), "--new-window", str(self.home)])
+        self.assertEqual(launch(folder=None)[0], ["code-program", "--user-data-dir", str(self.home / "vscode")])
         # Nothing of the user's own sign-in reaches the separate profile.
         self.assertNotIn("real", env.values())
         self.assertNotIn("ELECTRON_RUN_AS_NODE", env)
@@ -462,7 +463,7 @@ class OperatorTests(unittest.TestCase):
 
     def test_vscode_starts_the_model_when_needed(self):
         (self.home / "profiles/m.tfvars.json").write_text(json.dumps(self.PROFILE), encoding="utf-8")
-        for running, expected in ((True, ["vscode"]), (False, ["start", "wait", "vscode"])):
+        for running, expected in ((True, ["wait", "vscode"]), (False, ["start", "wait", "vscode"])):
             calls = []
             record = lambda name: lambda *_: calls.append(name)
             with patch.object(llm_local, "is_running", return_value=running), patch.object(llm_local, "start", record("start")), \
@@ -472,22 +473,22 @@ class OperatorTests(unittest.TestCase):
                 self.assertIn("Folder not found", self.run_cli("vscode", "--folder", str(self.home / "absent"))[2])
                 self.assertEqual(calls, expected)
 
-    def test_vscode_folder_dialog(self):
-        (self.home / "profiles/m.tfvars.json").write_text(json.dumps(self.PROFILE), encoding="utf-8")
-        with patch.object(llm_local, "is_running", return_value=False), patch.object(llm_local, "start") as start, patch.object(llm_local, "wait"), \
-                patch.object(llm_local, "vscode") as vscode, patch.object(llm_local, "choose_folder", return_value=None) as choose, \
-                patch("builtins.input") as pause:
-            self.assertEqual(self.run_cli("vscode", "--choose-folder")[0], 0)  # Cancelled: do not load the model.
-            start.assert_not_called()
-            choose.return_value = self.home
-            self.assertEqual(self.run_cli("vscode", "--choose-folder")[0], 0)
-            self.assertEqual(vscode.call_args.args[1], self.home)
-            pause.assert_not_called()
-            start.side_effect = ValueError("no memory")
-            code, _, err = self.run_cli("vscode", "--choose-folder")
-            self.assertEqual((code, pause.call_count), (1, 1))
-            self.assertIn("no memory", err)
-            self.assertEqual((self.run_cli("vscode")[0], pause.call_count), (1, 1))  # A normal shell does not wait.
+    def test_desktop_shortcut(self):
+        with patch.object(llm_local, "open_vscode") as opened, patch.object(llm_local, "desktop", side_effect=lambda work, home: work() and None or 0):
+            self.assertEqual(self.run_cli("vscode", "--desktop")[0], 0)
+            self.assertIsNone(opened.call_args.args[2])  # No folder: VS Code reopens the last project.
+        progress = llm_local.Progress()
+        seen = [progress.message()]
+        for line in ("Verifying model checksums (reads every file)...", "Server starting on 127.0.0.1:8081. Next: wait", "Ready. Next: claude"):
+            print(line, file=progress)
+            seen.append(progress.message())
+        self.assertEqual(seen, ["Starting...", "Checking the model files...", "Loading the model...", "Opening VS Code..."])
+        with patch.object(sys, "executable", str(self.home / "pythonw.exe")):
+            self.assertEqual(llm_local.web_server(self.cfg)["command"], str(self.home / "python.exe"))
+        first = local_process.lock(self.home / "x.lock")
+        self.assertIsNone(local_process.lock(self.home / "x.lock"))
+        first.close()
+        local_process.lock(self.home / "x.lock").close()
 
     def test_isolated_mode_keeps_the_firewall_and_evidence_checks(self):
         text = (ROOT / "claude-local.ps1").read_text(encoding="utf-8")

@@ -4,6 +4,7 @@
 Works on Windows and Linux with an NVIDIA GPU. Separate from llm.ps1: no AWS and no Terraform.
 """
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections import deque
 from datetime import datetime, timezone
@@ -94,7 +96,8 @@ def gpu_free_mib():
     if not shutil.which("nvidia-smi"):
         return []
     out = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
-                         capture_output=True, text=True, timeout=30).stdout
+                         capture_output=True, text=True, timeout=30,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
     return [int(line) for line in out.split() if line.isdigit()]
 
 
@@ -255,7 +258,10 @@ def wait(cfg, timeout=900):
 # --- Clients ---
 
 def web_server(cfg):
-    return {"command": sys.executable, "args": [str(ROOT / "web_tools.py"), *(["--search-url", cfg.search_url] if cfg.search_url else [])]}
+    python = Path(sys.executable)
+    if python.name.lower() == "pythonw.exe":  # The desktop shortcut runs without a console.
+        python = python.with_name("python.exe")
+    return {"command": str(python), "args": [str(ROOT / "web_tools.py"), *(["--search-url", cfg.search_url] if cfg.search_url else [])]}
 
 
 def client_env(s):
@@ -287,19 +293,6 @@ def update_json(path, change):
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
-def choose_folder():
-    """Ask for a project folder in a system dialog; None when cancelled."""
-    import tkinter.filedialog  # Only here: some Linux installations have no tkinter.
-    root = tkinter.Tk()
-    root.withdraw()
-    root.attributes("-topmost", True)  # Otherwise the dialog can open behind other windows.
-    try:
-        folder = tkinter.filedialog.askdirectory(parent=root, title="Project folder for the local model", mustexist=True)
-    finally:
-        root.destroy()
-    return Path(folder) if folder else None
-
-
 def find_vscode():
     found = shutil.which("code")
     require(found, "VS Code's 'code' command was not found")
@@ -311,16 +304,18 @@ def find_vscode():
 
 def vscode(cfg, folder):
     """Open VS Code with the Claude Code extension on the local model. The editor profile and Claude's
-    own settings are separate, so the normal editor, sign-in, plugins and hooks are not involved."""
+    own settings are separate, so the normal editor, sign-in, plugins and hooks are not involved.
+    Without a folder, VS Code reopens the last project of this profile."""
     s = running_server(cfg)
     require_context(s)
-    require(folder.is_dir(), f"Folder not found: {folder}")
+    require(folder is None or folder.is_dir(), f"Folder not found: {folder}")
     program = find_vscode()
     require(api_check(s, True, 30), "The server did not pass the model identity check")
     profile, claude_home = cfg.home / "vscode", cfg.home / "vscode-claude"
     env = {**client_env(s), "CLAUDE_CONFIG_DIR": str(claude_home)}
     update_json(profile / "User" / "settings.json", lambda d: d.update({
-        "claudeCode.environmentVariables": [{"name": k, "value": v} for k, v in env.items()], "claudeCode.disableLoginPrompt": True}))
+        "claudeCode.environmentVariables": [{"name": k, "value": v} for k, v in env.items()], "claudeCode.disableLoginPrompt": True,
+        "window.openWithoutArgumentsInNewWindow": "off"}))  # A second start without a folder shows the open window.
     update_json(claude_home / ".claude.json", lambda d: d.setdefault("mcpServers", {}).update(web={"type": "stdio", **web_server(cfg)}))
     if not (claude_home / "settings.json").exists():  # Afterwards the file belongs to the user.
         # Claude Code's own web tools rely on Anthropic's servers; without the deny the model may pick them.
@@ -328,9 +323,80 @@ def vscode(cfg, folder):
             "allow": ["mcp__web__search", "mcp__web__fetch"], "deny": ["WebSearch", "WebFetch"]}))
     # The extension itself also reads CLAUDE_CONFIG_DIR. Drop settings of a session this may run in.
     clean = {k: v for k, v in os.environ.items() if not k.upper().startswith(("ANTHROPIC_", "CLAUDE", "VSCODE_", "ELECTRON_"))}
-    local_process.start_detached([program, "--user-data-dir", str(profile), "--new-window", str(folder.resolve())],
+    target = ["--new-window", str(folder.resolve())] if folder else []
+    local_process.start_detached([program, "--user-data-dir", str(profile), *target],
                                  {**clean, "CLAUDE_CONFIG_DIR": str(claude_home)})
-    print(f"Opening VS Code on {folder.resolve()} with the local model. Use the Claude Code panel there.")
+    print(f"Opening VS Code on {folder.resolve() if folder else 'the last project'} with the local model. Use the Claude Code panel there.")
+
+
+def open_vscode(cfg, model, folder):
+    require(folder is None or folder.is_dir(), f"Folder not found: {folder}")
+    if not is_running(cfg):
+        start(cfg, load_profile(cfg, model), False)
+    wait(cfg)
+    vscode(cfg, folder)
+
+
+class Progress:
+    """Receives the printed lines of a command that runs without a console."""
+    def __init__(self):
+        self.lines = []
+
+    def write(self, text):
+        self.lines += [line.strip() for line in text.splitlines() if line.strip()]
+
+    def flush(self):
+        pass
+
+    def message(self):
+        text = "\n".join(self.lines)
+        return ("Opening VS Code..." if "Ready." in text else "Loading the model..." if "Server starting" in text
+                else "Checking the model files..." if "Verifying" in text else "Starting...")
+
+
+def desktop(work, home):
+    """Run work() behind a small progress window, for a shortcut without a console. Errors are shown."""
+    import tkinter.messagebox  # Only here: some Linux installations have no tkinter.
+    from tkinter import ttk
+    held = local_process.lock(home / "desktop.lock")
+    if held is None:  # Clicked twice: the first click already shows its window.
+        return 0
+    progress, errors, root = Progress(), [], tkinter.Tk()
+
+    def run():
+        try:
+            with contextlib.redirect_stdout(progress):
+                work()
+        except Exception as exc:  # Nothing else would show it.
+            errors.append(str(exc) or type(exc).__name__)
+
+    root.title("Local model")
+    root.resizable(False, False)
+    root.protocol("WM_DELETE_WINDOW", lambda: None)  # The work cannot be interrupted halfway.
+    label = ttk.Label(root, text="Starting...", width=44)
+    label.pack(padx=24, pady=(20, 8))
+    bar = ttk.Progressbar(root, mode="indeterminate", length=300)
+    bar.pack(padx=24, pady=(0, 20))
+    bar.start(15)
+    root.eval("tk::PlaceWindow . center")
+    worker = threading.Thread(target=run, daemon=True)
+
+    def poll():
+        label["text"] = progress.message()
+        if worker.is_alive():
+            root.after(200, poll)
+        else:
+            root.withdraw()
+            if errors:
+                failed = [line for line in progress.lines if " FAIL " in line]
+                tkinter.messagebox.showerror("Local model", "\n".join([errors[0], *failed]), parent=root)
+            root.destroy()
+
+    worker.start()
+    poll()
+    root.mainloop()
+    held.close()
+    return 1 if errors else 0
 
 
 def find_claude(configured):
@@ -435,15 +501,9 @@ def dispatch(args, extra):
             p = read_json(path)
             print(f"  {path.name.removesuffix('.tfvars.json'):34} ctx {p['context_size']:<7} {p['model_size_bytes'] / 1024 ** 3:.1f} GiB")
     elif command == "vscode":
-        folder = choose_folder() if args.choose_folder else args.folder
-        if folder is None:
-            print("No folder chosen; nothing started.")
-            return 0
-        require(folder.is_dir(), f"Folder not found: {folder}")
-        if not is_running(cfg):
-            start(cfg, load_profile(cfg, args.model), False)
-            wait(cfg)
-        vscode(cfg, folder)
+        if args.desktop:
+            return desktop(lambda: open_vscode(cfg, args.model, None), cfg.home)
+        open_vscode(cfg, args.model, args.folder)
     elif command == "claude":
         return (isolated if args.isolated else claude)(cfg, extra, args.full_check)
     elif command == "routing-check":
@@ -461,7 +521,7 @@ def main(argv=None):
     parser.add_argument("--model", help="Profile name (default: defaultModel in the config)")
     parser.add_argument("--config", type=Path, default=Path.home() / ".sec-ai-eval" / "local.config.json", help="Private configuration, never in Git")
     parser.add_argument("--folder", type=Path, default=Path("."), help="vscode: the folder to open")
-    parser.add_argument("--choose-folder", action="store_true", help="vscode: ask for the folder in a dialog (for a desktop shortcut)")
+    parser.add_argument("--desktop", action="store_true", help="vscode: reopen the last project and show progress in a window (for a shortcut)")
     parser.add_argument("--allow-small-context", action="store_true", help="Accept a context that Claude Code refuses (API use only)")
     parser.add_argument("--full-check", action="store_true", help="claude: repeat the full API suite")
     parser.add_argument("--isolated", action="store_true", help="claude: no web tools; require the firewall rule and routing evidence")
@@ -475,8 +535,9 @@ def main(argv=None):
         return dispatch(args, extra)
     except (ValueError, KeyError, TypeError, OSError, ContractError, subprocess.SubprocessError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
-        if args.choose_folder:  # Started from a shortcut: keep the message on screen.
-            input("Press Enter to close this window.")
+        if args.desktop:  # No console to print to.
+            import tkinter.messagebox
+            tkinter.messagebox.showerror("Local model", str(exc))
         return 1
     except KeyboardInterrupt:
         return 130
