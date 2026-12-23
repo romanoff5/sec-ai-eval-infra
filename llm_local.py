@@ -298,9 +298,10 @@ def update_json(path, change):
 
 # Claude Code tells models to run untrusted downloads with "python -I". The local model sometimes applied
 # that to the project itself and repeated the failing command (13 times in one session, 2026-12-24).
-# It also often stopped after an edit without running the tests again.
+# It also often stopped after an edit without running the tests again, and once called itself Claude Fable.
 MODEL_NOTES = """# Notes for the local model
 
+- You are an open-weight model that runs on this computer through llama.cpp. You are not Claude or any other Anthropic model. The Claude models listed in your instructions are general information, not a description of you.
 - Run the project's own code the normal way, for example `python test_example.py`. The `-I` option is only for files downloaded from the internet: with it, Python cannot import the project's own modules.
 - If a command fails twice with the same error, do not repeat it. Find the cause or try a different command.
 - After changing code, run the tests again before saying that the work is done, and report what they printed.
