@@ -472,6 +472,23 @@ class OperatorTests(unittest.TestCase):
                 self.assertIn("Folder not found", self.run_cli("vscode", "--folder", str(self.home / "absent"))[2])
                 self.assertEqual(calls, expected)
 
+    def test_vscode_folder_dialog(self):
+        (self.home / "profiles/m.tfvars.json").write_text(json.dumps(self.PROFILE), encoding="utf-8")
+        with patch.object(llm_local, "is_running", return_value=False), patch.object(llm_local, "start") as start, patch.object(llm_local, "wait"), \
+                patch.object(llm_local, "vscode") as vscode, patch.object(llm_local, "choose_folder", return_value=None) as choose, \
+                patch("builtins.input") as pause:
+            self.assertEqual(self.run_cli("vscode", "--choose-folder")[0], 0)  # Cancelled: do not load the model.
+            start.assert_not_called()
+            choose.return_value = self.home
+            self.assertEqual(self.run_cli("vscode", "--choose-folder")[0], 0)
+            self.assertEqual(vscode.call_args.args[1], self.home)
+            pause.assert_not_called()
+            start.side_effect = ValueError("no memory")
+            code, _, err = self.run_cli("vscode", "--choose-folder")
+            self.assertEqual((code, pause.call_count), (1, 1))
+            self.assertIn("no memory", err)
+            self.assertEqual((self.run_cli("vscode")[0], pause.call_count), (1, 1))  # A normal shell does not wait.
+
     def test_isolated_mode_keeps_the_firewall_and_evidence_checks(self):
         text = (ROOT / "claude-local.ps1").read_text(encoding="utf-8")
         self.assertEqual(text.count("        $null = Assert-ClaudeFirewall $claudeExe\n"), 2)

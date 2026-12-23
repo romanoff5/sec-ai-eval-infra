@@ -34,7 +34,9 @@ python llm_local.py vscode                  # the current folder
 python llm_local.py vscode --folder C:\work\project
 ~~~
 
-Starts the model if it is not running (about a minute), then opens a separate VS Code window where the Claude Code extension uses the local model, with file edits, commands, permission prompts and the web tools. It needs VS Code with the Claude Code extension installed. The editor profile is in `homeDir\vscode` and Claude's own settings are in `homeDir\vscode-claude`, so your normal VS Code, Claude sign-in, plugins and hooks are not used or changed. Run the command again after changing the model or port. Settings you change in that window are kept. A VS Code window opened in the usual way is not connected to the local model.
+`--choose-folder` asks for the folder in a dialog, which suits a desktop shortcut to `python.exe` with the arguments `<path>\llm_local.py vscode --choose-folder`.
+
+The command starts the model if it is not running (about a minute), then opens a separate VS Code window where the Claude Code extension uses the local model, with file edits, commands, permission prompts and the web tools. It needs VS Code with the Claude Code extension installed. The editor profile is in `homeDir\vscode` and Claude's own settings are in `homeDir\vscode-claude`, so your normal VS Code, Claude sign-in, plugins and hooks are not used or changed. Run the command again after changing the model or port. Settings you change in that window are kept. A VS Code window opened in the usual way is not connected to the local model.
 
 Anthropic does not support Claude Code with other companies' models.
 

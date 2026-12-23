@@ -287,6 +287,19 @@ def update_json(path, change):
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
+def choose_folder():
+    """Ask for a project folder in a system dialog; None when cancelled."""
+    import tkinter.filedialog  # Only here: some Linux installations have no tkinter.
+    root = tkinter.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)  # Otherwise the dialog can open behind other windows.
+    try:
+        folder = tkinter.filedialog.askdirectory(parent=root, title="Project folder for the local model", mustexist=True)
+    finally:
+        root.destroy()
+    return Path(folder) if folder else None
+
+
 def find_vscode():
     found = shutil.which("code")
     require(found, "VS Code's 'code' command was not found")
@@ -422,11 +435,15 @@ def dispatch(args, extra):
             p = read_json(path)
             print(f"  {path.name.removesuffix('.tfvars.json'):34} ctx {p['context_size']:<7} {p['model_size_bytes'] / 1024 ** 3:.1f} GiB")
     elif command == "vscode":
-        require(args.folder.is_dir(), f"Folder not found: {args.folder}")
+        folder = choose_folder() if args.choose_folder else args.folder
+        if folder is None:
+            print("No folder chosen; nothing started.")
+            return 0
+        require(folder.is_dir(), f"Folder not found: {folder}")
         if not is_running(cfg):
             start(cfg, load_profile(cfg, args.model), False)
             wait(cfg)
-        vscode(cfg, args.folder)
+        vscode(cfg, folder)
     elif command == "claude":
         return (isolated if args.isolated else claude)(cfg, extra, args.full_check)
     elif command == "routing-check":
@@ -444,6 +461,7 @@ def main(argv=None):
     parser.add_argument("--model", help="Profile name (default: defaultModel in the config)")
     parser.add_argument("--config", type=Path, default=Path.home() / ".sec-ai-eval" / "local.config.json", help="Private configuration, never in Git")
     parser.add_argument("--folder", type=Path, default=Path("."), help="vscode: the folder to open")
+    parser.add_argument("--choose-folder", action="store_true", help="vscode: ask for the folder in a dialog (for a desktop shortcut)")
     parser.add_argument("--allow-small-context", action="store_true", help="Accept a context that Claude Code refuses (API use only)")
     parser.add_argument("--full-check", action="store_true", help="claude: repeat the full API suite")
     parser.add_argument("--isolated", action="store_true", help="claude: no web tools; require the firewall rule and routing evidence")
@@ -457,6 +475,8 @@ def main(argv=None):
         return dispatch(args, extra)
     except (ValueError, KeyError, TypeError, OSError, ContractError, subprocess.SubprocessError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
+        if args.choose_folder:  # Started from a shortcut: keep the message on screen.
+            input("Press Enter to close this window.")
         return 1
     except KeyboardInterrupt:
         return 130
