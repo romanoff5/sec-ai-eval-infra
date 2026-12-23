@@ -89,7 +89,7 @@ def check_overflow(api, alias, context):
     raise ContractError("could not construct over-context probe within local size budget")
 
 
-def run(api, sha, context, identity_only=False, overflow=False):
+def run(api, sha, context, identity_only=False, overflow=False, prefix="local"):
     report = {"schema_version": 1, "scope": "synthetic-local-api", "checks": []}
 
     def check(name, fn):
@@ -105,7 +105,7 @@ def run(api, sha, context, identity_only=False, overflow=False):
                                  "elapsed_seconds": round(time.monotonic() - start, 3)})
         return result
 
-    alias = check("runtime_identity", lambda: identity(api, sha, context))
+    alias = check("runtime_identity", lambda: identity(api, sha, context, prefix))
     if alias is None:
         report["status"] = "FAIL"
         return report
@@ -136,6 +136,7 @@ def main(argv=None):
     p.add_argument("--context", required=True, type=int)
     p.add_argument("--timeout", type=int, default=120, help="Per-request timeout seconds")
     p.add_argument("--port", type=int, default=8080, help="Local loopback tunnel port")
+    p.add_argument("--alias-prefix", choices=("local", "workstation"), default="local", help="Expected runtime mode")
     modes = p.add_mutually_exclusive_group()
     modes.add_argument("--identity-only", action="store_true")
     modes.add_argument("--overflow", action="store_true", help="Explicit additional large synthetic prompt probe")
@@ -145,11 +146,11 @@ def main(argv=None):
         # Reserve the report path before making requests; do not overwrite evidence.
         if args.report:
             with args.report.open("x", encoding="utf-8") as f:
-                report = run(LocalAPI(args.timeout, args.port), args.sha256, args.context, args.identity_only, args.overflow)
+                report = run(LocalAPI(args.timeout, args.port), args.sha256, args.context, args.identity_only, args.overflow, args.alias_prefix)
                 json.dump(report, f, indent=2)
                 f.write("\n")
         else:
-            report = run(LocalAPI(args.timeout, args.port), args.sha256, args.context, args.identity_only, args.overflow)
+            report = run(LocalAPI(args.timeout, args.port), args.sha256, args.context, args.identity_only, args.overflow, args.alias_prefix)
         print(json.dumps(report, indent=2))
         return 0 if report["status"] == "PASS" else 1
     except (OSError, ContractError) as exc:

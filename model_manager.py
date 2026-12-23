@@ -98,7 +98,10 @@ def validate(m):
         require(not SPLIT.fullmatch(m["filename"]), "Split GGUF needs schema_version 2 with every part listed")
         integer(m, "size_bytes", 1, 1024 * GIB)
     require(len(model_url(m)) <= 512, "Model URL exceeds supported length")
-    match(m, "image", r"ghcr[.]io/ggml-org/llama[.]cpp@sha256:[a-f0-9]{64}")
+    # local_only: for llm-local.ps1, which runs its own pinned build. AWS preflight rejects the export.
+    require(m.get("local_only", False) in (True, False) and not (m.get("local_only") and "image" in m), "Invalid local_only")
+    if not m.get("local_only"):
+        match(m, "image", r"ghcr[.]io/ggml-org/llama[.]cpp@sha256:[a-f0-9]{64}")
     integer(m, "max_context", 2048, 262144)
     for key in ("license", "metadata_source"):
         value = m.get(key)
@@ -157,8 +160,9 @@ def estimate(m, profile, ram_mib, vram_mib, disk_gib, gpu_count=1):
         host = ceildiv(max(8 * GIB, overhead) + ceildiv(weights, 4), MIB)
         host_policy = "full-offload-mmap"
     else:
-        # Partial offload keeps CPU-resident layers in host memory: stay fully conservative.
-        host = ceildiv(weights + kv + max(8 * GIB, overhead), MIB)
+        # Partial offload keeps CPU-resident layers in host memory: stay fully conservative. A table
+        # read on demand is reclaimable page cache; export still requires --allow-lazy for it.
+        host = ceildiv(weights - lazy + kv + max(8 * GIB, overhead), MIB)
         host_policy = "conservative-resident"
     gpu_floor = full_gpu if full_fits else 4096
     reasons = []
@@ -193,10 +197,15 @@ def terraform_vars(m, result, allow_hybrid=False, instance_type=None, allow_lazy
         "model_id": m["model_id"], "model_filename": model["filename"],
         "model_url": model_url(m),
         "model_sha256": model["sha256"], "model_size_bytes": model["size_bytes"],
-        "llama_image": m["image"], "context_size": result["context_size"],
+        "context_size": result["context_size"],
         "gpu_layers": result["gpu_layers"], "min_host_ram_mib": result["min_host_ram_mib"],
         "min_gpu_vram_mib": result["min_gpu_vram_mib"],
     }
+    if m.get("local_only"):
+        require(instance_type is None, "A local_only manifest has no instance type")
+        data["local_only"] = True
+    else:
+        data["llama_image"] = m["image"]
     if model["parts"]:
         data["model_parts"] = model["parts"]
     if instance_type is not None:

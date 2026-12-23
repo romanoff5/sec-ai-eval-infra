@@ -18,6 +18,16 @@ llm.ps1 stop          # terminate compute, keep the model disk; later: llm.ps1 r
 
 See [Daily operations](docs/operations.md) for one-time setup (private `llm.config.json`, model profiles), runtime limits and troubleshooting. The individual scripts below remain available and are what `llm.ps1` calls.
 
+## Local mode (no AWS)
+
+`llm-local.ps1` runs a model on your own Windows PC with an NVIDIA GPU and connects Claude Code to it, with web search and page-fetch tools. See [Local mode](docs/local-mode.md).
+
+~~~powershell
+.\llm-local.ps1 start
+.\llm-local.ps1 wait
+.\llm-local.ps1 claude
+~~~
+
 ## Pilot configuration
 
 EC2 g7.4xlarge (1x NVIDIA RTX PRO 4500, 32 GiB VRAM, 64 GiB RAM, 16 vCPU), Stockholm eu-north-1a, one-time Spot ($0.60/h maximum), llama.cpp CUDA, encrypted persistent model disk, SSM-only access. No inbound security-group rules. No AWS resources are provisioned by cloning this repository.

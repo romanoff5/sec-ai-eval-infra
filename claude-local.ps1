@@ -1,5 +1,6 @@
 #Requires -Version 7.0
-# PowerShell 7+. Run in a separate terminal while the approved SSM tunnel is active.
+# PowerShell 7+. Run in a separate terminal while the approved SSM tunnel is active, or with
+# -LocalState for a server started by llm-local.ps1 on this computer.
 [CmdletBinding()]
 param(
     [switch]$VerifyOnly,
@@ -13,6 +14,10 @@ param(
     [switch]$EnforceOutboundBlock,
     [string]$ClaudeExe,
     [string]$RoutingEvidencePath,
+    # Workstation mode: state file written by llm-local.ps1. Terraform and AWS are not used.
+    [string]$LocalState,
+    # With -LocalState: also require the firewall rule and routing evidence, as in AWS mode.
+    [switch]$Isolated,
     # Run the full synthetic API suite even when matching recent evidence exists.
     [switch]$FullCheck,
     [ValidateRange(1024,65535)][int]$LocalPort = 8080,
@@ -25,30 +30,22 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'routing-guard.ps1')
 . (Join-Path $PSScriptRoot 'client-limits.ps1')
+. (Join-Path $PSScriptRoot 'runtime-identity.ps1')
 if (@($VerifyOnly, $SyntheticSmoke, $RoutingEvidence | Where-Object { $_ }).Count -gt 1) { throw 'Choose one of VerifyOnly, SyntheticSmoke or RoutingEvidence.' }
 if ($EnforceOutboundBlock -and -not $RoutingEvidence) { throw '-EnforceOutboundBlock applies only to -RoutingEvidence.' }
+# Inference stays on this computer in workstation mode, so the egress controls are optional there.
+$strict = -not $LocalState -or $Isolated
 # RoutingEvidence is the step that produces the routing evidence; it sends no tools and one fixed prompt.
-if (-not $VerifyOnly -and -not $RoutingEvidence -and (-not $ApprovedLocalRouting -or -not $NetworkIsolationVerified)) {
+if ($strict -and -not $VerifyOnly -and -not $RoutingEvidence -and (-not $ApprovedLocalRouting -or -not $NetworkIsolationVerified)) {
     throw 'Interactive/CLI smoke launch requires approved routing and independently verified outbound isolation. Read docs/claude-compatibility.md.'
 }
-function Get-StateOutput([string]$Name, [switch]$Optional) {
-    $value = terraform "-chdir=$PSScriptRoot" output -raw $Name 2>$null
-    if ($LASTEXITCODE -ne 0 -or -not $value) {
-        if ($Optional) { return '' }
-        throw "Cannot read Terraform output: $Name (is compute enabled and state present?)"
-    }
-    return [string]$value
+$identity = Get-RuntimeIdentity $PSScriptRoot $LocalState
+if ($LocalState) {
+    if ($PSBoundParameters.ContainsKey('LocalPort') -and $LocalPort -ne $identity.Port) { throw 'LocalPort differs from the running local server' }
+    $LocalPort = $identity.Port
+    Assert-LocalServer $identity
 }
-$sha = Get-StateOutput 'model_artifact_sha256'
-$context = Get-StateOutput 'model_context_size'
-$alias = Get-StateOutput 'model_api_alias'
-$image = Get-StateOutput 'llama_image' -Optional
-$reasoning = Get-StateOutput 'llama_reasoning' -Optional
-if ($sha -cnotmatch '^[a-f0-9]{64}$' -or $context -notmatch '^[0-9]+$' -or
-    [int]$context -lt 2048 -or [int]$context -gt 262144 -or
-    $alias -cne ("local-{0}-c{1}" -f $sha,$context)) {
-    throw 'Invalid or inconsistent Terraform model identity'
-}
+$sha, $context, $alias, $image, $reasoning = $identity.Sha, $identity.Context, $identity.Alias, $identity.Image, $identity.Reasoning
 $baseUrl = "http://127.0.0.1:$LocalPort"
 $claudeVersion = ''
 if (-not $VerifyOnly) {
@@ -63,18 +60,18 @@ if (-not $VerifyOnly) {
         throw 'Existing nonlocal ANTHROPIC_BASE_URL; review approved configuration first.'
     }
     if (-not $IsWindows) { throw 'This launcher requires Windows for native routing verification.' }
-    if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    if ($strict -and ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         throw 'Run Claude Code in a non-elevated PowerShell; install the firewall rule separately as administrator.'
     }
     $claudeExe = Resolve-LocalClaudeExe $ClaudeExe
     $firewallRule = $null
-    if (-not $RoutingEvidence -or $EnforceOutboundBlock) {
+    if (($strict -and -not $RoutingEvidence) -or $EnforceOutboundBlock) {
         $firewallRule = Assert-ClaudeFirewall $claudeExe
     }
     $claudeVersion = ((& $claudeExe --version) -join ' ').Trim()
     if ($LASTEXITCODE -ne 0 -or -not $claudeVersion) { throw 'Cannot determine installed Claude Code version' }
     $claudeHash = (Get-FileHash -LiteralPath $claudeExe -Algorithm SHA256).Hash.ToLowerInvariant()
-    if (-not $RoutingEvidence) {
+    if ($strict -and -not $RoutingEvidence) {
         $evidence = Read-RoutingEvidence $RoutingEvidencePath
         Assert-RoutingEvidence $evidence $claudeExe $claudeVersion $claudeHash $alias $image $reasoning $LocalPort $firewallRule $EvidenceMaxAgeDays
     }
@@ -102,7 +99,7 @@ function Write-CompatEvidence {
     } | ConvertTo-Json | Set-Content -LiteralPath $evidenceFile -Encoding utf8
 }
 # All tests use synthetic prompts, fixed loopback, and never invoke model-generated tools.
-$checkArgs = @((Join-Path $PSScriptRoot 'compatibility_check.py'),'--sha256',$sha,'--context',$context,'--timeout',$TimeoutSeconds,'--port',$LocalPort)
+$checkArgs = @((Join-Path $PSScriptRoot 'compatibility_check.py'),'--sha256',$sha,'--context',$context,'--timeout',$TimeoutSeconds,'--port',$LocalPort,'--alias-prefix',$identity.Mode)
 $quick = Test-CompatEvidence
 if ($quick) {
     Write-Host "Matching full API evidence found (client $claudeVersion); verifying runtime identity only. Use -FullCheck to rerun the suite."
@@ -251,7 +248,7 @@ try {
         $null = New-Item -ItemType Directory -Path $smokeDir
         Push-Location $smokeDir
         $pushed = $true
-        $null = Assert-ClaudeFirewall $claudeExe
+        if ($strict) { $null = Assert-ClaudeFirewall $claudeExe }
         $reply = & $claudeExe --bare --model $alias --print --tools "" --max-turns 1 'Return exactly the word READY.'
         if ($LASTEXITCODE -ne 0 -or ($reply -join [Environment]::NewLine).Trim() -cne 'READY') {
             throw 'Synthetic Claude CLI smoke test failed'
@@ -264,7 +261,8 @@ try {
         # role=system message mid-conversation (HTTP 500 from the chat template) and user-level
         # context from unrelated projects reached the prompt. Pass assessment instructions explicitly,
         # e.g. -- --append-system-prompt '...'.
-        $null = Assert-ClaudeFirewall $claudeExe
+        if ($strict) { $null = Assert-ClaudeFirewall $claudeExe }
+        if ($LocalState) { Assert-LocalServer $identity }
         if ((Get-FileHash -LiteralPath $claudeExe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $claudeHash) { throw 'Claude executable changed before launch.' }
         & $claudeExe --bare --model $alias @ClaudeArgs
         if ($LASTEXITCODE -ne 0) { throw 'Claude Code exited unsuccessfully; no alternate provider attempted by wrapper.' }

@@ -1,15 +1,18 @@
 """Anthropic-compatible response contracts for the local model."""
 import json
+import ntpath
 import re
 from local_api import require
 
 STOP_REASONS = {"end_turn", "max_tokens", "stop_sequence", "tool_use"}
 
 
-def identity(api, sha, context):
+def identity(api, sha, context, prefix="local"):
+    """prefix: "local" is the AWS deployment, "workstation" is llm-local.ps1. Never interchangeable."""
+    require(prefix in ("local", "workstation"), "invalid runtime mode")
     require(isinstance(sha, str) and re.fullmatch(r"[a-f0-9]{64}", sha), "invalid expected artifact hash")
     require(type(context) is int and 2048 <= context <= 262144, "invalid expected context")
-    alias = f"local-{sha}-c{context}"
+    alias = f"{prefix}-{sha}-c{context}"
     health = api.get("/health")
     require(isinstance(health, dict) and health.get("status") == "ok", "inference not ready")
     models = api.get("/v1/models")
@@ -20,6 +23,8 @@ def identity(api, sha, context):
     require(isinstance(props, dict), "invalid server properties")
     # A split model is loaded from its first part; the prefix is still the full artifact identity.
     path = props.get("model_path")
+    if prefix == "workstation" and isinstance(path, str):
+        path = "/models/" + ntpath.basename(path)  # Any local folder; the name carries the identity.
     require(isinstance(path, str) and re.fullmatch(rf"/models/{sha}(-00001-of-000(0[2-9]|1[0-6]))?[.]gguf", path),
             "unexpected model path")
     require(props.get("total_slots") == 1, "unexpected slot count")

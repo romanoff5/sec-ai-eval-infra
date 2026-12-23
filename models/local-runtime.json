@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "build": "b13645",
+  "description": "llama.cpp Windows x64 CUDA 13.5 build used by llm-local.ps1.",
+  "files": [
+    {
+      "name": "llama-b13645-bin-win-cuda-13.5-x64.zip",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13645/llama-b13645-bin-win-cuda-13.5-x64.zip",
+      "sha256": "9cb726bfdb90b2652458cee3fa58985e18cf5580f2dde8b88f834a136513e4f7"
+    },
+    {
+      "name": "cudart-llama-bin-win-cuda-13.5-x64.zip",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13645/cudart-llama-bin-win-cuda-13.5-x64.zip",
+      "sha256": "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba"
+    }
+  ]
+}
