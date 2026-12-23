@@ -34,7 +34,7 @@ python llm_local.py vscode                  # the current folder
 python llm_local.py vscode --folder C:\work\project
 ~~~
 
-For a one-click desktop shortcut, use `pythonw.exe` with the arguments `<path>\llm_local.py vscode --desktop`. It opens no console, shows a small progress window (and any error), and reopens the last project. Use File > Open Folder in that window to change the project.
+For a one-click desktop shortcut, use `pythonw.exe` with the arguments `<path>\llm_local.py vscode --desktop`. It opens no console, shows a small progress window (and any error), and reopens the last project. Use File > Open Folder in that window to change the project. A second shortcut with `<path>\llm_local.py stop --desktop` stops the model, frees its memory and confirms it; closing VS Code does not stop the model.
 
 The command starts the model if it is not running (about a minute), then opens a separate VS Code window where the Claude Code extension uses the local model, with file edits, commands, permission prompts and the web tools. It needs VS Code with the Claude Code extension installed. The editor profile is in `homeDir\vscode` and Claude's own settings are in `homeDir\vscode-claude`, so your normal VS Code, Claude sign-in, plugins and hooks are not used or changed. Run the command again after changing the model or port. Settings you change in that window are kept. A VS Code window opened in the usual way is not connected to the local model.
 

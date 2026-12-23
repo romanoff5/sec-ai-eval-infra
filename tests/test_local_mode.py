@@ -485,6 +485,18 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(seen, ["Starting...", "Checking the model files...", "Loading the model...", "Opening VS Code..."])
         with patch.object(sys, "executable", str(self.home / "pythonw.exe")):
             self.assertEqual(llm_local.web_server(self.cfg)["command"], str(self.home / "python.exe"))
+        for running, expected in ((True, "stopped"), (False, "not running")):
+            with patch.object(llm_local, "is_running", return_value=running), patch.object(llm_local, "stop") as stop, \
+                    patch.object(llm_local, "show_message") as message:
+                self.assertEqual(self.run_cli("stop", "--desktop")[0], 0)
+                self.assertIn(expected, message.call_args.args[0])
+                with local_process.lock(self.home / "desktop.lock"):  # A start is still in progress.
+                    self.run_cli("stop", "--desktop")
+                self.assertIn("still starting", message.call_args.args[0])
+                self.assertEqual(stop.call_count, 1)
+                stop.side_effect = ValueError("did not stop")
+                self.assertEqual(self.run_cli("stop", "--desktop")[0], 1)
+                self.assertEqual((message.call_args.args[0], message.call_args.kwargs), ("did not stop", {"error": True}))
         first = local_process.lock(self.home / "x.lock")
         self.assertIsNone(local_process.lock(self.home / "x.lock"))
         first.close()

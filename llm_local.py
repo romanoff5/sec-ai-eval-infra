@@ -399,6 +399,28 @@ def desktop(work, home):
     return 1 if errors else 0
 
 
+def show_message(text, error=False):
+    import tkinter.messagebox
+    root = tkinter.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    (tkinter.messagebox.showerror if error else tkinter.messagebox.showinfo)("Local model", text, parent=root)
+    root.destroy()
+
+
+def desktop_stop(cfg):
+    """Stop from a shortcut without a console, and say what happened."""
+    held = local_process.lock(cfg.home / "desktop.lock")
+    if held is None:
+        show_message("The model is still starting. Wait until VS Code opens, then stop it.")
+        return
+    with held:
+        running = is_running(cfg)
+        with contextlib.redirect_stdout(Progress()):
+            stop(cfg)
+    show_message("The model is stopped and its memory is free." if running else "The model was not running.")
+
+
 def find_claude(configured):
     path = configured or shutil.which("claude")
     require(path and Path(path).is_file(), "Claude Code not found; install it or set localClaudeExe")
@@ -487,7 +509,7 @@ def dispatch(args, extra):
     elif command == "wait":
         wait(cfg)
     elif command == "stop":
-        stop(cfg)
+        (desktop_stop if args.desktop else stop)(cfg)
     elif command == "status":
         s = running_server(cfg)
         print(f"RUNNING  {s['alias']}  127.0.0.1:{s['port']}")
@@ -521,7 +543,7 @@ def main(argv=None):
     parser.add_argument("--model", help="Profile name (default: defaultModel in the config)")
     parser.add_argument("--config", type=Path, default=Path.home() / ".sec-ai-eval" / "local.config.json", help="Private configuration, never in Git")
     parser.add_argument("--folder", type=Path, default=Path("."), help="vscode: the folder to open")
-    parser.add_argument("--desktop", action="store_true", help="vscode: reopen the last project and show progress in a window (for a shortcut)")
+    parser.add_argument("--desktop", action="store_true", help="for shortcuts without a console: vscode reopens the last project behind a progress window, stop shows a confirmation")
     parser.add_argument("--allow-small-context", action="store_true", help="Accept a context that Claude Code refuses (API use only)")
     parser.add_argument("--full-check", action="store_true", help="claude: repeat the full API suite")
     parser.add_argument("--isolated", action="store_true", help="claude: no web tools; require the firewall rule and routing evidence")
@@ -536,8 +558,7 @@ def main(argv=None):
     except (ValueError, KeyError, TypeError, OSError, ContractError, subprocess.SubprocessError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         if args.desktop:  # No console to print to.
-            import tkinter.messagebox
-            tkinter.messagebox.showerror("Local model", str(exc))
+            show_message(str(exc), error=True)
         return 1
     except KeyboardInterrupt:
         return 130
