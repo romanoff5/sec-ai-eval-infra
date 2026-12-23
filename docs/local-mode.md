@@ -42,15 +42,9 @@ Web pages can contain text that tries to steer the model. Review what it propose
 
 The GPU takes as much of the model as fits, and the rest runs on the CPU. If free RAM is short, Windows reads model data from disk again and again, which is much slower; `check` warns about that. Close other programs or choose a smaller quantization. `extraServerArgs` passes further llama-server options.
 
-**Do not use `--moe-cache-fit` with build b13645:** with a small GPU cache it gave wrong answers and missed tool calls (live, 2026-12-23). Use the `--cpu-moe` options from the example config instead; with them, 192K context passed the API suite three times and a 154,000-token recall test at about 630 tokens/s. Earlier measurements, kept for comparison: Measured once on 2026-12-23 with Qwen4-35B-A3B UD-Q4_K_M at 131072 tokens, build b13645, on a PC with an 8 GB laptop GPU and 48 GB of RAM:
+The example config uses `--cpu-moe`, which keeps the expert weights in RAM and leaves the GPU for the context. Measured on 2026-12-23 with Qwen4-35B-A3B UD-Q4_K_M at 196608 tokens, build b13645, on a PC with an 8 GB laptop GPU and 48 GB of RAM: about 630 tokens/s reading a 154,000-token prompt, with 376 MiB of GPU memory and 2.9 GB of RAM left free. Close other large programs first.
 
-| Setting | Reading a 4K prompt | Writing |
-|---|---|---|
-| Default | 112 tokens/s | 10-18 tokens/s |
-| `--moe-cache-fit`, first request | 377 tokens/s | 15-16 tokens/s |
-| `--moe-cache-fit`, warmed up | 767 tokens/s | 18-22 tokens/s |
-
-It locks part of the model in RAM (15.6 GB in that test, which left 0.4 GB free), so close other large programs, or remove the option if the PC becomes slow to respond.
+**Do not use `--moe-cache-fit` with build b13645.** It reads short prompts faster, but with a small GPU cache the model missed tool calls and refused simple requests.
 
 ## Thinking is off by default
 
@@ -58,7 +52,7 @@ With thinking on, build b13645 sends stream blocks in an order that Claude Code 
 
 ## Validation
 
-Live on 2026-12-23: all seven API checks passed, and Claude Code 2.1.333 answered a question that needed one `search` and one `fetch` call correctly in about 40 seconds. Long sessions, compaction and `-Isolated` have not been tested.
+Live on 2026-12-23: all seven API checks passed, and Claude Code 2.1.333 answered a question that needed one `search` and one `fetch` call correctly in about 40 seconds. That run used 131072 tokens. At 196608 tokens with the example options, the API checks passed three times out of three, a Claude Code web task succeeded, and a fact hidden in a 154,000-token prompt was recalled correctly. Long sessions, compaction and `-Isolated` have not been tested.
 
 ## How it differs from AWS mode
 
