@@ -21,7 +21,7 @@ def select(paths):
             return set(JOBS)
         if path == "terraform.tfvars.example":
             selected.add("terraform")
-        elif path == ".terraform.lock.hcl" or path.endswith((".tf", ".tf.json", ".tftest.hcl", ".tftpl")):
+        elif path in (".terraform.lock.hcl", "chat_template.py", "models/server-flags.json") or path.endswith((".tf", ".tf.json", ".tftest.hcl", ".tftpl")):
             selected.update(("terraform", "python"))
         elif path.endswith(".ps1"):
             selected.add("powershell")

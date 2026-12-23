@@ -69,14 +69,22 @@ locals {
   ])]))
   # Normalize line endings: a CRLF checkout would otherwise produce a "#!/bin/bash<CR>" shebang
   # that never runs, leaving the instance without its deadline, idle and Spot handlers.
+  # server_flags and chat_template are shared with workstation mode (llm_local.py).
+  prepare = replace(templatefile("${path.module}/prepare.sh.tftpl", {
+    volume_id        = aws_ebs_volume.models.id
+    model_downloads  = local.model_downloads
+    model_filename   = local.model_cache_file
+    min_host_ram_mib = var.min_host_ram_mib
+    min_gpu_vram_mib = var.min_gpu_vram_mib
+    image            = var.llama_image
+    chat_template    = file("${path.module}/chat_template.py")
+  }), "\r\n", "\n")
   bootstrap = replace(templatefile("${path.module}/bootstrap.sh.tftpl", {
-    volume_id            = aws_ebs_volume.models.id
-    model_downloads      = local.model_downloads
+    prepare              = base64gzip(local.prepare)
     model_filename       = local.model_cache_file
     model_alias          = local.model_api_alias
-    min_host_ram_mib     = var.min_host_ram_mib
-    min_gpu_vram_mib     = var.min_gpu_vram_mib
     image                = var.llama_image
+    server_flags         = join(" ", jsondecode(file("${path.module}/models/server-flags.json")))
     context_size         = var.context_size
     reasoning            = var.reasoning
     gpu_layers           = var.gpu_layers

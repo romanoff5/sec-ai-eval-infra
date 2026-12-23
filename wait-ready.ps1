@@ -2,19 +2,15 @@
 [CmdletBinding()]
 param(
     [ValidateRange(1,1800)][int]$TimeoutSeconds = 900,
-    [ValidateRange(1024,65535)][int]$LocalPort = 8080,
-    # Workstation mode: state file written by llm-local.ps1.
-    [string]$LocalState
+    [ValidateRange(1024,65535)][int]$LocalPort = 8080
 )
 # PowerShell 7+. Read-only readiness and model identity check.
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'runtime-identity.ps1')
-$identity = Get-RuntimeIdentity $PSScriptRoot $LocalState
-if ($LocalState) { $LocalPort = $identity.Port }
+$identity = Get-RuntimeIdentity $PSScriptRoot
 $sha, $context = $identity.Sha, $identity.Context
 $clock = [Diagnostics.Stopwatch]::StartNew()
 while ($clock.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
-    if ($LocalState) { Assert-LocalServer $identity }  # Stop at once if the server exited.
     $ready = $false
     try {
         $remaining = [Math]::Max(1,[Math]::Ceiling($TimeoutSeconds - $clock.Elapsed.TotalSeconds))
@@ -29,5 +25,5 @@ while ($clock.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
     }
     Start-Sleep -Seconds ([Math]::Min(5,[Math]::Max(0,[Math]::Floor($TimeoutSeconds - $clock.Elapsed.TotalSeconds))))
 }
-Write-Error 'Inference readiness timeout; inspect the SSM tunnel and guest status, or llm-local.ps1 logs' -ErrorAction Continue
+Write-Error 'Inference readiness timeout; inspect the SSM tunnel and guest status' -ErrorAction Continue
 exit 1

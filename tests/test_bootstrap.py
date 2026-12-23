@@ -1,10 +1,20 @@
 """Offline bootstrap template and watchdog tests; no AWS, Docker or root required."""
+import base64
+import gzip
+import hashlib
+import json
 import os
 import pathlib
 import re
 import shutil
+import struct
 import subprocess
+import sys
+import tempfile
 import unittest
+from unittest.mock import patch
+
+import chat_template
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -42,30 +52,84 @@ VALUES = {
     "idle_timeout_minutes": "30",
     "session_idle_minutes": "120",
     "reasoning": "off",
+    "server_flags": " ".join(json.loads((ROOT / "models/server-flags.json").read_text(encoding="utf-8"))),
+    "chat_template": (ROOT / "chat_template.py").read_text(encoding="utf-8"),
 }
+SPLIT = {"prepare": "prepare.sh.tftpl"}  # Compressed inside the user data, so rendered separately.
 
 
-def render():
-    template = (ROOT / "bootstrap.sh.tftpl").read_text(encoding="utf-8")
-    # Only the simple interpolations in this template are supported here.
-    pattern = r"(?<!\$)\$\{([a-z_0-9]+)\}"
-    rendered = re.sub(pattern, lambda m: VALUES[m.group(1)], template)
-    return rendered.replace("$" + "$" + "{", "$" + "{").replace("%%{", "%{")
+def render(name="bootstrap.sh.tftpl"):
+    template = (ROOT / name).read_text(encoding="utf-8")
+    # Unescape first: values are inserted as they are, like Terraform does. Only simple
+    # interpolations are supported here.
+    def value(m):
+        if m.group(0) == "$" + "$" + "{":
+            return "$" + "{"
+        if m.group(1) in SPLIT:
+            data = gzip.compress(render(SPLIT[m.group(1)]).encode("utf-8"), mtime=0)
+            return base64.b64encode(data).decode("ascii")
+        return VALUES[m.group(1)]
+    return re.sub(r"\$\$\{|\$\{([a-z_0-9]+)\}", value, template.replace("%%{", "%{"))
 
 
 class BootstrapTests(unittest.TestCase):
     def test_template_binding(self):
-        template = (ROOT / "bootstrap.sh.tftpl").read_text(encoding="utf-8")
         main = (ROOT / "main.tf").read_text(encoding="utf-8")
-        keys = set(re.findall(r"(?<!\$)\$\{([a-z_0-9]+)\}", template))
-        self.assertEqual(keys, set(VALUES))
-        for key in keys:
-            self.assertRegex(main, rf"\b{key}\s*=")
+        used = set()
+        for name in ("bootstrap.sh.tftpl", "prepare.sh.tftpl"):
+            keys = set(re.findall(r"(?<!\$)\$\{([a-z_0-9]+)\}", (ROOT / name).read_text(encoding="utf-8")))
+            call = main[main.index(f'/{name}", {{'):]
+            bound = set(re.findall(r"^    ([a-z_0-9]+)\s*=", call[:call.index("\n  })")], re.M))
+            self.assertEqual(keys, bound, name)
+            used |= keys
+        self.assertEqual(used, set(VALUES) | set(SPLIT))
+
+    def test_prepare_script_is_unpacked_after_the_shutdown_guards(self):
+        rendered = render()
+        start = rendered.index("base64 -d <<'PREPARE'")
+        for guard in ("systemctl --no-block poweroff || true' ERR", "enable --now local-llm-deadline.timer"):
+            self.assertLess(rendered.index(guard), start)
+        block = rendered[start:rendered.index("\nPREPARE\n", start) + len("\nPREPARE\n")]
+        with tempfile.TemporaryDirectory() as tmp:
+            (pathlib.Path(tmp) / "s.sh").write_bytes(("set -Eeuo pipefail\n" + block.replace("/opt/local-llm/", "./")).encode())
+            subprocess.run([bash_path(), "./s.sh"], cwd=tmp, check=True, timeout=60)
+            self.assertEqual((pathlib.Path(tmp) / "prepare.sh").read_bytes().decode(), render("prepare.sh.tftpl"))
+
+    def test_user_data_fits_the_largest_split_model(self):
+        # Checksums do not compress; everything else in these lines repeats.
+        line = "{} 49392123904 " + "b" * 64 + "-00001-of-00016.gguf https://huggingface.co/unsloth/Some-Long-Model-Name-GGUF/resolve/" + "c" * 40 + "/UD-Q4_K_M/Some-Long-Model-Name-UD-Q4_K_M-{:05d}-of-00016.gguf"
+        lines = "\n".join(line.format(hashlib.sha256(bytes([n])).hexdigest(), n) for n in range(1, 17))
+        with patch.dict(VALUES, model_downloads=lines):
+            self.assertLess(len(render().encode("utf-8")), 16384)
+
+    def test_chat_template_step(self):
+        """The template step of prepare.sh, run with a synthetic model."""
+        script = render("prepare.sh.tftpl")
+        step = script[script.index("t=/opt/local-llm/template"):script.index("docker image inspect")]
+        for template, expected in (("x " + chat_template.EFFORT_RULE, "TEMPLATE_ARGS=--chat-template-file /template/chat.jinja\n"),
+                                   ("plain", "TEMPLATE_ARGS=\n"), (None, "TEMPLATE_ARGS=\n")):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                (root / "models").mkdir()
+                data = template.encode() if template else b""
+                entry = struct.pack("<Q", len(chat_template.KEY)) + chat_template.KEY + struct.pack("<IQ", 8, len(data)) + data
+                (root / "models" / VALUES["model_filename"]).write_bytes((b"GGUF" if template else b"BAD!") + entry)
+                text = step.replace("/opt/local-llm", "./opt").replace("/models/", "./models/")
+                text = "set -euo pipefail\nlogger() { echo \"$@\" >> log; }\npython3() { \"$PY\" \"$@\"; }\n" + text
+                (root / "s.sh").write_bytes(text.encode("utf-8"))
+                done = subprocess.run([bash_path(), "./s.sh"], cwd=tmp, env=dict(os.environ, PY=sys.executable), capture_output=True, text=True, timeout=60)
+                # Even an unreadable model must not fail this step: that would end a paid session.
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual((root / "opt/template/server.env").read_text(), expected)
+                self.assertEqual((root / "log").exists(), template is None)
+        unit = render()
+        self.assertIn("EnvironmentFile=/opt/local-llm/template/server.env", unit)
+        self.assertRegex(unit, r"-v /opt/local-llm/template:/template:ro .* --reasoning off \$TEMPLATE_ARGS\n")
 
     def test_reasoning_mode_reaches_llama_server(self):
         # llama.cpp b12855: "off" sets enable_thinking=false; live checks then passed without a stream shim.
         rendered = render()
-        self.assertIn("--jinja --reasoning off", rendered)
+        self.assertIn("--reasoning off $TEMPLATE_ARGS", rendered)
 
     def test_user_data_line_endings_enforced(self):
         # Windows checkouts with core.autocrlf=true produced a CRLF template; CRLF user data
@@ -81,8 +145,8 @@ class BootstrapTests(unittest.TestCase):
         bash = bash_path()
         self.assertIsNotNone(bash, "Git Bash/bash is required for offline validation (set SEC_AI_BASH)")
         rendered = render()
-        scripts = [rendered]
-        for marker in ("PREPARE", "READY", "WATCHDOG", "SPOT"):
+        scripts = [rendered, render("prepare.sh.tftpl")]
+        for marker in ("READY", "WATCHDOG", "SPOT"):
             scripts.append(re.search(
                 rf"<<'{marker}'\n(.*?)\n{marker}\n", rendered, re.S
             ).group(1))
@@ -91,7 +155,8 @@ class BootstrapTests(unittest.TestCase):
             subprocess.run([bash, "-n"], input=script.encode("utf-8"), check=True)
 
     def test_guardrails_present(self):
-        rendered = render()
+        self.assertLess(len(render().encode("utf-8")), 16384)
+        rendered = render() + render("prepare.sh.tftpl")
         self.assertIn("OnBootSec=8h", rendered)
         self.assertIn("TimeoutStartSec=90min", rendered)
         self.assertIn("OnFailure=local-llm-terminate.service", rendered)
@@ -110,7 +175,6 @@ class BootstrapTests(unittest.TestCase):
         self.assertIn("Actual available memory below reviewed sizing thresholds", rendered)
         self.assertIn("Insufficient free model disk space", rendered)
         self.assertIn("--alias local-" + "a" * 64 + "-c32768", rendered)
-        self.assertLess(len(rendered.encode("utf-8")), 16384)
         self.assertIn("Unexpected files under unmounted /models", rendered)
         self.assertIn("--log-opt max-size=10m", rendered)
         # The API has no key: do not let arbitrary web pages reach it through the tunnel.

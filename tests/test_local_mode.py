@@ -4,25 +4,31 @@ import hashlib
 import http.server
 import io
 import json
+import os
 import pathlib
 import shutil
+import socket
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
+import time
 import unittest
 import zipfile
 from unittest.mock import patch
 
 import chat_template
+import llm_local
+import local_process
 import model_store
 import web_tools
 from api_contract import identity
 from local_api import ContractError
 from model_manager import artifact_id, estimate, terraform_vars, validate
 from test_compatibility import CTX, SHA, fake_api
-from test_launch_stabilization import ROOT, function
+from test_launch_stabilization import ROOT
 from test_split_models import PROFILE, manifest
 
 
@@ -109,17 +115,34 @@ class StoreTests(unittest.TestCase):
             model_store.HttpsOnly().redirect_request(None, None, 302, "", {}, "http://example.com/")
 
     def test_runtime_is_checked_and_unpacked(self):
-        blob = io.BytesIO()
-        with zipfile.ZipFile(blob, "w") as z:
+        windows, linux = io.BytesIO(), io.BytesIO()
+        with zipfile.ZipFile(windows, "w") as z:
             z.writestr("llama-server.exe", b"synthetic")
-        spec = {"build": "b1", "files": [{"name": "r.zip", "url": "https://x/r.zip", "sha256": hashlib.sha256(blob.getvalue()).hexdigest()}]}
-        home = self.cache.parent
-        with contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaisesRegex(ValueError, "integrity"):
-                model_store.runtime(home, spec, lambda u, o: Response(b"wrong"))
-            folder, count = model_store.runtime(home, spec, lambda u, o: Response(blob.getvalue()))
-        self.assertEqual(((folder / "llama-server.exe").read_bytes(), count), (b"synthetic", 1))
-        self.assertEqual(model_store.runtime(home, spec, None)[1], 0)
+        with tarfile.open(fileobj=linux, mode="w:gz") as z:
+            info = tarfile.TarInfo("llama-b1/llama-server")
+            info.size, info.mode = 9, 0o755
+            z.addfile(info, io.BytesIO(b"synthetic"))
+        spec = {"build": "b1", "platforms": {
+            system: {"server": server, "files": [{"name": name, "url": "https://x/" + name, "sha256": hashlib.sha256(data.getvalue()).hexdigest()}]}
+            for system, server, name, data in (("win32", "llama-server.exe", "r.zip", windows), ("linux", "llama-server", "r.tar.gz", linux))}}
+        for system, data in (("win32", windows), ("linux", linux)):
+            home = self.cache.parent / system
+            home.mkdir()
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaisesRegex(ValueError, "integrity"):
+                    model_store.runtime(home, spec, lambda u, o: Response(b"wrong"), system)
+                self.assertIsNone(model_store.server_path(home, spec, system))
+                server, count = model_store.runtime(home, spec, lambda u, o: Response(data.getvalue()), system)
+            self.assertEqual((server.read_bytes(), count), (b"synthetic", 1))
+            self.assertEqual(model_store.runtime(home, spec, None, system), (server, 0))
+        with self.assertRaisesRegex(ValueError, "No pinned"):
+            model_store.runtime(self.cache.parent, spec, None, "darwin")
+
+    def test_pinned_builds(self):
+        for system in ("win32", "linux"):
+            for item in llm_local.RUNTIME["platforms"][system]["files"]:
+                self.assertEqual(item["url"], f"https://github.com/ggml-org/llama.cpp/releases/download/{llm_local.RUNTIME['build']}/{item['name']}")
+                self.assertRegex(item["sha256"], "^[a-f0-9]{64}$")
 
 
 class LocalOnlyManifestTests(unittest.TestCase):
@@ -218,137 +241,255 @@ class ChatTemplateTests(unittest.TestCase):
     TEMPLATE = ("{%- if x -%}\n" + chat_template.CONTENT_RULE + " ~ item) -}}\n            {%- endif -%}\n{%- endif -%}\n"
                 "{{- " + chat_template.EFFORT_RULE + " with') -}}\n")
 
-    @staticmethod
-    def gguf(template, version=3):
+    def run_on(self, template, damage=lambda data: data):
         text = lambda value: struct.pack("<Q", len(value.encode())) + value.encode()
-        pairs = [text("general.architecture") + struct.pack("<I", 8) + text("qwen"),
-                 text("a.count") + struct.pack("<II", 4, 7), text("a.flag") + struct.pack("<I?", 7, True),
-                 text("tokenizer.tokens") + struct.pack("<IIQ", 9, 8, 2) + text("a") + text("bc"),
-                 text("tokenizer.types") + struct.pack("<IIQ", 9, 5, 3) + struct.pack("<3i", 1, 2, 3)]
+        data = b"GGUF" + struct.pack("<IQQ", 3, 0, 2) + text("general.name") + struct.pack("<I", 8) + text("tokenizer.chat_template")
         if template is not None:
-            pairs.append(text(chat_template.KEY) + struct.pack("<I", 8) + text(template))
-        return b"GGUF" + struct.pack("<IQQ", version, 0, len(pairs)) + b"".join(pairs)
-
-    def run_main(self, data):
+            data += text("tokenizer.chat_template") + struct.pack("<I", 8) + text(template)
         with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            sha = hashlib.sha256(data).hexdigest()
-            (root / f"{sha}.gguf").write_bytes(data)
-            (root / "p.json").write_text(json.dumps({"model_sha256": sha, "model_size_bytes": len(data),
-                "model_url": "https://huggingface.co/x/y/resolve/" + "a" * 40 + "/m.gguf"}), encoding="utf-8")
-            out, err = io.StringIO(), io.StringIO()
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                code = chat_template.main(["--profile", str(root / "p.json"), "--cache", tmp, "--out", str(root / "t.jinja")])
-            written = (root / "t.jinja").read_bytes().decode() if (root / "t.jinja").exists() else None
-        return code, out.getvalue(), written
+            model, out = pathlib.Path(tmp) / "m.gguf", pathlib.Path(tmp) / "t.jinja"
+            model.write_bytes(damage(data))
+            changed = chat_template.write(model, out)
+            return changed, out.read_bytes().decode() if out.exists() else None
 
     def test_known_rules_are_adjusted(self):
-        code, out, written = self.run_main(self.gguf(self.TEMPLATE))
-        self.assertEqual(code, 0)
-        self.assertTrue(json.loads(out)["template"].endswith("t.jinja"))
-        self.assertTrue(written.startswith(chat_template.EFFORT_FIX))
+        changed, written = self.run_on(self.TEMPLATE)
+        self.assertTrue(changed and written.startswith(chat_template.EFFORT_FIX))
         self.assertLess(written.index("'tool_reference'"), written.index("Unexpected content part type"))
         # Nothing else changed.
         self.assertEqual(written.replace(chat_template.EFFORT_FIX, "").replace(chat_template.CONTENT_FIX, ""), self.TEMPLATE)
-        self.assertIsNone(chat_template.adjust("{{ messages }}"))
 
     def test_other_models_keep_their_template(self):
-        for template in ("{{ messages }}", None):
-            code, out, written = self.run_main(self.gguf(template))
-            self.assertEqual((code, json.loads(out)["template"], written), (0, None, None))
+        for template in ("{{ messages }}", None):  # The key as a mere value is not a match.
+            self.assertEqual(self.run_on(template), (False, None))
 
-    def test_damaged_header_stops_the_start(self):
-        good = self.gguf(self.TEMPLATE)
-        for bad in (good[:200], self.gguf("x", version=99), b"NOPE" + good[4:]):
-            code, _, written = self.run_main(bad)
-            self.assertEqual((code, written), (1, None))
-        text = (ROOT / "llm-local.ps1").read_text(encoding="utf-8")
-        start = text[text.index("function Invoke-Start("):text.index("function Invoke-Stop(")]
-        self.assertLess(start.index("$Store verify"), start.index("chat_template.py"))
-        self.assertLess(start.index("Could not read the chat template"), start.index("Start-Process -FilePath"))
+    def test_damaged_file_is_an_error(self):
+        for damage in (lambda d: d[:-5], lambda d: b"NOPE" + d[4:]):
+            with self.assertRaises(ValueError):
+                self.run_on(self.TEMPLATE, damage)
+
+
+class ProcessTests(unittest.TestCase):
+    """Runs real processes on the current system (Windows or Linux)."""
+
+    def test_detached_process(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        self.assertTrue(local_process.port_free(port))
+        code = f"import socket,time; s=socket.socket(); s.bind(('127.0.0.1',{port})); s.listen(); time.sleep(60)"
+        # sys.executable may be a venv launcher that starts another process; use the real one.
+        pid = local_process.start_detached([getattr(sys, "_base_executable", sys.executable), "-c", code])
+        name, started = local_process.process(pid)
+        try:
+            self.assertTrue(name.startswith("python"), name)
+            deadline = time.monotonic() + 20
+            while not local_process.listeners(port, pid) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertEqual(local_process.listeners(port, pid), [("127.0.0.1", pid)])
+            self.assertFalse(local_process.port_free(port))
+            self.assertEqual(local_process.process(pid), (name, started))
+            # From another process's point of view the port belongs to someone else.
+            self.assertNotEqual(local_process.listeners(port, os.getpid()), [("127.0.0.1", os.getpid())])
+        finally:
+            self.assertTrue(local_process.stop(pid, started))
+        self.assertIsNone(local_process.process(pid))
+        self.assertEqual(local_process.listeners(port, pid), [])
+
+    def test_memory(self):
+        total, free = local_process.memory_mib()
+        self.assertTrue(0 < free < total)
 
 
 class OperatorTests(unittest.TestCase):
+    PROFILE = {"local_only": True, "context_size": 131072, "model_size_bytes": 35_000_000_000, "min_gpu_vram_mib": 4096,
+               "min_host_ram_mib": 32000, "gpu_layers": "auto", "model_sha256": SHA}
+    FACTS = {"gpus": 1, "gpu_free": 6000, "ram_total": 48000, "ram_free": 40000, "runtime": True, "missing": 0, "port_free": True}
+    STATE = {"schema_version": 1, "mode": "workstation", "process_id": 41, "started_utc": "2026-12-23T10:00:00.1234567Z", "sha256": SHA,
+             "context": 131072, "alias": f"workstation-{SHA}-c131072", "build": "b", "reasoning": "off", "port": 8081}
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = pathlib.Path(temp.name).resolve() / "home"
+        (self.home / "profiles").mkdir(parents=True)
+        self.config = self.home / "local.config.json"
+        self.config.write_text(json.dumps({"homeDir": str(self.home), "defaultModel": "m", "searchUrl": "http://127.0.0.1:8888"}), encoding="utf-8-sig")
+        self.cfg = llm_local.Config(self.config)
+
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = llm_local.main(["--config", str(self.config), *argv])
+        return code, out.getvalue(), err.getvalue()
+
     def test_no_aws_or_terraform_path(self):
-        code = "\n".join(line for line in (ROOT / "llm-local.ps1").read_text(encoding="utf-8").splitlines()
-                         if not line.lstrip().startswith("#"))
-        self.assertNotRegex(code, r"(?mi)^\s*(\$\w+\s*=\s*)?(aws|terraform)\s")
-        self.assertNotRegex(code, r"connect\.ps1|start-session|llm\.ps1'")
+        for name in ("llm_local.py", "local_process.py", "model_store.py"):
+            code = (ROOT / name).read_text(encoding="utf-8")
+            self.assertNotRegex(code, r"""['"](aws|terraform)['"]|connect\.ps1|start-session|llm\.ps1['"]""", name)
 
-    def test_client_requests_no_effort_when_thinking_is_off(self):
-        text = (ROOT / "claude-local.ps1").read_text(encoding="utf-8")
-        block = text[text.index("if ($reasoning -eq 'off') {"):text.index("# Pure verdict (unit-tested)")]
-        self.assertIn("$settings.CLAUDE_CODE_EFFORT_LEVEL = 'unset'", block)
-        self.assertIn("$settings.MAX_THINKING_TOKENS = '0'", block)
-        self.assertGreater(text.index("foreach ($key in $settings.Keys)"), text.index(block))
-
-    def test_firewall_and_evidence_still_required_for_aws(self):
-        text = (ROOT / "claude-local.ps1").read_text(encoding="utf-8")
-        self.assertIn("$strict = -not $LocalState -or $Isolated", text)
-        self.assertEqual(text.count("if ($strict) { $null = Assert-ClaudeFirewall $claudeExe }"), 2)
+    def test_verdicts(self):
+        self.assertEqual({r[1] for r in llm_local.verdicts(self.PROFILE, self.FACTS)}, {"PASS"})
+        bad = dict(self.FACTS, ram_free=9000, missing=1, gpu_free=100)
+        self.assertEqual({n: s for n, s, _ in llm_local.verdicts(self.PROFILE, bad) if s != "PASS"},
+                         {"gpu": "FAIL", "memory_free": "WARN", "model_files": "FAIL"})
+        small = dict(self.PROFILE, context_size=65536)
+        self.assertEqual([dict((n, s) for n, s, _ in llm_local.verdicts(small, self.FACTS, allow))["context"] for allow in (False, True)], ["FAIL", "PASS"])
 
     @unittest.skipUnless(shutil.which("pwsh"), "PowerShell 7 required")
-    def test_commands(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            state = pathlib.Path(tmp) / "state.json"
-            good = {"schema_version": 1, "mode": "workstation", "process_id": 1, "started_utc": "2026-12-23T10:00:00.1234567Z",
-                    "sha256": SHA, "context": 131072, "alias": f"workstation-{SHA}-c131072", "build": "b", "reasoning": "off", "port": 8081}
-            state.write_text(json.dumps(good), encoding="utf-8")
-            script = "\n".join([
-                "$ErrorActionPreference = 'Stop'", "$Build = 'b1'",
-                f". '{(ROOT / 'client-limits.ps1').as_posix()}'", f". '{(ROOT / 'runtime-identity.ps1').as_posix()}'",
-                function("llm-local.ps1", "Get-LocalVerdicts"), "function Get-LocalReasoning($p) { if ($p.reasoning) { $p.reasoning } else { 'off' } }", function("llm-local.ps1", "Get-LocalServerArgs"),
-                "function terraform { throw 'TERRAFORM' }", "function aws { throw 'AWS' }", """
-$profile1 = '{"local_only":true,"context_size":131072,"model_size_bytes":35000000000,"min_gpu_vram_mib":4096,"min_host_ram_mib":32000,"gpu_layers":"auto","reasoning":"off"}' | ConvertFrom-Json
-$facts = [pscustomobject]@{ GpuCount=1; GpuFreeMib=6000; RamTotalMib=48000; RamFreeMib=40000; RuntimePresent=$true; MissingFiles=0; PortFree=$true }
-($(Get-LocalVerdicts $profile1 $facts $false) | Where-Object Status -ne 'PASS' | Measure-Object).Count
-$facts.RamFreeMib = 9000; $facts.MissingFiles = 1; $facts.GpuFreeMib = 100
-(Get-LocalVerdicts $profile1 $facts $false | Where-Object Status -ne 'PASS' | ForEach-Object { $_.Check + '=' + $_.Status }) -join ' '
-(Get-LocalServerArgs $profile1 'C:\\m.gguf' 8081 'al' @('--threads','8')) -join ' '
-""", f"$id = Get-RuntimeIdentity 'x' '{state.as_posix()}'", """
-"$($id.Mode) $($id.Port) $($id.StartedUtc)"
-function Get-Process { [pscustomobject]@{ ProcessName = 'llama-server'; StartTime = [datetime]::Parse('2026-12-23T10:00:00.1234567Z', $null, 'RoundtripKind') } }
-$script:owner = 1
-function Get-NetTCPConnection { [pscustomobject]@{ OwningProcess = $script:owner; LocalAddress = '127.0.0.1' } }
-Assert-LocalServer $id; 'OWNED'
-$script:owner = 2; try { Assert-LocalServer $id } catch { $_.Exception.Message }
-function Get-Process { }
-try { Assert-LocalServer $id } catch { 'STOPPED' }
-"""])
-            path = pathlib.Path(tmp) / "t.ps1"
-            path.write_bytes(script.encode("utf-8"))
-            out = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(path)], capture_output=True, timeout=60)
-            self.assertEqual(out.returncode, 0, out.stderr.decode(errors="replace"))
-        lines = out.stdout.decode().splitlines()
-        self.assertEqual(lines[0], "0")
-        self.assertEqual(lines[1], "gpu=FAIL memory_free=WARN model_files=FAIL")
-        self.assertIn("--host 127.0.0.1 --port 8081", lines[2])
-        self.assertTrue(lines[2].endswith("--jinja --reasoning off --offline --threads 8"))
-        self.assertEqual(lines[3:], ["workstation 8081 2026-12-23T10:00:00.1234567Z", "OWNED", "Port 8081 is used by another program", "STOPPED"])
+    def test_context_limits_match_the_aws_launcher(self):
+        sizes = (4096, 32768, 116383, 116384, 131072, 196608, 262144)
+        script = f". '{(ROOT / 'client-limits.ps1').as_posix()}'; foreach ($n in {','.join(map(str, sizes))}) {{ $l = Get-ClaudeContextLimits $n; \"$($l.MaxOutput) $($l.Required)\" }}"
+        out = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.stdout.splitlines(), ["{output} {required}".format(**llm_local.claude_limits(n)) for n in sizes])
+        self.assertIn("[Math]::Max($limits.MinCompact, [Math]::Floor([int]$context * 0.75))", (ROOT / "claude-local.ps1").read_text(encoding="utf-8"))
 
-    @unittest.skipUnless(shutil.which("pwsh"), "PowerShell 7 required")
+    def test_server_command(self):
+        command = llm_local.server_command("srv", "m.gguf", self.PROFILE, 8081, "t.jinja", ["--threads", "8"])
+        text = " ".join(command)
+        self.assertIn("--host 127.0.0.1 --port 8081 --cors-origins localhost --no-ui --no-slots", text)
+        self.assertIn(f"--alias workstation-{SHA}-c131072", text)
+        self.assertTrue(text.endswith("--reasoning off --offline --chat-template-file t.jinja --threads 8"))
+        # The same options reach the AWS server through Terraform.
+        self.assertIn('jsondecode(file("${path.module}/models/server-flags.json"))', (ROOT / "main.tf").read_text(encoding="utf-8"))
+        self.assertIn("${server_flags}", (ROOT / "bootstrap.sh.tftpl").read_text(encoding="utf-8"))
+
+    def test_recorded_server_must_own_the_port(self):
+        good, mine = ("llama-server", self.STATE["started_utc"]), [("127.0.0.1", 41)]
+        cases = [(good, mine, None), (good, [], None), (good, [("127.0.0.1", 7)], "another program"), (good, [("0.0.0.0", 41)], "another program"),
+                 (good, mine + [("127.0.0.1", None)], "another program"), (None, [], "not running"), (("other", good[1]), mine, "not running"),
+                 (("llama-server", "later"), mine, "not running")]
+        self.cfg.state.write_text(json.dumps(self.STATE), encoding="utf-8")
+        for process, listeners, error in cases:
+            with patch.object(local_process, "process", return_value=process), patch.object(local_process, "listeners", return_value=listeners):
+                if error:
+                    with self.assertRaisesRegex(ValueError, error):
+                        llm_local.running_server(self.cfg)
+                else:
+                    self.assertEqual(llm_local.running_server(self.cfg)["port"], 8081)
+        for change in ({"mode": "local"}, {"alias": f"local-{SHA}-c131072"}, {"context": "131072"}, {"schema_version": 2}):
+            self.cfg.state.write_text(json.dumps({**self.STATE, **change}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                llm_local.read_state(self.cfg)
+
+    @unittest.skipUnless(sys.platform == "win32" and shutil.which("pwsh"), "Windows PowerShell 7 required")
+    def test_powershell_reads_the_same_state(self):
+        """claude-local.ps1 -LocalState serves --isolated, so it must accept what llm_local.py writes."""
+        pid = os.getpid()
+        name, started = local_process.process(pid)
+        self.cfg.state.write_text(json.dumps({**self.STATE, "process_id": pid, "started_utc": started}), encoding="utf-8")
+        script = (f". '{ROOT / 'runtime-identity.ps1'}'; $id = Get-RuntimeIdentity . '{self.cfg.state}'; $p = Get-Process -Id $id.ProcessId; "
+                  "\"$($id.Mode) $($id.Port) $($p.StartTime.ToUniversalTime().ToString('o') -ceq $id.StartedUtc)\"")
+        out = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.stdout.strip(), "workstation 8081 True", out.stderr)
+
+    def test_claude_environment(self):
+        env = llm_local.claude_env(self.STATE, {"PATH": "p", "NO_PROXY": "a"})
+        self.assertEqual((env["PATH"], env["NO_PROXY"], env["ANTHROPIC_BASE_URL"]), ("p", "a,127.0.0.1,localhost", "http://127.0.0.1:8081"))
+        self.assertEqual({v for k, v in env.items() if k.endswith("_MODEL")}, {self.STATE["alias"]})
+        self.assertEqual((env["CLAUDE_CODE_EFFORT_LEVEL"], env["MAX_THINKING_TOKENS"]), ("unset", "0"))
+        self.assertEqual((env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"]), ("100000", "16384"))
+        self.assertNotIn("CLAUDE_CODE_EFFORT_LEVEL", llm_local.claude_env({**self.STATE, "reasoning": "auto"}, {}))
+
+    def test_claude_launch(self):
+        exe = self.home / "claude.exe"
+        exe.write_bytes(b"")
+        self.cfg.claude_exe = str(exe)
+        calls, checks = [], []
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLAUDE_"))}
+        def launch(extra=(), full=False, passes=True, **environ):
+            with patch.object(llm_local, "running_server", return_value=self.STATE), patch.object(llm_local, "ROOT", self.home), \
+                    patch.object(llm_local, "api_check", side_effect=lambda s, quick: checks.append(quick) or passes), \
+                    patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "2.1 (Claude Code)")), \
+                    patch.object(subprocess, "call", side_effect=lambda c, env: calls.append((c, env)) or 5), \
+                    patch.object(llm_local.signal, "signal"), patch.dict(os.environ, {**clean, **environ}, clear=True), contextlib.redirect_stdout(io.StringIO()):
+                return llm_local.claude(self.cfg, list(extra), full)
+        self.assertEqual(launch(["--continue"]), 5)
+        command = calls[0][0]
+        self.assertEqual(command[1:4], ["--bare", "--model", self.STATE["alias"]])
+        self.assertEqual(command[-2:], ["--strict-mcp-config", "--continue"])
+        tools = json.loads(pathlib.Path(command[command.index("--mcp-config") + 1]).read_text(encoding="utf-8"))
+        self.assertEqual(tools["mcpServers"]["web"]["args"][1:], ["--search-url", "http://127.0.0.1:8888"])
+        launch()
+        launch(full=True)
+        self.assertEqual(checks, [False, True, False])  # Full suite once, then identity only, then on request.
+        with self.assertRaisesRegex(ValueError, "will not start"):
+            launch(passes=False)
+        launch()
+        self.assertEqual(checks[-1], False)  # A failure discards the earlier evidence.
+        for name, value in (("CLAUDE_CODE_USE_BEDROCK", "1"), ("ANTHROPIC_BASE_URL", "https://example.com")):
+            count = len(calls)
+            with self.assertRaises(ValueError):
+                launch(**{name: value})
+            self.assertEqual(len(calls), count)
+
+    def test_isolated_mode_keeps_the_firewall_and_evidence_checks(self):
+        text = (ROOT / "claude-local.ps1").read_text(encoding="utf-8")
+        self.assertEqual(text.count("        $null = Assert-ClaudeFirewall $claudeExe\n"), 2)
+        self.assertNotIn("$strict", text)
+        self.cfg.evidence = "C:\\it's.json"
+        with patch.object(local_process, "WINDOWS", True), patch.object(subprocess, "call", return_value=0) as call:
+            llm_local.isolated(self.cfg, ["-p", "it's"], False)
+        script = call.call_args.args[0][-1]
+        self.assertIn("-ApprovedLocalRouting -NetworkIsolationVerified -RoutingEvidencePath 'C:\\it''s.json'", script)
+        self.assertTrue(script.endswith("-ClaudeArgs @('-p','it''s')"))
+        with patch.object(local_process, "WINDOWS", False), self.assertRaisesRegex(ValueError, "firewall"):
+            llm_local.isolated(self.cfg, [], False)
+
     def test_desktop_config(self):
-        script = "\n".join([function("llm-local.ps1", "Get-DesktopConfig"),
-            f"$p = [pscustomobject]@{{ model_sha256 = '{SHA}'; context_size = 196608 }}",
-            "foreach ($url in 'http://127.0.0.1:8888', '') {",
-            "Get-DesktopConfig $p 'm-192k' 8081 'C:\\py.exe' 'C:\\w.py' $url | ConvertTo-Json -Depth 6 -Compress }"])
-        out = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, timeout=60)
-        self.assertEqual(out.returncode, 0, out.stderr.decode(errors="replace"))
-        first, second = map(json.loads, out.stdout.decode().splitlines())
-        self.assertEqual(first["inferenceGatewayBaseUrl"], "http://127.0.0.1:8081")
+        (self.home / "profiles/m.tfvars.json").write_text(json.dumps(self.PROFILE), encoding="utf-8")
+        self.assertEqual(self.run_cli("desktop-config")[0], 0)
+        data = json.loads((self.home / "claude-desktop.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["inferenceGatewayBaseUrl"], "http://127.0.0.1:8081")
         # The name must be the alias that `start` gives the server.
-        self.assertEqual([m["name"] for m in first["inferenceModels"]], [f"workstation-{SHA}-c196608"])
-        self.assertEqual(first["managedMcpServers"][0]["args"][1:], ["--search-url", "http://127.0.0.1:8888"])
-        self.assertEqual(len(second["managedMcpServers"][0]["args"]), 1)
-        self.assertIs(first["toolSearchEnabled"], False)
+        self.assertEqual([m["name"] for m in data["inferenceModels"]], [f"workstation-{SHA}-c131072"])
+        self.assertEqual(data["managedMcpServers"][0]["args"], [str(ROOT / "web_tools.py"), "--search-url", "http://127.0.0.1:8888"])
+        self.assertIs(data["toolSearchEnabled"], False)
 
-    def test_server_flags_match_the_aws_deployment(self):
-        unit = (ROOT / "bootstrap.sh.tftpl").read_text(encoding="utf-8")
-        local = (ROOT / "llm-local.ps1").read_text(encoding="utf-8")
-        for flags in ("--cors-origins localhost --no-ui --no-slots", "--parallel 1", "--metrics --flash-attn on",
-                      "--cache-type-k q8_0 --cache-type-v q8_0"):
-            self.assertIn(flags, unit)
-            self.assertIn("'" + flags.replace(" ", "','") + "'", local)
+    def test_command_line_errors(self):
+        for argv, message in ((["status"], "not running"), (["check"], "profile not found"), (["check", "--model", "../x"], "valid profile name"),
+                              (["stop", "--", "x"], "Only claude"), (["wait"], "not running")):
+            code, _, err = self.run_cli(*argv)
+            self.assertEqual(code, 1)
+            self.assertIn(message, err)
+        self.config.write_text('{"homeDir": "relative"}', encoding="utf-8")
+        self.assertIn("absolute path", self.run_cli("models")[2])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "The stand-in server is a Linux script; Windows is checked live")
+    def test_whole_cycle_on_linux(self):
+        model = b"GGUF" + struct.pack("<Q", 23) + b"tokenizer.chat_template" + struct.pack("<IQ", 8, 1) + b"x"
+        sha = hashlib.sha256(model).hexdigest()
+        profile = {**self.PROFILE, "model_sha256": sha, "model_size_bytes": len(model),
+                   "model_url": "https://huggingface.co/x/y/resolve/" + "a" * 40 + "/m.gguf"}
+        (self.home / "profiles/m.tfvars.json").write_text(json.dumps(profile), encoding="utf-8")
+        (self.home / "models").mkdir()
+        (self.home / f"models/{sha}.gguf").write_bytes(model)
+        folder = self.home / f"runtime-{llm_local.RUNTIME['build']}" / "llama"
+        folder.mkdir(parents=True)
+        server = folder / "llama-server"
+        server.write_text(f"""#!{sys.executable}
+import http.server, json, sys
+a = sys.argv; get = lambda k: a[a.index(k) + 1]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_): pass
+    def do_GET(self):
+        d = json.dumps({{"/health": {{"status": "ok"}}, "/v1/models": {{"data": [{{"id": get("--alias")}}]}}, "/props": {{"model_path": get("-m"),
+            "total_slots": 1, "default_generation_settings": {{"n_ctx": int(get("--ctx-size"))}}}}}}[self.path]).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(d))); self.end_headers(); self.wfile.write(d)
+http.server.HTTPServer((get("--host"), int(get("--port"))), H).serve_forever()
+""", encoding="utf-8")
+        server.chmod(0o755)
+        with patch.object(llm_local, "gpu_free_mib", return_value=[6000]), patch.object(local_process, "memory_mib", return_value=(48000, 40000)):
+            code, out, err = self.run_cli("start")
+            self.assertEqual(code, 0, out + err)
+            try:
+                self.assertIn("already running", self.run_cli("start")[2])
+                code, out, err = self.run_cli("wait")
+                self.assertEqual((code, "Ready" in out), (0, True), out + err)
+                self.assertIn("RUNNING", self.run_cli("status")[1])
+            finally:
+                self.assertIn("stopped", self.run_cli("stop")[1])
+        self.assertEqual(self.run_cli("status")[0], 1)
 
 
 if __name__ == "__main__":

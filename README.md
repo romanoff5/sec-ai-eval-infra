@@ -20,12 +20,12 @@ See [Daily operations](docs/operations.md) for one-time setup (private `llm.conf
 
 ## Local mode (no AWS)
 
-`llm-local.ps1` runs a model on your own Windows PC with an NVIDIA GPU and connects Claude Code to it, with web search and page-fetch tools. See [Local mode](docs/local-mode.md).
+`llm_local.py` runs a model on your own Windows or Linux PC with an NVIDIA GPU and connects Claude Code to it, with web search and page-fetch tools. See [Local mode](docs/local-mode.md).
 
 ~~~powershell
-.\llm-local.ps1 start
-.\llm-local.ps1 wait
-.\llm-local.ps1 claude
+python llm_local.py start
+python llm_local.py wait
+python llm_local.py claude
 ~~~
 
 ## Pilot configuration

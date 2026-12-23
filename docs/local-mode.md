@@ -1,10 +1,10 @@
-# Local mode (llm-local.ps1)
+# Local mode (llm_local.py)
 
-Runs the model on your own Windows PC and connects Claude Code to it. No AWS account, Terraform or tunnel is involved. After the download, the model itself works offline; the web tools need internet access.
+Runs the model on your own PC, with Windows or Linux and an NVIDIA GPU, and connects Claude Code to it. No AWS account, Terraform or tunnel is involved. After the download, the model itself works offline; the web tools need internet access.
 
 ## Set up once
 
-1. Install PowerShell 7, Python 3.11 or later, Claude Code and a current NVIDIA driver.
+1. Install Python 3.11 or later, Claude Code and a current NVIDIA driver.
 2. Copy [local.config.example.json](local.config.example.json) to `$HOME\.sec-ai-eval\local.config.json` and set `homeDir`. Everything is kept in that folder: `profiles`, `models`, the llama.cpp build and the server output.
 3. Create a manifest with `"local_only": true` and no `image` (see [model management](model-management.md)), then export it into `homeDir\profiles` with your PC's own memory sizes:
 
@@ -17,22 +17,22 @@ python model_manager.py export --manifest $HOME\.sec-ai-eval\local\profiles\MODE
 ## Daily use
 
 ~~~powershell
-.\llm-local.ps1 check     # memory, GPU and files
-.\llm-local.ps1 fetch     # first time only: llama.cpp build and model, asks first
-.\llm-local.ps1 start
-.\llm-local.ps1 wait
-.\llm-local.ps1 claude    # from the folder you want to work in
-.\llm-local.ps1 stop      # frees the memory; model files stay
+python llm_local.py check     # memory, GPU and files
+python llm_local.py fetch     # first time only: llama.cpp build and model, asks first
+python llm_local.py start
+python llm_local.py wait
+python llm_local.py claude    # from the folder you want to work in
+python llm_local.py stop      # frees the memory; model files stay
 ~~~
 
-Extra Claude Code arguments follow `--`, for example `llm-local.ps1 claude -- --continue`. This works in a PowerShell session, but not with `pwsh -File`. `logs` shows the end of the server output, and `verify` runs the full API compatibility suite.
+Extra Claude Code arguments follow `--`, for example `llm_local.py claude -- --continue`. `logs` shows the end of the server output, and `verify` runs the full API compatibility suite.
 
 ## Claude Desktop
 
 Claude Desktop can use the local server through its third-party inference mode. In that mode the app uses the local model instead of your Claude account, and keeps its chats and settings in a separate folder (`%LOCALAPPDATA%\Claude-3p`).
 
 1. Start the server (`start`, then `wait`). Claude Desktop does not start it for you.
-2. Run `.\llm-local.ps1 desktop-config`. It writes `claude-desktop.json` to `homeDir`, with the server address, the model name and the web tools.
+2. Run `python llm_local.py desktop-config`. It writes `claude-desktop.json` to `homeDir`, with the server address, the model name and the web tools.
 3. In Claude Desktop, turn on Help > Troubleshooting > Enable Developer Mode, then open Developer > Configure Third-Party Inference.
 4. In the configuration picker at the top right, choose Import configuration, select the file and click Test connection.
 5. Click Apply Changes, then Relaunch now. This closes every open session in the app.
@@ -64,14 +64,21 @@ The example config uses `--cpu-moe`, which keeps the expert weights in RAM and l
 
 ## Thinking is off by default
 
-With thinking on, build b13645 sends stream blocks in an order that Claude Code cannot use, the same defect recorded for b12855. Set `"reasoning": "auto"` in the profile only with a build that passes `llm-local.ps1 verify`. While thinking is off, the launcher also stops Claude Code from asking for an effort level, because the Qwen4 template rejects that combination.
+With thinking on, build b13645 sends stream blocks in an order that Claude Code cannot use, the same defect recorded for b12855. Set `"reasoning": "auto"` in the profile only with a build that passes `llm_local.py verify`. While thinking is off, the launcher also stops Claude Code from asking for an effort level, because the Qwen4 template rejects that combination.
 
 ## Validation
 
-Live on 2026-12-23: all seven API checks passed, and Claude Code 2.1.333 answered a question that needed one `search` and one `fetch` call correctly in about 40 seconds. That run used 131072 tokens. At 196608 tokens with the example options, the API checks passed three times out of three, a Claude Code web task succeeded, and a fact hidden in a 154,000-token prompt was recalled correctly. With the adjusted template, 25 of 25 request variations passed (effort levels, thinking settings, tool search, system messages between turns; 9 failed before), and Claude Code read a file correctly with effort `high`. Importing the configuration into Claude Desktop itself has not been tested. Long sessions, compaction and `-Isolated` have not been tested.
+Live on 2026-12-23: all seven API checks passed, and Claude Code 2.1.333 answered a question that needed one `search` and one `fetch` call correctly in about 40 seconds. That run used 131072 tokens. At 196608 tokens with the example options, the API checks passed three times out of three, a Claude Code web task succeeded, and a fact hidden in a 154,000-token prompt was recalled correctly. With the adjusted template, 25 of 25 request variations passed (effort levels, thinking settings, tool search, system messages between turns; 9 failed before), and Claude Code read a file correctly with effort `high`. Importing the configuration into Claude Desktop itself has not been tested. Long sessions, compaction and `--isolated` have not been tested.
+
+## Linux
+
+The commands are the same. `fetch` downloads the Linux build of the same llama.cpp release. The start, wait, status and stop cycle passed in a Linux container with a stand-in server; the real Linux build and a GPU have not been tried. `claude --isolated` and `routing-check` need the Windows firewall and do not work there.
+
+Everything that depends on the operating system is in [local_process.py](../local_process.py).
 
 ## How it differs from AWS mode
 
 - The server alias starts with `workstation-` instead of `local-`. Each mode refuses the other's server, so a local session cannot end up on an open AWS tunnel.
+- The server options in [server-flags.json](../models/server-flags.json) and the template adjustment are the same in both modes.
 - Before every session, the launcher checks that the port belongs to the server process it started.
-- The outbound firewall rule and routing evidence are not required, because the prompts stay on this PC unless a tool sends something out. `claude -Isolated` turns those requirements on and the web tools off; see [Claude compatibility](claude-compatibility.md).
+- The outbound firewall rule and routing evidence are not required, because the prompts stay on this PC unless a tool sends something out. `claude --isolated` turns those requirements on and the web tools off (Windows only); see [Claude compatibility](claude-compatibility.md).

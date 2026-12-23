@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""Workstation mode: a pinned llama.cpp build runs on this computer and Claude Code uses it.
+
+Works on Windows and Linux with an NVIDIA GPU. Separate from llm.ps1: no AWS and no Terraform.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
+
+import chat_template
+import local_process
+import model_store
+from compatibility_check import run as check_api
+from local_api import ContractError, LocalAPI
+from model_manager import read_json, require
+
+ROOT = Path(__file__).resolve().parent
+RUNTIME = read_json(ROOT / "models" / "local-runtime.json")
+SERVER_FLAGS = read_json(ROOT / "models" / "server-flags.json")  # Shared with the AWS server.
+EVIDENCE_DAYS = 7
+CONFLICTS = ("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
+HELP = """commands:
+  check            GPU, memory, files and port against the model profile (read-only)
+  fetch            download the pinned llama.cpp build and missing model files (asks first)
+  start            check, verify every SHA256, then start the server on 127.0.0.1
+  wait             wait until the model is loaded and its identity matches
+  claude           start Claude Code on the local model, with web search and fetch
+                   (extra Claude Code arguments follow --, e.g. claude -- --continue)
+  desktop-config   write a file that Claude Desktop can import to use this server
+  verify           full synthetic API suite, without Claude Code
+  status, logs, stop, models
+  routing-check    routing evidence for claude --isolated (Windows only)
+
+After fetch, the model works offline. No command uses AWS or Terraform."""
+
+
+# --- Private configuration and model profile ---
+
+class Config:
+    def __init__(self, path):
+        require(path.is_file(), f"Private config not found: {path}. Copy docs/local.config.example.json there and adjust it.")
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        require(isinstance(data, dict) and isinstance(data.get("homeDir"), str) and Path(data["homeDir"]).is_absolute(),
+                "Config field 'homeDir' must be an absolute path")
+        self.home = Path(data["homeDir"])
+        self.port = data.get("localPort") or 8081
+        require(type(self.port) is int and 1024 <= self.port <= 65535, "localPort must be 1024-65535")
+        self.profiles, self.cache = self.home / "profiles", self.home / "models"
+        self.state, self.output = self.home / "runtime-state.json", self.home / "server-output.txt"
+        self.default_model = data.get("defaultModel") or ""
+        self.search_url = data.get("searchUrl") or ""
+        self.server_args = [str(a) for a in data.get("extraServerArgs") or [] if a not in ("", None)]
+        self.claude_exe = data.get("localClaudeExe") or ""
+        self.evidence = data.get("routingEvidenceRef") or ""
+
+
+def load_profile(cfg, name):
+    name = name or cfg.default_model
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", name), "Pass --model or set defaultModel to a valid profile name")
+    path = cfg.profiles / f"{name}.tfvars.json"
+    require(path.is_file(), f"Model profile not found: {path}")
+    return name, read_json(path)
+
+
+def alias_of(profile):
+    return f"workstation-{profile['model_sha256']}-c{profile['context_size']}"
+
+
+def reasoning_of(profile):
+    """Off unless the profile sets it: with thinking on, build b13645 sends stream blocks in an order
+    that breaks the Anthropic protocol (live, 2026-12-23), which Claude Code needs."""
+    return profile.get("reasoning") or "off"
+
+
+# --- Checks before a start ---
+
+def claude_limits(context):
+    """The same rule as client-limits.ps1: Claude Code compacts no earlier than 100000 tokens."""
+    output = min(16384, context // 4)
+    return {"output": output, "required": 100000 + output, "compact": max(100000, context * 3 // 4)}
+
+
+def gpu_free_mib():
+    if not shutil.which("nvidia-smi"):
+        return []
+    out = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                         capture_output=True, text=True, timeout=30).stdout
+    return [int(line) for line in out.split() if line.isdigit()]
+
+
+def absent_files(cfg, profile):
+    """Missing or wrong-sized model files; no hashing."""
+    paths = [(e, cfg.cache / e["name"]) for e in model_store.files(profile)]
+    return [e for e, p in paths if not p.is_file() or p.stat().st_size != e["size"]]
+
+
+def facts(cfg, profile):
+    gpus, (total, free) = gpu_free_mib(), local_process.memory_mib()
+    return {"gpus": len(gpus), "gpu_free": gpus[0] if gpus else 0, "ram_total": total, "ram_free": free,
+            "runtime": model_store.server_path(cfg.home, RUNTIME) is not None,
+            "missing": len(absent_files(cfg, profile)), "port_free": local_process.port_free(cfg.port)}
+
+
+def verdicts(profile, f, small_context=False):
+    """[(check, status, detail)]. Pure decision over observed facts; WARN does not stop a start."""
+    context, limits = profile["context_size"], claude_limits(profile["context_size"])
+    rows = [
+        ("profile", profile.get("local_only") is True, "Exported from a local_only manifest"),
+        ("context", context >= limits["required"] or small_context, f"Context {context}; Claude Code needs {limits['required']}"),
+        ("gpu", f["gpus"] == 1 and f["gpu_free"] >= profile["min_gpu_vram_mib"],
+         f"{f['gpus']} NVIDIA GPU; {f['gpu_free']} MiB free, profile needs {profile['min_gpu_vram_mib']}"),
+        ("memory", f["ram_total"] >= profile["min_host_ram_mib"], f"{f['ram_total']} MiB installed, profile needs {profile['min_host_ram_mib']}"),
+        ("memory_free", f["ram_free"] + f["gpu_free"] >= profile["model_size_bytes"] / 1024 ** 2 * 0.7,
+         f"{f['ram_free']} MiB free now; too little makes the model read from disk and run slowly"),
+        ("runtime", f["runtime"], f"llama.cpp {RUNTIME['build']} is installed (fetch)"),
+        ("model_files", f["missing"] == 0, f"{f['missing']} model file(s) missing (fetch)"),
+        ("port", f["port_free"], "Local port is free"),
+    ]
+    return [(name, "PASS" if ok else "WARN" if name == "memory_free" else "FAIL", detail) for name, ok, detail in rows]
+
+
+def check(cfg, profile, small_context):
+    rows = verdicts(profile, facts(cfg, profile), small_context)
+    for name, status, detail in rows:
+        print(f"{name:12} {status:5} {detail}")
+    return all(status != "FAIL" for _, status, _ in rows)
+
+
+# --- Server lifecycle ---
+
+def server_command(server, model, profile, port, template=None, extra=()):
+    return [str(server), "-m", str(model), "--alias", alias_of(profile), "--host", "127.0.0.1", "--port", str(port),
+            *SERVER_FLAGS, "--ctx-size", str(profile["context_size"]), "--n-gpu-layers", str(profile["gpu_layers"]),
+            "--reasoning", reasoning_of(profile), "--offline",
+            *(["--chat-template-file", str(template)] if template else []), *extra]
+
+
+def library_env(server):
+    """Linux: let the server find the CUDA libraries, which come in a separate archive."""
+    if local_process.WINDOWS:
+        return None
+    root = next(p for p in server.parents if p.name == f"runtime-{RUNTIME['build']}")
+    folders = sorted({str(p.parent) for p in root.rglob("lib*.so*")})
+    return dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join(filter(None, [*folders, os.environ.get("LD_LIBRARY_PATH")])))
+
+
+def read_state(cfg):
+    require(cfg.state.is_file(), "The local model server is not running; use start")
+    s = read_json(cfg.state)
+    require(isinstance(s, dict) and s.get("schema_version") == 1 and s.get("mode") == "workstation", "Unsupported local runtime state")
+    require(re.fullmatch(r"[a-f0-9]{64}", str(s.get("sha256"))) and type(s.get("context")) is int and 2048 <= s["context"] <= 262144
+            and s.get("alias") == f"workstation-{s['sha256']}-c{s['context']}" and type(s.get("process_id")) is int
+            and type(s.get("port")) is int, "Invalid or inconsistent model identity")
+    return s
+
+
+def running_server(cfg):
+    """The recorded server. The port must belong to it, not to a tunnel or another program that
+    would otherwise receive the prompts. No listener yet means the model is still loading."""
+    s = read_state(cfg)
+    require(local_process.process(s["process_id"]) == ("llama-server", s["started_utc"]), "The local model server is not running; use start")
+    require(all(entry == ("127.0.0.1", s["process_id"]) for entry in local_process.listeners(s["port"], s["process_id"])),
+            f"Port {s['port']} is used by another program")
+    return s
+
+
+def is_running(cfg):
+    try:
+        return bool(running_server(cfg))
+    except ValueError:
+        return False
+
+
+def fetch(cfg, profile, yes):
+    todo = absent_files(cfg, profile)
+    server = model_store.server_path(cfg.home, RUNTIME)
+    if server and not todo:
+        print("Everything is already downloaded.")
+        return
+    if todo:
+        print(f"Model: {len(todo)} file(s), {sum(e['size'] for e in todo) / 1024 ** 3:.1f} GiB from {profile['model_url']}")
+    if not server:
+        print(f"Runtime: llama.cpp {RUNTIME['build']} with CUDA, about 0.6 GiB from github.com/ggml-org/llama.cpp")
+    require(yes or input("Type FETCH to download: ") == "FETCH", "Not confirmed; nothing downloaded")
+    model_store.runtime(cfg.home, RUNTIME)
+    model_store.fetch(model_store.files(profile), cfg.cache)
+    print("Downloaded and verified.")
+
+
+def start(cfg, profile, small_context):
+    require(not is_running(cfg), "The local server is already running; use stop first")
+    require(check(cfg, profile, small_context), "Resolve the failed checks first; nothing started")
+    print("Verifying model checksums (reads every file)...", flush=True)
+    entries = model_store.files(profile)
+    require(not model_store.missing(entries, cfg.cache), "Model files are missing; use fetch")
+    model, template = cfg.cache / entries[0]["name"], cfg.home / "chat-template.jinja"
+    adjusted = chat_template.write(model, template)
+    server = model_store.server_path(cfg.home, RUNTIME)
+    # extraServerArgs come last, so a --chat-template-file set there wins.
+    command = server_command(server, model, profile, cfg.port, template if adjusted else None, cfg.server_args)
+    cfg.output.write_bytes(b"")
+    pid = local_process.start_detached([*command, "--log-file", str(cfg.output), "--log-colors", "off"], library_env(server))
+    found = local_process.process(pid)
+    require(found is not None, "The server stopped at once; see logs")
+    cfg.state.write_text(json.dumps({
+        "schema_version": 1, "mode": "workstation", "process_id": pid, "started_utc": found[1],
+        "sha256": profile["model_sha256"], "context": profile["context_size"], "alias": alias_of(profile),
+        "build": f"llama.cpp-{RUNTIME['build']}", "reasoning": reasoning_of(profile), "port": cfg.port}, indent=2), encoding="utf-8")
+    print(f"Server starting on 127.0.0.1:{cfg.port}. Next: wait")
+
+
+def stop(cfg):
+    if not is_running(cfg):
+        print("The local server is not running.")
+        return
+    s = running_server(cfg)
+    require(local_process.stop(s["process_id"], s["started_utc"]), "The server did not stop within 30 seconds")
+    print("Local server stopped. Model files kept.")
+
+
+def api_check(s, identity_only, timeout=600):
+    report = check_api(LocalAPI(timeout, s["port"]), s["sha256"], s["context"], identity_only, prefix="workstation")
+    for item in report["checks"]:
+        print(f"{item['name']:24} {item['status']:5} {item['elapsed_seconds']:6.1f}s {item['detail']}".rstrip(), flush=True)
+    return report["status"] == "PASS"
+
+
+def wait(cfg, timeout=900):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        s = running_server(cfg)  # Stop at once if the server exited.
+        try:
+            ready = LocalAPI(5, s["port"]).get("/health").get("status") == "ok"
+        except (ContractError, AttributeError):
+            ready = False
+        if ready:
+            # A healthy but wrong server is not ready.
+            require(api_check(s, True, 30), "The server did not pass the model identity check")
+            print("Ready. Next: claude")
+            return
+        time.sleep(1)
+    raise ValueError("The model did not load in time; see logs")
+
+
+# --- Clients ---
+
+def web_server(cfg):
+    return {"command": sys.executable, "args": [str(ROOT / "web_tools.py"), *(["--search-url", cfg.search_url] if cfg.search_url else [])]}
+
+
+def desktop_config(name, profile, port, web):
+    """Settings for Claude Desktop's third-party inference mode. The app only offers models it
+    recognises as Claude, so this one is listed by name. The server has no key; the app needs one."""
+    return {"inferenceProvider": "gateway", "inferenceCredentialKind": "static",
+            "inferenceGatewayBaseUrl": f"http://127.0.0.1:{port}", "inferenceGatewayApiKey": "local", "inferenceGatewayAuthScheme": "x-api-key",
+            "inferenceModels": [{"name": alias_of(profile), "labelOverride": f"Local {name}"}],
+            "modelDiscoveryEnabled": False, "toolSearchEnabled": False,
+            "managedMcpServers": [{"name": "web", "transport": "stdio", **web}]}
+
+
+def claude_env(s, environ):
+    """Environment for Claude Code. The keys are placeholders: the server has none."""
+    limits = claude_limits(s["context"])
+    env = dict(environ, ANTHROPIC_BASE_URL=f"http://127.0.0.1:{s['port']}", ANTHROPIC_AUTH_TOKEN="local-session", ANTHROPIC_API_KEY="local-session",
+               CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", CLAUDE_CODE_AUTO_COMPACT_WINDOW=str(limits["compact"]),
+               CLAUDE_CODE_MAX_OUTPUT_TOKENS=str(limits["output"]),
+               NO_PROXY=",".join(filter(None, [environ.get("NO_PROXY"), "127.0.0.1", "localhost"])))
+    for name in ("MODEL", "DEFAULT_OPUS_MODEL", "DEFAULT_SONNET_MODEL", "DEFAULT_HAIKU_MODEL", "SMALL_FAST_MODEL"):
+        env[f"ANTHROPIC_{name}"] = s["alias"]
+    if s["reasoning"] == "off":  # Asking for thinking makes no sense then, and some templates reject it.
+        env.update(CLAUDE_CODE_EFFORT_LEVEL="unset", MAX_THINKING_TOKENS="0")
+    return env
+
+
+def find_claude(configured):
+    path = configured or shutil.which("claude")
+    require(path and Path(path).is_file(), "Claude Code not found; install it or set localClaudeExe")
+    # A .cmd or .ps1 shim would re-parse the arguments.
+    require(not local_process.WINDOWS or Path(path).suffix.lower() == ".exe", "Set localClaudeExe to the native claude.exe, not a shell shim")
+    return str(Path(path).resolve() if configured else path)
+
+
+def api_evidence(s, version, folder):
+    """Run the full suite once per model, build, client version and week; otherwise check identity only."""
+    path = folder / f"{s['alias']}.json"
+    wanted = {"schema_version": 1, "status": "PASS", "coverage": "api", "alias": s["alias"], "image": s["build"],
+              "reasoning": s["reasoning"], "claude_version": version}
+    try:
+        old = read_json(path)
+        age = datetime.now(timezone.utc) - datetime.fromisoformat(old.pop("completed_utc"))
+        return path, wanted, old == wanted and 0 <= age.total_seconds() <= EVIDENCE_DAYS * 86400
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return path, wanted, False
+
+
+def claude(cfg, extra, full_check):
+    s = running_server(cfg)
+    base = f"http://127.0.0.1:{s['port']}"
+    # Never override host-managed routing or an explicitly configured provider.
+    for name in CONFLICTS:
+        require(not os.environ.get(name), f"Conflicting provider setting: {name}")
+    require(os.environ.get("ANTHROPIC_BASE_URL", base).rstrip("/") == base, "ANTHROPIC_BASE_URL points somewhere else; unset it first")
+    require(s["context"] >= claude_limits(s["context"])["required"], f"Context {s['context']} is too small for Claude Code; use at least 131072")
+    exe = find_claude(cfg.claude_exe)
+    version = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=60).stdout.strip()
+    require(version, "Cannot determine the installed Claude Code version")
+    path, wanted, known = api_evidence(s, version, ROOT / "private" / "compat-state")
+    known = known and not full_check
+    if not api_check(s, known):
+        path.unlink(missing_ok=True)
+        raise ValueError("Local API check failed; Claude Code will not start")
+    if not known:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({**wanted, "completed_utc": datetime.now(timezone.utc).isoformat()}, indent=2), encoding="utf-8")
+    tools = cfg.home / "web-tools.mcp.json"
+    tools.write_text(json.dumps({"mcpServers": {"web": {"type": "stdio", **web_server(cfg)}}}, indent=2), encoding="utf-8")
+    print(f"Starting Claude Code in {Path.cwd()} -> {base} (context {s['context']}).", flush=True)
+    running_server(cfg)
+    # Ctrl+C belongs to Claude Code. A handler, unlike SIG_IGN, is not passed on to the child.
+    signal.signal(signal.SIGINT, lambda *_: None)
+    # --bare: no user or plugin hooks, sign-in or CLAUDE.md discovery. --strict-mcp-config comes last
+    # because the two options before it accept several values and would swallow a prompt that follows.
+    return subprocess.call([exe, "--bare", "--model", s["alias"], "--allowedTools", "mcp__web__search,mcp__web__fetch",
+                            "--mcp-config", str(tools), "--strict-mcp-config", *extra], env=claude_env(s, os.environ))
+
+
+def powershell_command(cfg, arguments, extra=()):
+    """claude-local.ps1 holds the firewall rule and routing evidence checks, which exist on Windows only."""
+    quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+    text = f"& {quote(ROOT / 'claude-local.ps1')} -LocalState {quote(cfg.state)} -TimeoutSeconds 600 {arguments}"
+    if cfg.claude_exe:
+        text += f" -ClaudeExe {quote(cfg.claude_exe)}"
+    if extra:
+        text += f" -ClaudeArgs @({','.join(map(quote, extra))})"
+    return ["pwsh", "-NoProfile", "-Command", text]
+
+
+def isolated(cfg, extra, full_check):
+    require(local_process.WINDOWS, "--isolated needs the Windows firewall checks")
+    require(cfg.evidence, "Set routingEvidenceRef from routing-check --enforce-outbound-block first")
+    path = str(cfg.evidence).replace("'", "''")
+    return subprocess.call(powershell_command(
+        cfg, f"-ApprovedLocalRouting -NetworkIsolationVerified -RoutingEvidencePath '{path}'" + (" -FullCheck" if full_check else ""), extra))
+
+
+# --- Command line ---
+
+def dispatch(args, extra):
+    cfg, command = Config(args.config), args.command
+    if command in ("check", "fetch", "start", "desktop-config"):
+        name, profile = load_profile(cfg, args.model)
+    if command == "check":
+        return 0 if check(cfg, profile, args.allow_small_context) else 1
+    if command == "fetch":
+        fetch(cfg, profile, args.yes)
+    elif command == "start":
+        start(cfg, profile, args.allow_small_context)
+    elif command == "wait":
+        wait(cfg)
+    elif command == "stop":
+        stop(cfg)
+    elif command == "status":
+        s = running_server(cfg)
+        print(f"RUNNING  {s['alias']}  127.0.0.1:{s['port']}")
+    elif command == "verify":
+        return 0 if api_check(running_server(cfg), False) else 1
+    elif command == "logs":
+        with cfg.output.open(encoding="utf-8", errors="replace") as f:
+            print("".join(deque(f, 60)), end="")
+    elif command == "models":
+        for path in sorted(cfg.profiles.glob("*.tfvars.json")):
+            p = read_json(path)
+            print(f"  {path.name.removesuffix('.tfvars.json'):34} ctx {p['context_size']:<7} {p['model_size_bytes'] / 1024 ** 3:.1f} GiB")
+    elif command == "desktop-config":
+        path = cfg.home / "claude-desktop.json"
+        path.write_text(json.dumps(desktop_config(name, profile, cfg.port, web_server(cfg)), indent=2), encoding="utf-8")
+        print(f"Written: {path}\nImport it in Claude Desktop: see docs/local-mode.md. Start the server first.")
+    elif command == "claude":
+        return (isolated if args.isolated else claude)(cfg, extra, args.full_check)
+    elif command == "routing-check":
+        require(local_process.WINDOWS, "routing-check needs the Windows firewall checks")
+        return subprocess.call(powershell_command(cfg, "-RoutingEvidence" + (" -EnforceOutboundBlock" if args.enforce_outbound_block else "")))
+    return 0
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    at = argv.index("--") if "--" in argv else len(argv)
+    parser = argparse.ArgumentParser(description=__doc__, epilog=HELP, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
+    parser.add_argument("command", metavar="command", choices=("check", "fetch", "start", "wait", "claude", "desktop-config", "verify",
+                                                               "status", "logs", "stop", "models", "routing-check"))
+    parser.add_argument("--model", help="Profile name (default: defaultModel in the config)")
+    parser.add_argument("--config", type=Path, default=Path.home() / ".sec-ai-eval" / "local.config.json", help="Private configuration, never in Git")
+    parser.add_argument("--allow-small-context", action="store_true", help="Accept a context that Claude Code refuses (API use only)")
+    parser.add_argument("--full-check", action="store_true", help="claude: repeat the full API suite")
+    parser.add_argument("--isolated", action="store_true", help="claude: no web tools; require the firewall rule and routing evidence")
+    parser.add_argument("--enforce-outbound-block", action="store_true", help="routing-check: verify the firewall rule")
+    parser.add_argument("--yes", action="store_true", help="fetch: do not ask")
+    args = parser.parse_args(argv[:at])
+    extra = argv[at + 1:]
+    try:
+        require(local_process.SUPPORTED, "Workstation mode supports Windows and Linux only")
+        require(not extra or args.command == "claude", "Only claude accepts arguments after --")
+        return dispatch(args, extra)
+    except (ValueError, KeyError, TypeError, OSError, ContractError, subprocess.SubprocessError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

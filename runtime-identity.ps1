@@ -1,11 +1,11 @@
 #Requires -Version 7.0
 # Shared runtime identity. Dot-source only; no side effects on import.
-# AWS mode reads Terraform outputs. Workstation mode reads the state file written by llm-local.ps1
+# AWS mode reads Terraform outputs. Workstation mode reads the state file written by llm_local.py
 # and never calls Terraform or AWS. The alias prefix differs, so a server of one mode never passes
 # the identity check of the other, even with the same model on the same port.
 function Get-RuntimeIdentity([string]$Root, [string]$LocalState) {
     if ($LocalState) {
-        if (-not (Test-Path -LiteralPath $LocalState -PathType Leaf)) { throw 'No local runtime state; run llm-local.ps1 start' }
+        if (-not (Test-Path -LiteralPath $LocalState -PathType Leaf)) { throw 'No local runtime state; run llm_local.py start' }
         $s = Get-Content -LiteralPath $LocalState -Raw | ConvertFrom-Json
         if ($s.schema_version -ne 1 -or $s.mode -cne 'workstation') { throw 'Unsupported local runtime state' }
         $id = [pscustomobject]@{ Mode = 'workstation'; Sha = [string]$s.sha256; Context = [string]$s.context; Alias = [string]$s.alias
@@ -39,7 +39,7 @@ function Get-RuntimeIdentity([string]$Root, [string]$LocalState) {
 function Assert-LocalServer($Identity) {
     $p = Get-Process -Id $Identity.ProcessId -ErrorAction SilentlyContinue
     if (-not $p -or $p.ProcessName -ne 'llama-server' -or $p.StartTime.ToUniversalTime().ToString('o') -cne $Identity.StartedUtc) {
-        throw 'The local model server is not running; run llm-local.ps1 start'
+        throw 'The local model server is not running; run llm_local.py start'
     }
     # No listener yet means the model is still loading.
     $listeners = @(Get-NetTCPConnection -State Listen -LocalPort $Identity.Port -ErrorAction SilentlyContinue)

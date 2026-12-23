@@ -26,141 +26,10 @@ WantedBy=timers.target
 UNIT
 systemctl daemon-reload
 systemctl enable --now local-llm-deadline.timer
-cat > /opt/local-llm/prepare.sh <<'PREPARE'
-#!/bin/bash
-set -euo pipefail
-export DEBIAN_FRONTEND=noninteractive
-volume='${volume_id}'
-serial="$${volume//-/}"
-for attempt in $(seq 1 180); do
-  dev=$(lsblk -dnpo NAME,SERIAL | awk -v s="$serial" '$2==s {print $1; exit}')
-  [[ -b "$dev" ]] && break
-  sleep 5
-done
-[[ -b "$dev" ]] || { echo 'Expected EBS model volume not found'; exit 1; }
-# Verify exact device identity before any model writes.
-dev_mm=$(lsblk -dnro MAJ:MIN "$dev")
-[[ "$dev_mm" =~ ^[0-9]+:[0-9]+$ ]] || exit 1
-[[ ! -L /models ]] || { echo 'Unexpected mountpoint symlink'; exit 1; }
-if mountpoint -q /models; then
-  [[ $(findmnt -rn -M /models -o MAJ:MIN) == "$dev_mm" ]] || { echo 'Wrong volume mounted at /models'; exit 1; }
-  [[ $(findmnt -rn -M /models -o FSTYPE) == ext4 ]] || exit 1
-  mount -o remount,nodev,nosuid,noexec /models
-else
-  mounted_devices=$(findmnt -rn -o MAJ:MIN)
-  if grep -Fxq "$dev_mm" <<< "$mounted_devices"; then
-    echo 'Expected EBS is already mounted elsewhere'; exit 1
-  fi
-  [[ $(lsblk -nrpo NAME "$dev" | wc -l) -eq 1 ]] || { echo 'Unexpected partitions'; exit 1; }
-  # A nonempty mount directory could conceal files on the root disk.
-  mount_contents=$(ls -A /models)
-  [[ -z "$mount_contents" ]] || { echo "Unexpected files under unmounted /models"; exit 1; }
-  fs=''
-  probe_rc=0
-  fs=$(blkid -p -o value -s TYPE "$dev") || probe_rc=$?
-  if (( probe_rc == 2 )); then
-    signatures=$(wipefs -n "$dev" --noheadings)
-    [[ -z "$signatures" ]] || { echo 'Unknown disk signatures'; exit 1; }
-    mkfs.ext4 -L llm-models "$dev"
-  elif (( probe_rc != 0 )) || [[ "$fs" != ext4 ]]; then
-    echo 'Unknown or unsupported filesystem'; exit 1
-  else
-    fsck_rc=0
-    e2fsck -p "$dev" || fsck_rc=$?
-    (( fsck_rc <= 1 )) || { echo "EBS filesystem requires operator review: $fsck_rc"; exit 1; }
-  fi
-  mount -o nodev,nosuid,noexec "$dev" /models
-fi
-[[ $(findmnt -rn -M /models -o MAJ:MIN) == "$dev_mm" ]] || exit 1
-printf '%s\n' "$dev_mm" > /var/lib/local-llm/model-device
-apt-get update
-apt-get install -y ca-certificates curl gnupg python3 e2fsprogs
-if ! command -v docker >/dev/null; then
-  apt-get install -y docker.io
-fi
-if ! command -v nvidia-ctk >/dev/null; then
-  curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | gpg --dearmor --yes -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
-  curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' > /etc/apt/sources.list.d/nvidia-container-toolkit.list
-  apt-get update
-  apt-get install -y nvidia-container-toolkit
-fi
-nvidia-smi
-# Fail before model download if observed capacity is below the reviewed estimate.
-ram_mib=$(awk '/^MemAvailable:/ {print int($2/1024); exit}' /proc/meminfo)
-gpu_free=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits | awk '{$1=$1;print}')
-[[ "$ram_mib" =~ ^[0-9]+$ && "$gpu_free" =~ ^[0-9]+$ ]] || { echo 'Single GPU and numeric RAM/VRAM required'; exit 1; }
-(( ram_mib >= ${min_host_ram_mib} && gpu_free >= ${min_gpu_vram_mib} )) || { echo 'Actual available memory below reviewed sizing thresholds'; exit 1; }
-nvidia-ctk runtime configure --runtime=docker
-systemctl enable docker
-systemctl restart docker
-# One line per file: sha256 size cache-name url
-downloads='${model_downloads}'
-verify_model() {
-  [[ -s "$1" && $(stat -c %s "$1") == "$3" && $(head -c 4 "$1") == GGUF ]] &&
-    echo "$2  $1" | sha256sum --check --status -
-}
-need=0
-todo=''
-# Check every file before downloading any, so a bad cache or a full disk fails early.
-while read -r sha size name url; do
-  model="/models/$name"
-  for p in "$model" "$model.part" "$model.part.sha256"; do
-    [[ ! -L "$p" && ( ! -e "$p" || -f "$p" ) ]] || { echo 'Unexpected model path type'; exit 1; }
-  done
-  if [[ -e "$model" ]]; then
-    if verify_model "$model" "$sha" "$size"; then continue; fi
-    quarantine="$model.corrupt.$(date -u +%Y%m%dT%H%M%SZ).$$"
-    mv -n -- "$model" "$quarantine"
-    [[ ! -e "$model" ]] || exit 1
-    echo 'Cached model quarantined; operator review required before relaunch'
-    exit 1
-  fi
-  # Only resume a partial file associated with this exact checksum.
-  if [[ -e "$model.part" ]] && [[ $(cat "$model.part.sha256" 2>/dev/null || true) != "$sha" ]]; then
-    rm -f -- "$model.part"
-  fi
-  partial_size=0
-  if [[ -f "$model.part" ]]; then partial_size=$(stat -c %s "$model.part"); fi
-  if (( partial_size >= size )) && ! verify_model "$model.part" "$sha" "$size"; then
-    rm -f -- "$model.part"
-    partial_size=0
-  fi
-  need=$(( need + size - partial_size ))
-  todo+="$sha $size $name $url"$'\n'
-done <<< "$downloads"
-if [[ -n "$todo" ]]; then
-  free_bytes=$(df -PB1 /models | awk 'NR==2 {print $4}')
-  [[ "$free_bytes" =~ ^[0-9]+$ ]] || exit 1
-  (( free_bytes >= need + 4294967296 )) || { echo 'Insufficient free model disk space'; exit 1; }
-fi
-while read -r sha size name url; do
-  [[ -n "$sha" ]] || continue
-  model="/models/$name"
-  printf '%s\n' "$sha" > "$model.part.sha256"
-  # A previous interrupted launch may already have downloaded the complete file.
-  if ! verify_model "$model.part" "$sha" "$size"; then
-    download_rc=0
-    get=(curl --fail --location --proto '=https' --proto-redir '=https' --connect-timeout 30 --max-time 3600 --output "$model.part")
-    http_code=$("$${get[@]}" --retry 2 --retry-delay 5 --continue-at - --write-out '%%{http_code}' "$url") || download_rc=$?
-    if (( download_rc == 33 )) || [[ "$http_code" == 416 ]]; then
-      # Range rejected: one fresh download. Removing the partial frees the space it needs.
-      rm -f -- "$model.part"
-      "$${get[@]}" --retry 1 "$url"
-    elif (( download_rc != 0 )); then
-      exit "$download_rc"
-    fi
-  fi
-  if ! verify_model "$model.part" "$sha" "$size"; then
-    rm -f -- "$model.part" "$model.part.sha256"
-    echo 'Downloaded model failed integrity check'
-    exit 1
-  fi
-  sync -f "$model.part"
-  mv "$model.part" "$model"
-  rm -f -- "$model.part.sha256"
-  sync -f /models
-done <<< "$todo"
-docker image inspect '${image}' >/dev/null 2>&1 || docker pull '${image}'
+# prepare.sh.tftpl, compressed because user data is limited to 16 KiB. The deadline timer and the
+# power-off trap above are already active if it cannot be unpacked.
+base64 -d <<'PREPARE' | gzip -d > /opt/local-llm/prepare.sh
+${prepare}
 PREPARE
 chmod 0755 /opt/local-llm/prepare.sh
 cat > /etc/systemd/system/local-llm-prepare.service <<'UNIT'
@@ -205,7 +74,8 @@ TimeoutStartSec=15min
 TimeoutStopSec=45s
 Restart=no
 ExecStartPre=-/usr/bin/docker rm -f local-llm
-ExecStart=/usr/bin/docker run --rm --name local-llm --gpus all --security-opt no-new-privileges --cap-drop ALL --pids-limit 512 --log-opt max-size=10m --log-opt max-file=3 -p 127.0.0.1:8080:8080 -v /models:/models:ro ${image} -m /models/${model_filename} --alias ${model_alias} --host 0.0.0.0 --port 8080 --cors-origins localhost --no-ui --no-slots --ctx-size ${context_size} --parallel 1 --n-gpu-layers ${gpu_layers} --metrics --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --jinja --reasoning ${reasoning}
+EnvironmentFile=/opt/local-llm/template/server.env
+ExecStart=/usr/bin/docker run --rm --name local-llm --gpus all --security-opt no-new-privileges --cap-drop ALL --pids-limit 512 --log-opt max-size=10m --log-opt max-file=3 -p 127.0.0.1:8080:8080 -v /models:/models:ro -v /opt/local-llm/template:/template:ro ${image} -m /models/${model_filename} --alias ${model_alias} --host 0.0.0.0 --port 8080 ${server_flags} --ctx-size ${context_size} --n-gpu-layers ${gpu_layers} --reasoning ${reasoning} $TEMPLATE_ARGS
 ExecStartPost=/opt/local-llm/ready.sh
 ExecStop=-/usr/bin/docker stop -t 30 local-llm
 [Install]

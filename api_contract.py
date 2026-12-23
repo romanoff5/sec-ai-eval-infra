@@ -8,7 +8,7 @@ STOP_REASONS = {"end_turn", "max_tokens", "stop_sequence", "tool_use"}
 
 
 def identity(api, sha, context, prefix="local"):
-    """prefix: "local" is the AWS deployment, "workstation" is llm-local.ps1. Never interchangeable."""
+    """prefix: "local" is the AWS deployment, "workstation" is llm_local.py. Never interchangeable."""
     require(prefix in ("local", "workstation"), "invalid runtime mode")
     require(isinstance(sha, str) and re.fullmatch(r"[a-f0-9]{64}", sha), "invalid expected artifact hash")
     require(type(context) is int and 2048 <= context <= 262144, "invalid expected context")

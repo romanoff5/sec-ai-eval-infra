@@ -1,0 +1,1 @@
+["--cors-origins", "localhost", "--no-ui", "--no-slots", "--parallel", "1", "--metrics", "--flash-attn", "on", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--jinja"]

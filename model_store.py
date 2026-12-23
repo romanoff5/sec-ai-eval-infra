@@ -1,16 +1,14 @@
-#!/usr/bin/env python3
 """Local model cache for workstation mode: verify pinned files, or fetch the missing ones.
 
-Uses the same private profile, cache names and checksums as the AWS guest. Never calls AWS.
-`fetch` downloads the pinned Hugging Face revision in the profile; `runtime` downloads and unpacks
-the pinned llama.cpp build in models/local-runtime.json. Everything else works offline.
+Used by llm_local.py. Uses the same private profile, cache names and checksums as the AWS guest and
+never calls AWS. Downloads only the pinned Hugging Face revision in the profile and the pinned
+llama.cpp build in models/local-runtime.json. Everything else works offline.
 """
-import argparse
 import hashlib
-import json
 import re
 import shutil
 import sys
+import tarfile
 import urllib.error
 import urllib.request
 import zipfile
@@ -145,57 +143,38 @@ def sha256(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def runtime(home, spec, opener=open_url):
-    """Return the folder with llama-server; download and unpack the pinned build when absent."""
-    target = home / f"runtime-{spec['build']}"
-    if (target / "llama-server.exe").is_file():
-        return target, 0
-    store = home / "downloads"
+def unpack(path, target):
+    if path.name.endswith(".zip"):
+        with zipfile.ZipFile(path) as archive:
+            archive.extractall(target)
+    else:
+        with tarfile.open(path) as archive:
+            archive.extractall(target, filter="data")  # Refuses links and paths outside the folder.
+
+
+def server_path(home, spec, system=sys.platform):
+    """llama-server of the pinned build, or None. Linux archives keep it in a subfolder."""
+    return next(iter(sorted((home / f"runtime-{spec['build']}").rglob(spec["platforms"][system]["server"]))), None)
+
+
+def runtime(home, spec, opener=open_url, system=sys.platform):
+    """Return (llama-server, downloads); fetch and unpack the pinned build when absent."""
+    require(system in spec["platforms"], f"No pinned llama.cpp build for {system}")
+    found = server_path(home, spec, system)
+    if found:
+        return found, 0
+    target, store, items = home / f"runtime-{spec['build']}", home / "downloads", spec["platforms"][system]["files"]
     store.mkdir(parents=True, exist_ok=True)
-    target.mkdir(exist_ok=True)
-    for item in spec["files"]:
+    for item in items:  # Check every archive before unpacking any.
         path = store / item["name"]
         if not path.is_file() or sha256(path) != item["sha256"]:
             print(f"Fetching {item['name']}", file=sys.stderr, flush=True)
             with opener(item["url"], 0) as response, path.open("wb") as out:
                 shutil.copyfileobj(response, out, CHUNK)
         require(sha256(path) == item["sha256"], f"{item['name']} failed its integrity check")
-        with zipfile.ZipFile(path) as archive:
-            archive.extractall(target)
-    require((target / "llama-server.exe").is_file(), "llama-server.exe not found in the pinned build")
-    return target, len(spec["files"])
-
-
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("list", "verify", "fetch", "runtime"))
-    parser.add_argument("--profile", type=Path)
-    parser.add_argument("--cache", type=Path, help="Model folder")
-    parser.add_argument("--home", type=Path, help="Local-mode folder (runtime only)")
-    args = parser.parse_args(argv)
-    try:
-        if args.command == "runtime":
-            require(args.home is not None, "--home is required")
-            folder, count = runtime(args.home, read_json(RUNTIME))
-            print(json.dumps({"runtime": str(folder), "fetched": count}))
-            return 0
-        require(args.profile is not None and args.cache is not None, "--profile and --cache are required")
-        entries = files(read_json(args.profile))
-        if args.command == "list":  # Names and sizes only; no hashing.
-            absent = [e for e in entries if not (args.cache / e["name"]).is_file()
-                      or (args.cache / e["name"]).stat().st_size != e["size"]]
-            print(json.dumps({"first": entries[0]["name"], "files": len(entries), "missing": len(absent),
-                              "missing_bytes": sum(e["size"] for e in absent)}))
-            return 0
-        count = fetch(entries, args.cache) if args.command == "fetch" else 0
-        if args.command == "verify":
-            require(not missing(entries, args.cache), "Model files are missing; run llm-local.ps1 fetch")
-        print(json.dumps({"status": "verified", "first": entries[0]["name"], "files": len(entries), "fetched": count}))
-        return 0
-    except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
-        print(f"Model store failed: {exc}", file=sys.stderr)
-        return 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+    target.mkdir(exist_ok=True)
+    for item in items:
+        unpack(store / item["name"], target)
+    found = server_path(home, spec, system)
+    require(found is not None, "llama-server not found in the pinned build")
+    return found, len(items)

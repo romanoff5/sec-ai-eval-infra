@@ -1,26 +1,20 @@
 #!/usr/bin/env python3
 """Make a model's own chat template accept what Claude clients send.
 
-Claude Desktop sends an effort level with most requests and may return tool-search results. The
-Qwen4 template stops with an error on both: on any effort while thinking is off, on the levels
-"medium" and "max", and on tool_reference items. This reads the template from the verified GGUF file
-and writes an adjusted copy for llama-server --chat-template-file. A template without these exact
-rules is left alone. The model file is never changed.
+Claude clients send an effort level with most requests and may return tool-search results. The Qwen4
+template stops with an error on both: on any effort while thinking is off, on the levels "medium"
+and "max", and on tool_reference items. This reads the template from the GGUF file and writes an
+adjusted copy for llama-server --chat-template-file. A template without these exact rules is left
+alone, and the model file is never changed.
+
+llm_local.py imports this file. The AWS guest gets a copy inside its user data, which is limited to
+16 KiB, so keep it small and free of imports from this repository.
 """
-import argparse
-import json
+import mmap
 import struct
 import sys
-from pathlib import Path
 
-from model_manager import read_json, require
-from model_store import files
-
-KEY = "tokenizer.chat_template"
-MAX_TEXT = 4 * 1024 ** 2
-FIXED = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
-STRING, ARRAY = 8, 9
-
+KEY = b"tokenizer.chat_template"
 EFFORT_RULE = "raise_exception('Conflicting thinking settings: enable_thinking=false"
 EFFORT_FIX = """{%- if enable_thinking is defined and enable_thinking is false -%}
     {%- set reasoning_effort = none -%}
@@ -38,46 +32,21 @@ CONTENT_FIX = """            {%- elif item.get('type') == 'tool_reference' -%}
 
 
 def read_template(path):
-    """The chat template in a GGUF header, or None. Reads metadata only, never tensors."""
-    with path.open("rb") as f:
-        def take(count):
-            data = f.read(count)
-            require(len(data) == count, "Truncated GGUF header")
-            return data
-
-        def number(code):
-            return struct.unpack("<" + code, take(struct.calcsize("<" + code)))[0]
-
-        def text(wanted):
-            length = number("Q")
-            require(length <= MAX_TEXT, "Oversized string in the GGUF header")
-            data = take(length)
-            return data.decode("utf-8") if wanted else None
-
-        def skip(kind):
-            if kind == STRING:
-                text(False)
-            elif kind == ARRAY:
-                inner, count = number("I"), number("Q")
-                require(inner in FIXED or inner == STRING, "Unsupported GGUF array type")
-                if inner == STRING:
-                    for _ in range(count):
-                        text(False)
-                else:
-                    f.seek(count * struct.calcsize("<" + FIXED[inner]), 1)
-            else:
-                require(kind in FIXED, "Unsupported GGUF value type")
-                take(struct.calcsize("<" + FIXED[kind]))
-
-        require(take(4) == b"GGUF" and number("I") in (2, 3), "Not a supported GGUF file")
-        number("Q")
-        for _ in range(number("Q")):
-            key, kind = text(True), number("I")
-            if key == KEY:
-                require(kind == STRING, "The chat template is not text")
-                return text(True)
-            skip(kind)
-    return None
+    """The chat template in the GGUF metadata, or None. Metadata comes before the tensors."""
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        if data[:4] != b"GGUF":
+            raise ValueError("not a GGUF file")
+        # A metadata entry is: key length, key, type 8 (string), value length, value.
+        entry = struct.pack("<Q", len(KEY)) + KEY + struct.pack("<I", 8)
+        start = data.find(entry, 0, 256 * 1024 ** 2)
+        if start < 0:
+            return None
+        start += len(entry)
+        size = struct.unpack("<Q", data[start:start + 8])[0]
+        text = data[start + 8:start + 8 + size] if size <= 4 * 1024 ** 2 else b""
+        if len(text) != size:
+            raise ValueError("damaged chat template")
+        return text.decode("utf-8")
 
 
 def adjust(template):
@@ -90,23 +59,15 @@ def adjust(template):
     return None if result == template else result
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", type=Path, required=True)
-    parser.add_argument("--cache", type=Path, required=True, help="Model folder")
-    parser.add_argument("--out", type=Path, required=True, help="Where to write the adjusted template")
-    args = parser.parse_args(argv)
-    try:
-        template = read_template(args.cache / files(read_json(args.profile))[0]["name"])
-        adjusted = adjust(template) if template else None
-        if adjusted:
-            args.out.write_text(adjusted, encoding="utf-8", newline="")
-        print(json.dumps({"template": str(args.out) if adjusted else None}))
-        return 0
-    except (ValueError, KeyError, TypeError, AttributeError, OSError, struct.error) as exc:
-        print(f"Chat template failed: {exc}", file=sys.stderr)
-        return 1
+def write(model, out):
+    """Write the adjusted template and return True, or return False when none is needed."""
+    template = read_template(model)
+    adjusted = adjust(template) if template else None
+    if adjusted:
+        with open(out, "w", encoding="utf-8", newline="") as f:
+            f.write(adjusted)
+    return bool(adjusted)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    write(*sys.argv[1:])

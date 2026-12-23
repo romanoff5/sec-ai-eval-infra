@@ -134,10 +134,10 @@ printf 200
         original = VALUES["model_downloads"]
         VALUES["model_downloads"] = downloads or self.downloads()
         try:
-            script = re.search(r"<<'PREPARE'\n(.*?)\nPREPARE\n", render(), re.S).group(1)
+            script = render("prepare.sh.tftpl")
         finally:
             VALUES["model_downloads"] = original
-        section = script[script.index("# One line per file"):script.index("docker image inspect")]
+        section = script[script.index("# One line per file"):script.index("# Optional: a chat template")]
         (self.root / "calls").unlink(missing_ok=True)
         (self.root / "section.sh").write_bytes(("set -euo pipefail\n" + section.replace("/models", "./models")).encode())
         result = subprocess.run([self.bash, "-c", 'export PATH="./fake-bin:$PATH"; exec bash ./section.sh'],

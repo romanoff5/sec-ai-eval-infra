@@ -29,11 +29,12 @@ Do not turn every operational session into a benchmark. Keep the optional resear
 
 - README.md: current operator workflow and prerequisites.
 - main.tf, variables.tf, terraform.tfvars.example, .terraform.lock.hcl: infrastructure and configuration contract.
-- bootstrap.sh.tftpl: EBS, runtime preparation, model download and integrity, health, Spot and shutdown handlers.
+- bootstrap.sh.tftpl: health, Spot and shutdown handlers; prepare.sh.tftpl (compressed inside it): EBS, runtime preparation, model download and integrity.
+- models/server-flags.json, chat_template.py: server options and chat template adjustment shared by the AWS server and workstation mode.
 - preflight.ps1, watch-spot-quota.ps1, status.ps1, connect.ps1, wait-ready.ps1: operator lifecycle.
 - model_manager.py, models/: model manifests, profiles, resource sizing and private variable export.
 - claude-local.ps1, local_api.py, api_contract.py, compatibility_check.py: local client and API checks.
-- llm-local.ps1, runtime-identity.ps1, model_store.py, chat_template.py, web_tools.py, models/local-runtime.json: workstation mode; the model runs on the operator's PC without AWS.
+- llm_local.py, local_process.py (Windows/Linux differences), model_store.py, web_tools.py, models/local-runtime.json: workstation mode; the model runs on the operator's PC without AWS.
 - evaluate.py, evaluation/, results.py: optional synthetic evaluation and offline reporting.
 - ci-local.ps1, tests/, release_gate.py: isolated local CI and release evidence.
 - docs/: deployment, reliability, model-management, compatibility, threat model and release acceptance runbooks.

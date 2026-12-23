@@ -98,7 +98,7 @@ def validate(m):
         require(not SPLIT.fullmatch(m["filename"]), "Split GGUF needs schema_version 2 with every part listed")
         integer(m, "size_bytes", 1, 1024 * GIB)
     require(len(model_url(m)) <= 512, "Model URL exceeds supported length")
-    # local_only: for llm-local.ps1, which runs its own pinned build. AWS preflight rejects the export.
+    # local_only: for llm_local.py, which runs its own pinned build. AWS preflight rejects the export.
     require(m.get("local_only", False) in (True, False) and not (m.get("local_only") and "image" in m), "Invalid local_only")
     if not m.get("local_only"):
         match(m, "image", r"ghcr[.]io/ggml-org/llama[.]cpp@sha256:[a-f0-9]{64}")
