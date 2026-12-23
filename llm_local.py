@@ -35,7 +35,8 @@ HELP = """commands:
   wait             wait until the model is loaded and its identity matches
   claude           start Claude Code on the local model, with web search and fetch
                    (extra Claude Code arguments follow --, e.g. claude -- --continue)
-  desktop-config   write a file that Claude Desktop can import to use this server
+  vscode           open VS Code on the current folder (or --folder) with the Claude Code
+                   extension on the local model, in a separate profile
   verify           full synthetic API suite, without Claude Code
   status, logs, stop, models
   routing-check    routing evidence for claude --isolated (Windows only)
@@ -68,7 +69,7 @@ def load_profile(cfg, name):
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", name), "Pass --model or set defaultModel to a valid profile name")
     path = cfg.profiles / f"{name}.tfvars.json"
     require(path.is_file(), f"Model profile not found: {path}")
-    return name, read_json(path)
+    return read_json(path)
 
 
 def alias_of(profile):
@@ -257,28 +258,64 @@ def web_server(cfg):
     return {"command": sys.executable, "args": [str(ROOT / "web_tools.py"), *(["--search-url", cfg.search_url] if cfg.search_url else [])]}
 
 
-def desktop_config(name, profile, port, web):
-    """Settings for Claude Desktop's third-party inference mode. The app only offers models it
-    recognises as Claude, so this one is listed by name. The server has no key; the app needs one."""
-    return {"inferenceProvider": "gateway", "inferenceCredentialKind": "static",
-            "inferenceGatewayBaseUrl": f"http://127.0.0.1:{port}", "inferenceGatewayApiKey": "local", "inferenceGatewayAuthScheme": "x-api-key",
-            "inferenceModels": [{"name": alias_of(profile), "labelOverride": f"Local {name}"}],
-            "modelDiscoveryEnabled": False, "toolSearchEnabled": False,
-            "managedMcpServers": [{"name": "web", "transport": "stdio", **web}]}
-
-
-def claude_env(s, environ):
-    """Environment for Claude Code. The keys are placeholders: the server has none."""
+def client_env(s):
+    """Settings that point a Claude Code client at the local server. The keys are placeholders: it has none."""
     limits = claude_limits(s["context"])
-    env = dict(environ, ANTHROPIC_BASE_URL=f"http://127.0.0.1:{s['port']}", ANTHROPIC_AUTH_TOKEN="local-session", ANTHROPIC_API_KEY="local-session",
-               CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", CLAUDE_CODE_AUTO_COMPACT_WINDOW=str(limits["compact"]),
-               CLAUDE_CODE_MAX_OUTPUT_TOKENS=str(limits["output"]),
-               NO_PROXY=",".join(filter(None, [environ.get("NO_PROXY"), "127.0.0.1", "localhost"])))
+    env = {"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{s['port']}", "ANTHROPIC_AUTH_TOKEN": "local-session",
+           "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(limits["compact"]),
+           "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(limits["output"]),
+           "NO_PROXY": ",".join(filter(None, [os.environ.get("NO_PROXY"), "127.0.0.1", "localhost"]))}
     for name in ("MODEL", "DEFAULT_OPUS_MODEL", "DEFAULT_SONNET_MODEL", "DEFAULT_HAIKU_MODEL", "SMALL_FAST_MODEL"):
         env[f"ANTHROPIC_{name}"] = s["alias"]
     if s["reasoning"] == "off":  # Asking for thinking makes no sense then, and some templates reject it.
         env.update(CLAUDE_CODE_EFFORT_LEVEL="unset", MAX_THINKING_TOKENS="0")
     return env
+
+
+def require_context(s):
+    require(s["context"] >= claude_limits(s["context"])["required"], f"Context {s['context']} is too small for Claude Code; use at least 131072")
+
+
+def update_json(path, change):
+    """Change some keys of a JSON settings file and keep the rest."""
+    try:
+        data = read_json(path) if path.is_file() else {}
+    except ValueError:
+        raise ValueError(f"Not plain JSON; fix or move it: {path}") from None
+    change(data)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def find_vscode():
+    found = shutil.which("code")
+    require(found, "VS Code's 'code' command was not found")
+    if local_process.WINDOWS:  # The command is a batch file; start the program itself.
+        found = Path(found).resolve().parent.parent / "Code.exe"
+        require(found.is_file(), f"VS Code not found: {found}")
+    return str(found)
+
+
+def vscode(cfg, folder):
+    """Open VS Code with the Claude Code extension on the local model. The editor profile and Claude's
+    own settings are separate, so the normal editor, sign-in, plugins and hooks are not involved."""
+    s = running_server(cfg)
+    require_context(s)
+    require(folder.is_dir(), f"Folder not found: {folder}")
+    program = find_vscode()
+    require(api_check(s, True, 30), "The server did not pass the model identity check")
+    profile, claude_home = cfg.home / "vscode", cfg.home / "vscode-claude"
+    env = {**client_env(s), "CLAUDE_CONFIG_DIR": str(claude_home)}
+    update_json(profile / "User" / "settings.json", lambda d: d.update({
+        "claudeCode.environmentVariables": [{"name": k, "value": v} for k, v in env.items()], "claudeCode.disableLoginPrompt": True}))
+    update_json(claude_home / ".claude.json", lambda d: d.setdefault("mcpServers", {}).update(web={"type": "stdio", **web_server(cfg)}))
+    if not (claude_home / "settings.json").exists():  # Afterwards the file belongs to the user.
+        update_json(claude_home / "settings.json", lambda d: d.update(permissions={"allow": ["mcp__web__search", "mcp__web__fetch"]}))
+    # The extension itself also reads CLAUDE_CONFIG_DIR. Drop settings of a session this may run in.
+    clean = {k: v for k, v in os.environ.items() if not k.upper().startswith(("ANTHROPIC_", "CLAUDE", "VSCODE_", "ELECTRON_"))}
+    local_process.start_detached([program, "--user-data-dir", str(profile), "--new-window", str(folder.resolve())],
+                                 {**clean, "CLAUDE_CONFIG_DIR": str(claude_home)})
+    print(f"Opening VS Code on {folder.resolve()} with the local model. Use the Claude Code panel there.")
 
 
 def find_claude(configured):
@@ -309,7 +346,7 @@ def claude(cfg, extra, full_check):
     for name in CONFLICTS:
         require(not os.environ.get(name), f"Conflicting provider setting: {name}")
     require(os.environ.get("ANTHROPIC_BASE_URL", base).rstrip("/") == base, "ANTHROPIC_BASE_URL points somewhere else; unset it first")
-    require(s["context"] >= claude_limits(s["context"])["required"], f"Context {s['context']} is too small for Claude Code; use at least 131072")
+    require_context(s)
     exe = find_claude(cfg.claude_exe)
     version = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=60).stdout.strip()
     require(version, "Cannot determine the installed Claude Code version")
@@ -330,7 +367,9 @@ def claude(cfg, extra, full_check):
     # --bare: no user or plugin hooks, sign-in or CLAUDE.md discovery. --strict-mcp-config comes last
     # because the two options before it accept several values and would swallow a prompt that follows.
     return subprocess.call([exe, "--bare", "--model", s["alias"], "--allowedTools", "mcp__web__search,mcp__web__fetch",
-                            "--mcp-config", str(tools), "--strict-mcp-config", *extra], env=claude_env(s, os.environ))
+                            "--mcp-config", str(tools), "--strict-mcp-config", *extra],
+                           # --bare reads only the API key.
+                           env={**os.environ, **client_env(s), "ANTHROPIC_API_KEY": "local-session"})
 
 
 def powershell_command(cfg, arguments, extra=()):
@@ -356,8 +395,8 @@ def isolated(cfg, extra, full_check):
 
 def dispatch(args, extra):
     cfg, command = Config(args.config), args.command
-    if command in ("check", "fetch", "start", "desktop-config"):
-        name, profile = load_profile(cfg, args.model)
+    if command in ("check", "fetch", "start"):
+        profile = load_profile(cfg, args.model)
     if command == "check":
         return 0 if check(cfg, profile, args.allow_small_context) else 1
     if command == "fetch":
@@ -380,10 +419,8 @@ def dispatch(args, extra):
         for path in sorted(cfg.profiles.glob("*.tfvars.json")):
             p = read_json(path)
             print(f"  {path.name.removesuffix('.tfvars.json'):34} ctx {p['context_size']:<7} {p['model_size_bytes'] / 1024 ** 3:.1f} GiB")
-    elif command == "desktop-config":
-        path = cfg.home / "claude-desktop.json"
-        path.write_text(json.dumps(desktop_config(name, profile, cfg.port, web_server(cfg)), indent=2), encoding="utf-8")
-        print(f"Written: {path}\nImport it in Claude Desktop: see docs/local-mode.md. Start the server first.")
+    elif command == "vscode":
+        vscode(cfg, args.folder)
     elif command == "claude":
         return (isolated if args.isolated else claude)(cfg, extra, args.full_check)
     elif command == "routing-check":
@@ -396,10 +433,11 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     at = argv.index("--") if "--" in argv else len(argv)
     parser = argparse.ArgumentParser(description=__doc__, epilog=HELP, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
-    parser.add_argument("command", metavar="command", choices=("check", "fetch", "start", "wait", "claude", "desktop-config", "verify",
+    parser.add_argument("command", metavar="command", choices=("check", "fetch", "start", "wait", "claude", "vscode", "verify",
                                                                "status", "logs", "stop", "models", "routing-check"))
     parser.add_argument("--model", help="Profile name (default: defaultModel in the config)")
     parser.add_argument("--config", type=Path, default=Path.home() / ".sec-ai-eval" / "local.config.json", help="Private configuration, never in Git")
+    parser.add_argument("--folder", type=Path, default=Path("."), help="vscode: the folder to open")
     parser.add_argument("--allow-small-context", action="store_true", help="Accept a context that Claude Code refuses (API use only)")
     parser.add_argument("--full-check", action="store_true", help="claude: repeat the full API suite")
     parser.add_argument("--isolated", action="store_true", help="claude: no web tools; require the firewall rule and routing evidence")

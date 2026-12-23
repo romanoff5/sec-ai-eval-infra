@@ -383,13 +383,49 @@ class OperatorTests(unittest.TestCase):
         out = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=60)
         self.assertEqual(out.stdout.strip(), "workstation 8081 True", out.stderr)
 
-    def test_claude_environment(self):
-        env = llm_local.claude_env(self.STATE, {"PATH": "p", "NO_PROXY": "a"})
-        self.assertEqual((env["PATH"], env["NO_PROXY"], env["ANTHROPIC_BASE_URL"]), ("p", "a,127.0.0.1,localhost", "http://127.0.0.1:8081"))
+    def test_client_environment(self):
+        with patch.dict(os.environ, {"NO_PROXY": "a"}):
+            env = llm_local.client_env(self.STATE)
+        self.assertEqual((env["NO_PROXY"], env["ANTHROPIC_BASE_URL"]), ("a,127.0.0.1,localhost", "http://127.0.0.1:8081"))
         self.assertEqual({v for k, v in env.items() if k.endswith("_MODEL")}, {self.STATE["alias"]})
         self.assertEqual((env["CLAUDE_CODE_EFFORT_LEVEL"], env["MAX_THINKING_TOKENS"]), ("unset", "0"))
         self.assertEqual((env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"]), ("100000", "16384"))
-        self.assertNotIn("CLAUDE_CODE_EFFORT_LEVEL", llm_local.claude_env({**self.STATE, "reasoning": "auto"}, {}))
+        self.assertNotIn("CLAUDE_CODE_EFFORT_LEVEL", llm_local.client_env({**self.STATE, "reasoning": "auto"}))
+
+    def test_vscode_profile(self):
+        settings, claude_home = self.home / "vscode/User/settings.json", self.home / "vscode-claude"
+        def launch(state=self.STATE, folder=self.home, passes=True):
+            with patch.object(llm_local, "running_server", return_value=state), patch.object(llm_local, "api_check", return_value=passes), \
+                    patch.object(llm_local, "find_vscode", return_value="code-program"), contextlib.redirect_stdout(io.StringIO()), \
+                    patch.object(local_process, "start_detached") as start, \
+                    patch.dict(os.environ, {"ANTHROPIC_API_KEY": "real", "CLAUDE_CODE_OAUTH_TOKEN": "real", "ELECTRON_RUN_AS_NODE": "1", "KEEP": "1"}):
+                llm_local.vscode(self.cfg, folder)
+            return start.call_args.args
+        command, env = launch()
+        self.assertEqual(command, ["code-program", "--user-data-dir", str(self.home / "vscode"), "--new-window", str(self.home)])
+        # Nothing of the user's own sign-in reaches the separate profile.
+        self.assertNotIn("real", env.values())
+        self.assertNotIn("ELECTRON_RUN_AS_NODE", env)
+        self.assertEqual((env["KEEP"], env["CLAUDE_CONFIG_DIR"]), ("1", str(claude_home)))
+        data = json.loads(settings.read_text(encoding="utf-8"))
+        values = {v["name"]: v["value"] for v in data["claudeCode.environmentVariables"]}
+        self.assertEqual((values["ANTHROPIC_MODEL"], values["CLAUDE_CONFIG_DIR"]), (self.STATE["alias"], str(claude_home)))
+        # A second launch updates the server settings and keeps what the user changed.
+        settings.write_text(json.dumps({**data, "editor.fontSize": 20}), encoding="utf-8")
+        (claude_home / ".claude.json").write_text('{"kept": 1, "mcpServers": {"mine": {}}}', encoding="utf-8")
+        (claude_home / "settings.json").write_text('{"permissions": {}}', encoding="utf-8")
+        launch({**self.STATE, "port": 9000})
+        data = json.loads(settings.read_text(encoding="utf-8"))
+        self.assertEqual(data["editor.fontSize"], 20)
+        self.assertIn({"name": "ANTHROPIC_BASE_URL", "value": "http://127.0.0.1:9000"}, data["claudeCode.environmentVariables"])
+        state = json.loads((claude_home / ".claude.json").read_text(encoding="utf-8"))
+        self.assertEqual((state["kept"], sorted(state["mcpServers"])), (1, ["mine", "web"]))
+        self.assertEqual((claude_home / "settings.json").read_text(encoding="utf-8"), '{"permissions": {}}')
+        settings.write_text("{ // comment\n}", encoding="utf-8")
+        for change in ({}, {"passes": False}, {"folder": self.home / "absent"}, {"state": {**self.STATE, "context": 65536}}):
+            with self.assertRaises(ValueError):
+                launch(**change)
+        self.assertEqual(settings.read_text(encoding="utf-8"), "{ // comment\n}")  # Never overwritten.
 
     def test_claude_launch(self):
         exe = self.home / "claude.exe"
@@ -435,16 +471,6 @@ class OperatorTests(unittest.TestCase):
         self.assertTrue(script.endswith("-ClaudeArgs @('-p','it''s')"))
         with patch.object(local_process, "WINDOWS", False), self.assertRaisesRegex(ValueError, "firewall"):
             llm_local.isolated(self.cfg, [], False)
-
-    def test_desktop_config(self):
-        (self.home / "profiles/m.tfvars.json").write_text(json.dumps(self.PROFILE), encoding="utf-8")
-        self.assertEqual(self.run_cli("desktop-config")[0], 0)
-        data = json.loads((self.home / "claude-desktop.json").read_text(encoding="utf-8"))
-        self.assertEqual(data["inferenceGatewayBaseUrl"], "http://127.0.0.1:8081")
-        # The name must be the alias that `start` gives the server.
-        self.assertEqual([m["name"] for m in data["inferenceModels"]], [f"workstation-{SHA}-c131072"])
-        self.assertEqual(data["managedMcpServers"][0]["args"], [str(ROOT / "web_tools.py"), "--search-url", "http://127.0.0.1:8888"])
-        self.assertIs(data["toolSearchEnabled"], False)
 
     def test_command_line_errors(self):
         for argv, message in ((["status"], "not running"), (["check"], "profile not found"), (["check", "--model", "../x"], "valid profile name"),
