@@ -150,7 +150,23 @@ class ContractTests(unittest.TestCase):
         api = Mock()
         api.post.return_value = envelope([tool("left_marker", "LEFT", "1"), tool("right_marker", "RIGHT", "2")], "tool_use")
         check_multiple(api, ALIAS)
-        api.post.return_value = envelope([tool("left_marker", "LEFT", "1")], "tool_use")
+        self.assertEqual(api.post.call_count, 1)
+        # One call per reply is accepted, and the follow-up carries the first result.
+        left, right = tool("left_marker", "LEFT", "1"), tool("right_marker", "RIGHT", "2")
+        api.post = Mock(side_effect=[envelope([left], "tool_use"), envelope([right], "tool_use")])
+        check_multiple(api, ALIAS)
+        sent = api.post.call_args.args[1]
+        self.assertEqual(sent["messages"][-1]["content"][0]["tool_use_id"], left["id"])
+        self.assertNotIn("tool_choice", sent)
+        for replies in ([[left, tool("left_marker", "LEFT", "3")]],            # the same call twice
+                        [[left], [tool("left_marker", "LEFT", "3")]],          # repeated in the next reply
+                        [[left], [right, tool("right_marker", "RIGHT", "3")]],  # duplicated second call
+                        [[left], [tool("right_marker", "WRONG", "2")]],
+                        [[left, right, tool("left_marker", "LEFT", "3"), tool("right_marker", "RIGHT", "4")]]):
+            api.post = Mock(side_effect=[envelope(blocks, "tool_use") for blocks in replies])
+            with self.assertRaises(ContractError):
+                check_multiple(api, ALIAS)
+        api.post = Mock(return_value=envelope([tool("left_marker", "LEFT", "1")], "tool_use"))
         with self.assertRaises(ContractError):
             check_multiple(api, ALIAS)
 

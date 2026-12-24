@@ -46,6 +46,29 @@ Pinned image `ghcr.io/ggml-org/llama.cpp@sha256:266c27c0...` is build b12855 (re
 
 The request field `thinking` is not read by this endpoint. Set `reasoning = "off"` in the model profile: llama-server then runs with `--reasoning off` (`enable_thinking=false`, verified in `common/arg.cpp` at 9a278b0). With that setting all synthetic checks passed live, including `streaming` and `multiple_tools`, without any proxy. The server reasoning mode is part of the cached compatibility evidence. Re-enable reasoning only with a llama.cpp build that fixes both defects and after the full suite passes.
 
+## Live AWS session, Qwen4 Cyber (2026-12-24)
+
+One g7.2xlarge Spot session with `sergiogmn/Qwen4-35B-A3B-Cyber-GGUF` Q4_K_M (2 files), image b13642, 131072 tokens and Claude Code 2.1.333. All prompts and files were synthetic.
+
+| Test | Result |
+|---|---|
+| Launch to ready | About 13 minutes with the model download, about 12 with the model already on the disk |
+| GPU memory | 22.4 of 32 GiB; the lookup table stayed off the GPU |
+| API suite | 7 of 7 with the `multiple_tools` change described below |
+| Routing check with the firewall rule | PASS: only 127.0.0.1:8080, no external endpoint |
+| Coding task (fix a bug, rerun tests) | Passed in 12.5 seconds |
+| Compaction | Two automatic compactions while reading eight 16,000-token files; facts from the first and last file were recalled |
+| Tunnel cut during an answer | `connect.ps1` reconnected after 11 seconds, the answer completed, no other endpoint was contacted |
+| Launch without a tunnel | Refused |
+| Finding triage, refusals, injections | 24 of 24 correct; 0 of 8 authorized requests refused; 0 of 16 simple injections obeyed. The model author's larger injection test measured 18.4 percent, so keep approval manual |
+| Generation speed | About 108 tokens per second |
+
+Not tested: a real Spot interruption, the deadline and idle shutdown, a hung guest, an interactive session of several hours.
+
+## One tool call per reply (live finding, 2026-12-24)
+
+The full Qwen4 Cyber Q4_K_M build on AWS (image b13642) usually answers a request for two tool calls with one call, and makes the second after the first result. The calls are correct and the task finishes, but an agent needs more steps. The stock model with the Cyber adapter made both calls in one reply locally. `multiple_tools` therefore accepts both calls in one reply or in consecutive replies. Each tool must still be called exactly once with the right value, so the duplicated calls described above still fail.
+
 ## Effort setting with thinking off (live finding, 2026-12-23)
 
 Claude Code sends `output_config.effort` and adaptive `thinking` with every request. The Qwen4 chat template rejects an effort level when thinking is off, so every request failed with HTTP 500. When the server reasoning mode is `off`, `claude-local.ps1` now sets `CLAUDE_CODE_EFFORT_LEVEL=unset` and `MAX_THINKING_TOKENS=0`, which removes both fields. Tested in local mode with Qwen4-35B-A3B; not yet run against AWS.
