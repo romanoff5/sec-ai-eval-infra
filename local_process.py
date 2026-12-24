@@ -165,13 +165,39 @@ def start_detached(command, env=None):
     return p.pid
 
 
-def stop(pid, started, timeout=30):
-    """End the process; the caller has already checked that it is the right one."""
-    os.kill(pid, signal.SIGTERM)
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        current = process(pid)
-        if current is None or current[1] != started:
-            return True
-        time.sleep(0.2)
-    return False
+# Windows delivers Ctrl+Break only within one console, and the server has its own hidden one.
+# A short-lived helper joins that console, so this process and its console are not affected.
+CTRL_BREAK = """import ctypes, sys
+k, pid = ctypes.windll.kernel32, int(sys.argv[1])
+k.FreeConsole()
+sys.exit(0 if k.AttachConsole(pid) and k.GenerateConsoleCtrlEvent(1, pid) else 1)"""
+
+
+def ask_to_exit(pid):
+    """Request a normal exit, so that the server can save its prompt cache. On Windows os.kill would end it at once."""
+    if not WINDOWS:
+        os.kill(pid, signal.SIGTERM)
+        return True
+    try:
+        return subprocess.run([sys.executable, "-c", CTRL_BREAK, str(pid)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW, timeout=15).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def stop(pid, started, timeout=60):
+    """End the process: ask first, then force it. The caller has already checked that it is the right one."""
+    def gone(seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            current = process(pid)
+            if current is None or current[1] != started:
+                return True
+            time.sleep(0.2)
+        return False
+    if ask_to_exit(pid) and gone(timeout):
+        return True
+    current = process(pid)
+    if current is not None and current[1] == started:
+        os.kill(pid, signal.SIGTERM)  # Windows: ends it at once. Linux: llama-server exits on the second signal.
+    return gone(10)

@@ -71,6 +71,24 @@ The example config uses `--cpu-moe`, which keeps the expert weights in RAM and l
 
 **Do not use `--moe-cache-fit` with build b13645.** It reads short prompts faster, but with a small GPU cache the model missed tool calls and refused simple requests.
 
+## Prompt cache on disk
+
+After a restart the model has to read the whole conversation again, including about 16,000 tokens of Claude Code setup in the VS Code profile. Set `promptCacheMiB` (for example 8192) to keep prompts in `homeDir\prompt-cache`. The server saves them when it stops and loads them when needed; the oldest files are removed above the limit. It is off by default (`0`).
+
+Measured on 2026-12-24 with Qwen4 Cyber Q4_K_M, build b13645, one run each:
+
+| First message after a restart | Time |
+|---|---|
+| Without a saved prompt | 35 seconds |
+| Same question again | 3 seconds |
+| Saved chat continued with a new question | 11 seconds |
+| New chat with a different question | 36 seconds, no gain |
+
+- **The files contain your conversations**, unencrypted, for anyone who can read the folder. Leave the option off for work whose data must not stay on this PC, or delete the folder after the assessment while the server is stopped.
+- A file took about 460 MiB for 16,000 tokens.
+- Only a normal stop saves prompts. `llm_local.py stop` asks the server to exit and forces it after 60 seconds. Ending the process, shutting down or signing out of Windows loses what was only in memory.
+- llama.cpp marks the option as experimental.
+
 ## Thinking is off by default
 
 With thinking on, build b13645 sends stream blocks in an order that Claude Code cannot use, the same defect recorded for b12855. Set `"reasoning": "auto"` in the profile only with a build that passes `llm_local.py verify`. While thinking is off, the launcher also stops Claude Code from asking for an effort level, because the Qwen4 template rejects that combination.

@@ -296,6 +296,35 @@ class ProcessTests(unittest.TestCase):
         self.assertIsNone(local_process.process(pid))
         self.assertEqual(local_process.listeners(port, pid), [])
 
+    def stop_child(self, on_signal, **options):
+        """Start a child that reacts to the exit request as given, stop it and return the folder with its files."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        folder = pathlib.Path(temp.name)
+        code = ("import pathlib,signal,sys,time\n"
+                f"folder = pathlib.Path({str(folder)!r})\n"
+                f"def handler(*_):\n    {on_signal}\n"
+                "signal.signal(signal.SIGBREAK if sys.platform == 'win32' else signal.SIGTERM, handler)\n"
+                "(folder / 'ready').touch()\n"
+                "while True: time.sleep(0.05)")
+        pid = local_process.start_detached([getattr(sys, "_base_executable", sys.executable), "-c", code])
+        started = local_process.process(pid)[1]
+        deadline = time.monotonic() + 20
+        while not (folder / "ready").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue((folder / "ready").exists())
+        self.assertTrue(local_process.stop(pid, started, **options))
+        self.assertIsNone(local_process.process(pid))
+        return folder
+
+    def test_stop_lets_the_server_save_its_work(self):
+        folder = self.stop_child("(folder / 'saved').touch(); sys.exit(0)")
+        self.assertTrue((folder / "saved").exists())
+
+    @unittest.skipUnless(local_process.WINDOWS, "The second signal ends llama-server on Linux; a stand-in would ignore it")
+    def test_stop_forces_a_server_that_does_not_exit(self):
+        self.stop_child("pass", timeout=1)
+
     def test_memory(self):
         total, free = local_process.memory_mib()
         self.assertTrue(0 < free < total)
@@ -353,6 +382,19 @@ class OperatorTests(unittest.TestCase):
         # The same options reach the AWS server through Terraform.
         self.assertIn('jsondecode(file("${path.module}/models/server-flags.json"))', (ROOT / "main.tf").read_text(encoding="utf-8"))
         self.assertIn("${server_flags}", (ROOT / "bootstrap.sh.tftpl").read_text(encoding="utf-8"))
+
+    def test_prompt_cache_is_opt_in(self):
+        self.assertEqual(llm_local.prompt_cache_args(self.cfg), [])
+        self.assertFalse(self.cfg.prompt_cache.exists())
+        data = json.loads(self.config.read_text(encoding="utf-8-sig"))
+        self.config.write_text(json.dumps({**data, "promptCacheMiB": 4096}), encoding="utf-8")
+        cfg = llm_local.Config(self.config)
+        self.assertEqual(llm_local.prompt_cache_args(cfg), ["--cache-disk", str(cfg.home / "prompt-cache"), "--cache-disk-max-size", "4096"])
+        self.assertTrue(cfg.prompt_cache.is_dir())
+        for bad in (-1, "4096", 1.5, True):
+            self.config.write_text(json.dumps({**data, "promptCacheMiB": bad}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                llm_local.Config(self.config)
 
     def test_recorded_server_must_own_the_port(self):
         good, mine = ("llama-server", self.STATE["started_utc"]), [("127.0.0.1", 41)]

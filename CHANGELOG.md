@@ -15,6 +15,8 @@
 - Fixed: with server reasoning `off`, Claude Code no longer sends an effort level or thinking request, which the Qwen4 template rejects with HTTP 500. Applies to both modes; run live in local mode only.
 - Added: split GGUF models (manifest schema 2, `model_parts`): identity over the ordered part checksums, per-part verification, space check for the whole model before any download, resume of missing parts only, one repository subfolder. Optional `lazy_bytes` sizing needs `--allow-lazy`. Single-file profiles and caches are unchanged; user data changes. Not run live.
 - Changed: `ci-local.ps1` runs the Python suite on 3.13 and 3.14 in parallel when installed and records the versions in the evidence file.
+- Added: `promptCacheMiB` in the local mode config keeps already read prompts on disk, so a saved chat continues faster after a restart. Off by default, because the files contain the conversations.
+- Changed: on Windows, `llm_local.py stop` lets the server exit normally before forcing it.
 - Changed: the `multiple_tools` check accepts the two calls in one reply or in consecutive replies, because Qwen4 Cyber usually calls one tool at a time. Duplicate, missing or wrong calls still fail.
 - Verified live on AWS (2026-12-24): Qwen4 Cyber with split files and image b13642, enforced routing evidence, a Claude Code task, compaction and tunnel loss. Results are in docs/claude-compatibility.md.
 - Fixed: Ubuntu's automatic upgrade restarted the model server and ended a paid session (live, 2026-12-24). The guest now turns it off before installing packages. Changes user data; confirmed in the next session.

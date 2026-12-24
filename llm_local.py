@@ -65,6 +65,9 @@ class Config:
         self.search_container = data.get("searchContainer") or ""
         require(re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9_.-]*)?", self.search_container), "searchContainer must be a Docker container name")
         self.server_args = [str(a) for a in data.get("extraServerArgs") or [] if a not in ("", None)]
+        self.prompt_cache = self.home / "prompt-cache"
+        self.prompt_cache_mib = data.get("promptCacheMiB") or 0
+        require(type(self.prompt_cache_mib) is int and self.prompt_cache_mib >= 0, "promptCacheMiB must be a whole number of MiB, or 0 for off")
         self.claude_exe = data.get("localClaudeExe") or ""
         self.evidence = data.get("routingEvidenceRef") or ""
 
@@ -151,6 +154,14 @@ def server_command(server, model, profile, port, template=None, extra=()):
             *(["--chat-template-file", str(template)] if template else []), *extra]
 
 
+def prompt_cache_args(cfg):
+    """Keep prompts that were already read across restarts. Off by default: the files contain the conversations."""
+    if not cfg.prompt_cache_mib:
+        return []
+    cfg.prompt_cache.mkdir(mode=0o700, exist_ok=True)
+    return ["--cache-disk", str(cfg.prompt_cache), "--cache-disk-max-size", str(cfg.prompt_cache_mib)]
+
+
 def library_env(server):
     """Linux: let the server find the CUDA libraries, which come in a separate archive."""
     if local_process.WINDOWS:
@@ -213,7 +224,8 @@ def start(cfg, profile, small_context):
     adjusted = chat_template.write(model, template)
     server = model_store.server_path(cfg.home, RUNTIME)
     # extraServerArgs come last, so a --chat-template-file set there wins.
-    command = server_command(server, model, profile, cfg.port, template if adjusted else None, cfg.server_args)
+    command = server_command(server, model, profile, cfg.port, template if adjusted else None,
+                             [*prompt_cache_args(cfg), *cfg.server_args])
     cfg.output.write_bytes(b"")
     pid = local_process.start_detached([*command, "--log-file", str(cfg.output), "--log-colors", "off"], library_env(server))
     found = local_process.process(pid)
@@ -230,7 +242,7 @@ def stop(cfg):
         print("The local server is not running.")
         return
     s = running_server(cfg)
-    require(local_process.stop(s["process_id"], s["started_utc"]), "The server did not stop within 30 seconds")
+    require(local_process.stop(s["process_id"], s["started_utc"]), "The server did not stop; see logs")
     print("Local server stopped. Model files kept.")
 
 
