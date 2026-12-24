@@ -240,6 +240,13 @@ output "llama_image" {
 output "llama_reasoning" {
   value = var.compute_enabled ? var.reasoning : null
 }
+# Covers what the deployed server was started with, for the cached API compatibility evidence.
+output "server_options_sha256" {
+  value = var.compute_enabled ? sha256(jsonencode([
+    jsondecode(file("${path.module}/models/server-flags.json")), var.gpu_layers, var.reasoning,
+    replace(file("${path.module}/chat_template.py"), "\r\n", "\n"),
+  ])) : null
+}
 output "model_artifact_sha256" {
   value = var.compute_enabled ? lower(var.model_sha256) : null
 }

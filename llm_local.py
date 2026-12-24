@@ -5,6 +5,7 @@ Works on Windows and Linux with an NVIDIA GPU. Separate from llm.ps1: no AWS and
 """
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -69,6 +70,7 @@ class Config:
         self.prompt_cache_mib = data.get("promptCacheMiB") or 0
         require(type(self.prompt_cache_mib) is int and self.prompt_cache_mib >= 0, "promptCacheMiB must be a whole number of MiB, or 0 for off")
         self.claude_exe = data.get("localClaudeExe") or ""
+        self.claude_home = data.get("claudeConfigDir") or ""
         self.evidence = data.get("routingEvidenceRef") or ""
 
 
@@ -154,6 +156,12 @@ def server_command(server, model, profile, port, template=None, extra=()):
             *(["--chat-template-file", str(template)] if template else []), *extra]
 
 
+def options_sha256(profile, extra, template):
+    """Identifies everything that changes how the server answers, for the API evidence. No folder or port."""
+    command = server_command("", "", profile, 0, None, extra)
+    return hashlib.sha256(json.dumps([command, template]).encode("utf-8")).hexdigest()
+
+
 def prompt_cache_args(cfg):
     """Keep prompts that were already read across restarts. Off by default: the files contain the conversations."""
     if not cfg.prompt_cache_mib:
@@ -224,8 +232,9 @@ def start(cfg, profile, small_context):
     adjusted = chat_template.write(model, template)
     server = model_store.server_path(cfg.home, RUNTIME)
     # extraServerArgs come last, so a --chat-template-file set there wins.
-    command = server_command(server, model, profile, cfg.port, template if adjusted else None,
-                             [*prompt_cache_args(cfg), *cfg.server_args])
+    cache = prompt_cache_args(cfg)
+    command = server_command(server, model, profile, cfg.port, template if adjusted else None, [*cache, *cfg.server_args])
+    options = options_sha256(profile, [*cache[:1], *cfg.server_args], template.read_text(encoding="utf-8") if adjusted else None)
     cfg.output.write_bytes(b"")
     pid = local_process.start_detached([*command, "--log-file", str(cfg.output), "--log-colors", "off"], library_env(server))
     found = local_process.process(pid)
@@ -233,7 +242,8 @@ def start(cfg, profile, small_context):
     cfg.state.write_text(json.dumps({
         "schema_version": 1, "mode": "workstation", "process_id": pid, "started_utc": found[1],
         "sha256": profile["model_sha256"], "context": profile["context_size"], "alias": alias_of(profile),
-        "build": f"llama.cpp-{RUNTIME['build']}", "reasoning": reasoning_of(profile), "port": cfg.port}, indent=2), encoding="utf-8")
+        "build": f"llama.cpp-{RUNTIME['build']}", "reasoning": reasoning_of(profile), "port": cfg.port,
+        "options_sha256": options}, indent=2), encoding="utf-8")
     print(f"Server starting on 127.0.0.1:{cfg.port}. Next: wait", flush=True)
 
 
@@ -337,7 +347,7 @@ def vscode(cfg, folder):
     require_context(s)
     require(folder is None or folder.is_dir(), f"Folder not found: {folder}")
     program = find_vscode()
-    require(api_check(s, True, 30), "The server did not pass the model identity check")
+    check_once(s, None)
     profile, claude_home = cfg.home / "vscode", cfg.home / "vscode-claude"
     env = {**client_env(s), "CLAUDE_CONFIG_DIR": str(claude_home)}
     # Not auto mode: its safety check runs on Anthropic's servers. A mode the user sets here is kept.
@@ -420,9 +430,13 @@ class Progress:
         pass
 
     def message(self):
-        text = "\n".join(self.lines)
-        return ("Opening VS Code..." if "Ready." in text else "Loading the model..." if "Server starting" in text
-                else "Checking the model files..." if "Verifying" in text else "Starting...")
+        text, stage = "\n".join(self.lines), "Starting..."
+        for marker, name in (("Verifying", "Checking the model files..."), ("Server starting", "Loading the model..."),
+                             ("Ready.", "Opening VS Code..."), ("full API check", "Testing the model with these settings..."),
+                             ("API check passed", "Opening VS Code...")):
+            if marker in text:
+                stage = name
+        return stage
 
 
 def desktop(work, home):
@@ -504,16 +518,43 @@ def find_claude(configured):
 
 
 def api_evidence(s, version, folder):
-    """Run the full suite once per model, build, client version and week; otherwise check identity only."""
+    """The full suite runs once per model, build, server options, client version and week. The VS Code
+    extension brings its own client, so it passes no version and accepts a record from any."""
     path = folder / f"{s['alias']}.json"
     wanted = {"schema_version": 1, "status": "PASS", "coverage": "api", "alias": s["alias"], "image": s["build"],
-              "reasoning": s["reasoning"], "claude_version": version}
+              "reasoning": s["reasoning"], "options_sha256": s.get("options_sha256"), "claude_version": version or "vscode"}
     try:
         old = read_json(path)
         age = datetime.now(timezone.utc) - datetime.fromisoformat(old.pop("completed_utc"))
-        return path, wanted, old == wanted and 0 <= age.total_seconds() <= EVIDENCE_DAYS * 86400
+        if version is None:
+            old["claude_version"] = wanted["claude_version"]
+        return path, wanted, bool(wanted["options_sha256"]) and old == wanted and 0 <= age.total_seconds() <= EVIDENCE_DAYS * 86400
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return path, wanted, False
+
+
+def check_once(s, version, full_check=False):
+    """Before a client starts: the full API suite when nothing recent covers this setup, else identity only."""
+    path, wanted, known = api_evidence(s, version, ROOT / "private" / "compat-state")
+    known = known and not full_check
+    if not known:
+        print("Running the full API check for these settings...", flush=True)
+    if not api_check(s, known):
+        path.unlink(missing_ok=True)
+        raise ValueError("Local API check failed; the client will not start")
+    if not known:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({**wanted, "completed_utc": datetime.now(timezone.utc).isoformat()}, indent=2), encoding="utf-8")
+        print("API check passed.", flush=True)
+
+
+def separate_claude_home(path):
+    """A Claude settings folder for self-hosted models, never the one with the user's Claude sign-in."""
+    home = Path(path)
+    require(home.is_absolute() and home.is_dir(), f"claudeConfigDir must be an existing absolute folder: {path}")
+    require(home.resolve() != (Path.home() / ".claude").resolve() and not (home / ".credentials.json").exists(),
+            "claudeConfigDir must not be the normal Claude folder: its sign-in, hooks and notes do not belong in a local session")
+    return str(home.resolve())
 
 
 def claude(cfg, extra, full_check):
@@ -527,26 +568,25 @@ def claude(cfg, extra, full_check):
     exe = find_claude(cfg.claude_exe)
     version = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=60).stdout.strip()
     require(version, "Cannot determine the installed Claude Code version")
-    path, wanted, known = api_evidence(s, version, ROOT / "private" / "compat-state")
-    known = known and not full_check
-    if not api_check(s, known):
-        path.unlink(missing_ok=True)
-        raise ValueError("Local API check failed; Claude Code will not start")
-    if not known:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({**wanted, "completed_utc": datetime.now(timezone.utc).isoformat()}, indent=2), encoding="utf-8")
+    home = separate_claude_home(cfg.claude_home) if cfg.claude_home else None
+    check_once(s, version, full_check)
     tools = cfg.home / "web-tools.mcp.json"
     tools.write_text(json.dumps({"mcpServers": {"web": {"type": "stdio", **web_server(cfg)}}}, indent=2), encoding="utf-8")
     print(f"Starting Claude Code in {Path.cwd()} -> {base} (context {s['context']}).", flush=True)
     running_server(cfg)
     # Ctrl+C belongs to Claude Code. A handler, unlike SIG_IGN, is not passed on to the child.
     signal.signal(signal.SIGINT, lambda *_: None)
-    # --bare: no user or plugin hooks, sign-in or CLAUDE.md discovery. --strict-mcp-config comes last
-    # because the two options before it accept several values and would swallow a prompt that follows.
-    return subprocess.call([exe, "--bare", "--model", s["alias"], "--allowedTools", "mcp__web__search,mcp__web__fetch",
-                            "--mcp-config", str(tools), "--strict-mcp-config", *extra],
-                           # --bare reads only the API key.
-                           env={**os.environ, **client_env(s), "ANTHROPIC_API_KEY": "local-session"})
+    web = ["--mcp-config", str(tools), "--allowedTools", "mcp__web__search,mcp__web__fetch"]
+    env = {**os.environ, **client_env(s)}
+    if home:
+        # Plugins need the full client: --bare has no Agent or Skill tool, even with --plugin-dir.
+        # --model comes last because the options before it accept several values.
+        for name in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
+            env.pop(name, None)
+        return subprocess.call([exe, *web, "--model", s["alias"], *extra], env={**env, "CLAUDE_CONFIG_DIR": home})
+    # --bare: no user or plugin hooks, sign-in or CLAUDE.md discovery. It reads only the API key.
+    return subprocess.call([exe, "--bare", "--model", s["alias"], *web, "--strict-mcp-config", *extra],
+                           env={**env, "ANTHROPIC_API_KEY": "local-session"})
 
 
 def powershell_command(cfg, arguments, extra=()):

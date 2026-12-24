@@ -8,6 +8,7 @@
   "localPort": 8080,
   "routingEvidenceRef": "",
   "localClaudeExe": "",
+  "claudeConfigDir": "",
   "autoCandidates": ["qwen38-27b-q6k-128k"],
   "autoMinPlacementScore": 5
 }

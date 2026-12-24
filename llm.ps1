@@ -539,6 +539,7 @@ function Invoke-Claude($c) {
     # The lower-level launcher validates evidence and active firewall itself; direct invocation is not a bypass.
     $p = @{ ApprovedLocalRouting = $true; NetworkIsolationVerified = $true; RoutingEvidencePath = [string]$c.routingEvidenceRef; LocalPort = $LocalPort; ClaudeArgs = $Rest }
     if ($c.localClaudeExe) { $p.ClaudeExe = [string]$c.localClaudeExe }
+    if ($c.claudeConfigDir) { $p.ClaudeConfigDir = [string]$c.claudeConfigDir }
     if ($FullCheck) { $p.FullCheck = $true }
     & (Join-Path $Root 'claude-local.ps1') @p
 }
@@ -641,6 +642,7 @@ switch ($Command) {
         $p = @{ RoutingEvidence = $true; LocalPort = $LocalPort }
         if ($EnforceOutboundBlock) { $p.EnforceOutboundBlock = $true }
         if ($cfg.localClaudeExe) { $p.ClaudeExe = [string]$cfg.localClaudeExe }
+        if ($cfg.claudeConfigDir) { $p.ClaudeConfigDir = [string]$cfg.claudeConfigDir }
         & (Join-Path $Root 'claude-local.ps1') @p
     }
     'stop'        { Invoke-Stop $cfg }

@@ -73,7 +73,7 @@ The full Qwen4 Cyber Q4_K_M build on AWS (image b13642) usually answers a reques
 
 Claude Code sends `output_config.effort` and adaptive `thinking` with every request. The Qwen4 chat template rejects an effort level when thinking is off, so every request failed with HTTP 500. When the server reasoning mode is `off`, `claude-local.ps1` now sets `CLAUDE_CODE_EFFORT_LEVEL=unset` and `MAX_THINKING_TOKENS=0`, which removes both fields. Tested in local mode with Qwen4-35B-A3B; not yet run against AWS.
 
-## Claude Code runs in --bare mode (live findings, 2026-12-01)
+## Claude Code runs in --bare mode by default (live findings, 2026-12-01)
 
 `claude-local.ps1` starts Claude Code 2.1.311 with `--bare` for the interactive session, the synthetic smoke test and routing evidence. Without it, a captured request to the self-hosted model contained:
 
@@ -81,6 +81,10 @@ Claude Code sends `output_config.effort` and adaptive `thinking` with every requ
 - user-level context unrelated to the assessment: global CLAUDE.md instructions, plugin hook output, and the auto-mode environment description of a different repository (including its sensitive file paths), plus device and session identifiers.
 
 `--bare` skips hooks from settings and plugins, LSP, plugin sync, attribution, auto-memory, background prefetches, keychain and OAuth reads, and CLAUDE.md auto-discovery. Authentication is only `ANTHROPIC_API_KEY`, which is set to the placeholder `local-session` (llama-server runs without `--api-key`). No Claude account credentials are read in this mode. Pass assessment scope instructions explicitly, for example `llm.ps1 claude -- --append-system-prompt "..."`.
+
+`--bare` also leaves only the Bash, Read and Edit tools. Naming more tools or passing `--plugin-dir` does not bring back agents or skills (Claude Code 2.1.333, checked on 2026-12-24 with a stand-in server). `claudeConfigDir` therefore starts the full client with a separate settings folder, which has no sign-in and none of the user's normal hooks or notes; see [operations](operations.md#plugins-agents-and-mcp-servers).
+
+Checked on 2026-12-24 with the local model (Qwen4 Cyber Q4_K_M, build b13645, Claude Code 2.1.333) and synthetic prompts: the terminal client loaded a plugin with 15 agents and 11 skills and two MCP servers, and a plugin agent completed a task. The routing check with the firewall rule passed and saw only the local server. A launch through `claude-local.ps1` with that routing evidence also passed, and the same evidence was refused without the plugin folder. Not tested yet: an interactive `llm.ps1 claude` session with plugins, and this mode against AWS.
 
 Claude Code also clamps `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to at least 100k tokens, so `claude-local.ps1` refuses server contexts below 100k plus the maximum output (use the 131072 profiles).
 
@@ -115,10 +119,10 @@ In a **non-elevated** PowerShell 7 terminal, with the approved SSM tunnel alread
 ~~~
 
 1. The script runs readiness/compatibility checks and verifies the effective firewall rule before the Claude executable is invoked.
-2. It starts a bare, one-turn synthetic READY request in an empty private workspace, with tools disabled.
+2. It starts a one-turn synthetic READY request in an empty private workspace, with tools disabled: with `--bare`, or with `claudeConfigDir` and no MCP servers when that option is set.
 3. It samples the process tree TCP endpoints. PASS requires a tunnel connection, no other observed endpoint, exact READY and increased llama.cpp prompt token count. Sampling can miss short-lived connections; it does not prove child-process containment.
 4. The persistent rule is rechecked after the capture; no rule is installed or removed by the capture itself. A monitor-only report cannot authorize interactive launch.
-5. The local schema-v2 JSON report binds the executable path, SHA256, version, runtime model alias, image, reasoning mode, port and firewall rule. Set routingEvidenceRef in the private config to its absolute local file path. Existing schema-v1 evidence must be regenerated. Missing, invalid, stale (default seven days), monitor-only, mismatched or failed reports block launch. The report is local evidence, not signed attestation; protect it from modification.
+5. The local schema-v2 JSON report binds the executable path, SHA256, version, client mode (`--bare` or the `claudeConfigDir` path), runtime model alias, image, reasoning mode, port and firewall rule. Set routingEvidenceRef in the private config to its absolute local file path. Existing schema-v1 evidence must be regenerated. Missing, invalid, stale (default seven days), monitor-only, mismatched or failed reports block launch. The report is local evidence, not signed attestation; protect it from modification.
 
 ## CLI acceptance
 

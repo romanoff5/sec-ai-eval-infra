@@ -9,7 +9,7 @@
    - infrastructure tfvars (subnet, authorized_az, instance profile, instance type, public IP decision, limits);
    - model profiles `models\<name>.tfvars.json` exported by `model_manager.py export` (see model-management.md);
    - `llm.config.json` from [llm.config.example.json](llm.config.example.json).
-3. `llm.config.json` fields: `expectedAccountId` (approved account), `profile` (AWS CLI profile), `infraVarFile`, `modelsDir`, `defaultModel`, `amiId` (reviewed immutable AMI), `localPort` (default 8080; choose another port if a local proxy such as Burp uses 8080), `routingEvidenceRef`, `localClaudeExe` (optional absolute approved native executable path).
+3. `llm.config.json` fields: `expectedAccountId` (approved account), `profile` (AWS CLI profile), `infraVarFile`, `modelsDir`, `defaultModel`, `amiId` (reviewed immutable AMI), `localPort` (default 8080; choose another port if a local proxy such as Burp uses 8080), `routingEvidenceRef`, `localClaudeExe` (optional absolute approved native executable path), `claudeConfigDir` (optional, see [Plugins, agents and MCP servers](#plugins-agents-and-mcp-servers)).
 4. Install the exact-program persistent firewall block separately using `claude-firewall.ps1 -Action Install` from an authorized elevated PowerShell. Use an approved separate native executable path when the ordinary cloud client must retain its network access. From non-elevated PowerShell with the tunnel open, run `llm.ps1 routing-check -EnforceOutboundBlock` and set `routingEvidenceRef` to the resulting absolute local schema-v2 JSON path. Both launcher entry points require matching recent enforced evidence and an active rule. No restriction is applied to other assessment tools; see claude-compatibility.md.
 
 ### Dedicated guest instance profile (operator creates manually)
@@ -87,6 +87,15 @@ llm.ps1 status                    # expect STORAGE_ONLY
 
 Resume later with `llm.ps1 resume`; the verified GGUF on the retained volume is reused when its SHA256 and size match, so nothing is downloaded again. Switching models works the same way (`-Model other-profile`): each artifact is cached as `/models/<sha256>.gguf` and kept.
 
+## Plugins, agents and MCP servers
+
+Claude Code, its plugins and its tools always run on your PC; only the model runs on AWS. By default `llm.ps1 claude` uses `--bare`, which has three tools (Bash, Read, Edit) and no agents, skills or MCP servers. To work with your plugins, set `claudeConfigDir` in `llm.config.json` to a separate Claude settings folder. The folder that `llm_local.py vscode` creates (`homeDir\vscode-claude`) is suitable, and then VS Code, the local terminal and AWS sessions share the same plugins, MCP servers and permission rules. Install plugins there as described in [local mode](local-mode.md#vs-code-graphical).
+
+- The normal `~/.claude` folder is refused, because its sign-in, hooks and personal notes would reach the session.
+- Set the option before `routing-check`: evidence taken with `--bare` does not cover it, and the launcher asks for a new check. The check starts no MCP servers.
+- The firewall rule still blocks only the Claude executable. MCP servers and shell tools keep their own network access, and the web tools in that folder run without a prompt. For client data that must not reach the internet, leave the option empty.
+- Claude Code's own WebSearch and WebFetch do not work with a self-hosted model. Plugin agents that name only those tools have no web access.
+
 ## Runtime limits and long tool-only work
 
 | Control | Default | Behavior |
@@ -119,4 +128,4 @@ The per-session compute allowance is an estimate, not a cumulative spending limi
 
 ## Validation status
 
-The launcher is validated offline (PowerShell parse, read-only `status`/`models`/`preflight`/`plan` against the real account). `start`, `connect`, `claude`, `stop` and `resume` against live compute require the approved live acceptance in release-validation.md.
+A complete session was run live on 2026-12-24; [Claude compatibility](claude-compatibility.md) lists the results and what has not been tested. A release still needs the live acceptance in release-validation.md.

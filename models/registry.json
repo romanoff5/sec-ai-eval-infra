@@ -3,6 +3,12 @@
   "description": "Unverified planning candidates and runtime profiles. No model artifact is approved or pinned by this catalog.",
   "candidates": [
     {
+      "id": "qwen4-35b-a3b-q4",
+      "family": "Qwen4-35B-A3B",
+      "quantization": "Q4_K_M",
+      "status": "unverified"
+    },
+    {
       "id": "qwen3.8-27b-q8",
       "family": "Qwen3.8-27B",
       "quantization": "Q8_0",

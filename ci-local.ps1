@@ -52,6 +52,7 @@ $null = New-Item -ItemType Directory -Path $temp
 $old = @{}
 $pushed = $false
 $suites = [ordered]@{}
+$containers = @()
 $checks = [System.Collections.Generic.List[string]]::new()
 try {
     $archive = Join-Path $temp 'source.zip'
@@ -98,6 +99,33 @@ try {
             -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err" }
         $null = $suites[[string]$version].Process.Handle  # Keeps ExitCode readable after exit.
     }
+    # The same suite on Linux, which the guest scripts and local mode also support. The container has no
+    # network and gets only the committed tree, with the line endings of a Linux checkout.
+    $linuxImages = [ordered]@{
+        '3.13' = 'python:3.13-slim-bookworm@sha256:e7eb637a371cde6969075753238611dfda78dc9eeea4b5790708ebf4f1addee7'
+        '3.14' = 'python:3.14-slim-bookworm@sha256:4d84f2ac464feeb211ba2fdc3e8766446938404b01ab71b16171404119d20b85'
+    }
+    $docker = $null
+    if (Get-Command docker -CommandType Application -ErrorAction SilentlyContinue) {
+        $docker = docker version --format '{{.Server.Os}}' 2>$null
+        if ($LASTEXITCODE -ne 0) { $docker = $null }
+    }
+    if ($docker -eq 'linux') {
+        $linuxArchive = Join-Path $temp 'source-linux.zip'
+        git -C $root -c core.autocrlf=false archive --format=zip "--output=$linuxArchive" $commit
+        if ($LASTEXITCODE -ne 0) { throw 'Git archive for Linux failed' }
+        foreach ($v in $linuxImages.Keys) {
+            $log = Join-Path $temp "linux-$v"
+            $name = 'sec-ai-ci-' + [guid]::NewGuid().ToString('N')
+            $containers += $name
+            $suites["linux-$v"] = @{ Log = $log; Process = Start-Process -FilePath 'docker' -NoNewWindow -PassThru -ArgumentList @(
+                'run','--rm','--init','--name',$name,'--network','none','--user','1000:1000','--read-only','--tmpfs','/tmp:exec,mode=1777',
+                '--cap-drop','ALL','--security-opt','no-new-privileges','-e','HOME=/tmp','-v',"`"${linuxArchive}:/source.zip:ro`"",$linuxImages[$v],
+                'sh','-c','"python -m zipfile -e /source.zip /tmp/work && cd /tmp/work && exec python -m unittest discover -s tests -p ''test_*.py'' -v"') `
+                -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err" }
+            $null = $suites["linux-$v"].Process.Handle
+        }
+    }
     terraform init -backend=false -input=false -lockfile=readonly
     if ($LASTEXITCODE -ne 0) { throw 'Terraform init failed' }
     $checks.Add('terraform_init')
@@ -136,18 +164,30 @@ try {
         Write-Host "--- Python $version (exit $($s.Process.ExitCode))"
         Get-Content -LiteralPath "$($s.Log).err" | Out-Host
         if ($s.Process.ExitCode -ne 0) { $failed += $version }
+        # A run that finds no tests must not count as a pass.
+        elseif (-not (Select-String -LiteralPath "$($s.Log).err" -Pattern '^Ran [1-9][0-9]* tests? in')) { $failed += "$version (no tests ran)" }
     }
-    if ($suites.Count -eq 0) { throw 'No usable Python interpreter' }
+    $native = @($suites.Keys | Where-Object { $_ -notlike 'linux-*' })
+    $linux = @($suites.Keys | Where-Object { $_ -like 'linux-*' } | ForEach-Object { $_.Substring(6) })
+    if ($native.Count -eq 0) { throw 'No usable Python interpreter' }
     if ($failed) { throw "Offline Python tests failed on: $($failed -join ', ')" }
-    $missing = @($supported | Where-Object { $_ -notin @($suites.Keys) })
+    $missing = @($supported | Where-Object { $_ -notin $native })
     if ($missing) { Write-Warning "Not tested: Python $($missing -join ', ') is not installed; the GitHub workflow covers it." }
+    $skipped = 0
+    if ($linux) {
+        $counts = foreach ($v in $linux) { Select-String -LiteralPath "$($suites["linux-$v"].Log).err" -Pattern '^OK \(skipped=(\d+)\)' | ForEach-Object { [int]$_.Matches[0].Groups[1].Value } }
+        $skipped = [int]($counts | Measure-Object -Maximum).Maximum
+        Write-Host "Linux: Python $($linux -join ', ') passed; $skipped tests skipped, mostly because the image has no PowerShell."
+    } else { Write-Warning 'Not tested on Linux: Docker with Linux containers is not available.' }
     $checks.Add('python_tests')
     $record = [ordered]@{
         schema_version = 1
         commit = $commit
         status = 'PASS'
         checks = $checks.ToArray()
-        python_versions = @($suites.Keys)
+        python_versions = $native
+        linux_python_versions = $linux
+        linux_tests_skipped = $skipped
         completed_utc = [datetime]::UtcNow.ToString('o')
     }
     $report = Join-Path $private ("ci-" + $commit.Substring(0,12) + "-" + [guid]::NewGuid().ToString('N') + ".json")
@@ -158,6 +198,8 @@ try {
     } finally { $stream.Dispose() }
     Write-Host "Local CI passed for $commit; evidence: $report"
 } finally {
+    # Ending the docker command does not end its container.
+    foreach ($name in $containers) { docker rm --force $name 2>$null | Out-Null }
     foreach ($s in $suites.Values) { if (-not $s.Process.HasExited) { $s.Process.Kill($true); $s.Process.WaitForExit() } }
     if ($pushed) { Pop-Location }
     foreach ($key in $old.Keys) { [Environment]::SetEnvironmentVariable($key,$old[$key],'Process') }

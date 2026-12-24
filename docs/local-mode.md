@@ -25,6 +25,8 @@ python llm_local.py claude    # from the folder you want to work in
 python llm_local.py stop      # frees the memory; model files stay
 ~~~
 
+`claude` starts Claude Code with `--bare`: three built-in tools and the web tools, without plugins, agents or skills. To use the plugins, MCP servers and permissions of the VS Code profile in the terminal too, set `claudeConfigDir` to `homeDir\vscode-claude` (run `vscode` once first). `claude --isolated` always uses `--bare`.
+
 Extra Claude Code arguments follow `--`, for example `llm_local.py claude -- --continue`. `logs` shows the end of the server output, and `verify` runs the full API compatibility suite.
 
 ## VS Code (graphical)
@@ -57,7 +59,7 @@ Its third-party inference mode removes every model whose name does not refer to 
 A model cannot open connections; its tools do. `claude` starts [web_tools.py](../web_tools.py), which gives the model two tools:
 
 - `search` uses a [SearXNG](https://docs.searxng.org/) instance at `searchUrl`. It must allow the `json` format. Leave `searchUrl` empty to go without search. With `searchContainer` set to the name of its Docker container, `vscode` starts that container (and Docker Desktop) when search does not answer. `stop` leaves the container running.
-- `fetch` reads any public web page or text file as plain text.
+- `fetch` reads any public web page or text file as plain text. It refuses this PC, the local network and other addresses that are not public, also after a redirect, and does not use the system proxy. To read an internal address in an authorized test, let the model use a shell command, which asks first.
 
 Both are allowed without a prompt. Claude Code's own WebSearch runs on Anthropic's servers, so it does not work with a local model. Shell commands keep their normal permission prompts and network access.
 

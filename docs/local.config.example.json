@@ -7,5 +7,6 @@
   "promptCacheMiB": 0,
   "extraServerArgs": ["--cpu-moe", "--threads", "8", "--batch-size", "2048", "--ubatch-size", "2048"],
   "localClaudeExe": "",
+  "claudeConfigDir": "",
   "routingEvidenceRef": ""
 }

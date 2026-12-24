@@ -70,7 +70,16 @@ foreach ($change in @(
     $copy.($change.k)=$change.v
     Check $copy
 }
-"""), ["PASS"] + ["FAIL"] * 21)
+# Evidence taken with --bare does not cover a client with plugins, and the other way round.
+$home1='C:\\claude-home'
+function CheckProfile($obj, $wanted) {
+  try { Assert-RoutingEvidence $obj $exe '2.1.311' $hash $alias $image 'off' 8080 $rule 7 $wanted; 'PASS' } catch { 'FAIL' }
+}
+CheckProfile $e $home1
+$e | Add-Member client_profile $home1
+CheckProfile $e $home1
+CheckProfile $e 'bare'
+"""), ["PASS"] + ["FAIL"] * 21 + ["FAIL", "PASS", "FAIL"])
 
     def test_missing_and_nonlocal_report_rejected(self):
         self.assertEqual(self.run_ps("""
@@ -86,7 +95,7 @@ foreach ($p in @('', 'anything', 'missing.json', 'https://example.invalid/report
         self.assertIn("-PolicyStore PersistentStore", firewall)
         self.assertNotIn("New-NetFirewallRule", local)
         self.assertNotIn("Remove-NetFirewallRule", local)
-        self.assertIn("& $claudeExe --bare --model $alias @ClaudeArgs", local)
+        self.assertIn("& $claudeExe @clientArgs --model $alias @ClaudeArgs", local)
         self.assertIn("Assert-RoutingEvidence $evidence", local)
         self.assertIn("Run Claude Code in a non-elevated PowerShell", local)
 

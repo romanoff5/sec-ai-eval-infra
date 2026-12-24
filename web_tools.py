@@ -6,8 +6,12 @@ search needs a SearXNG address (--search-url). fetch reads any public http(s) pa
 """
 import argparse
 import html.parser
+import http.client
+import ipaddress
 import json
 import re
+import socket
+import ssl
 import sys
 import urllib.error
 import urllib.parse
@@ -54,11 +58,69 @@ def to_text(raw):
     return parser.title.strip(), re.sub(r"\n\s*\n+", "\n\n", body).strip()
 
 
-def get(url, accept="*/*"):
+def is_public(address):
+    """False for this computer, local networks, cloud metadata and other special ranges."""
+    ip = ipaddress.ip_address(address.split("%")[0])
+    if ip.version == 6:
+        # These forms carry an IPv4 address, which decides where the connection ends.
+        nat64 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF) if ip in ipaddress.ip_network("64:ff9b::/96") else None
+        inner = ip.ipv4_mapped or ip.sixtofour or nat64
+        if inner:
+            return is_public(str(inner))
+        if ip.is_site_local:
+            return False
+    return ip.is_global and not ip.is_multicast and not ip.is_reserved
+
+
+def connect_public(host, port, timeout):
+    """Connect to an address that was checked here. Resolving the name again could give another answer."""
+    addresses = list(dict.fromkeys(info[4][0] for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)))
+    if not addresses or not all(map(is_public, addresses)):
+        raise ValueError(f"Refused: {host} is not a public internet address")
+    for number, address in enumerate(addresses, 1):
+        try:
+            return socket.create_connection((address, port), timeout)
+        except OSError:
+            if number == len(addresses):
+                raise
+
+
+class PublicConnection(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = connect_public(self.host, self.port, self.timeout)
+
+
+class PublicSecureConnection(http.client.HTTPSConnection):
+    def connect(self):
+        sock = connect_public(self.host, self.port, self.timeout)
+        self.sock = ssl.create_default_context().wrap_socket(sock, server_hostname=self.host)
+
+
+class PublicHTTP(urllib.request.HTTPHandler):
+    def http_open(self, request):
+        return self.do_open(PublicConnection, request)
+
+
+class PublicHTTPS(urllib.request.HTTPSHandler):
+    def https_open(self, request):
+        return self.do_open(PublicSecureConnection, request)
+
+
+def public_opener():
+    """Every request, redirects included, goes through connect_public. build_opener would add FTP and
+    the system proxy, and a proxy resolves names itself."""
+    opener = urllib.request.OpenerDirector()
+    for handler in (PublicHTTP, PublicHTTPS, urllib.request.HTTPRedirectHandler, urllib.request.HTTPErrorProcessor,
+                    urllib.request.HTTPDefaultErrorHandler, urllib.request.UnknownHandler):
+        opener.add_handler(handler())
+    return opener
+
+
+def get(url, accept="*/*", opener=None):
     if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
         raise ValueError("Only http and https addresses are supported")
     request = urllib.request.Request(url, headers={"User-Agent": AGENT, "Accept": accept})
-    with urllib.request.urlopen(request, timeout=30) as response:
+    with (opener.open if opener else urllib.request.urlopen)(request, timeout=30) as response:
         raw = response.read(MAX_BYTES)
         kind = response.headers.get_content_type()
         charset = response.headers.get_content_charset() or "utf-8"
@@ -83,7 +145,7 @@ def search(search_url, query, max_results=8):
 def fetch(url, offset=0):
     if not isinstance(url, str):
         raise ValueError("url is required")
-    final, kind, raw = get(url)
+    final, kind, raw = get(url, opener=public_opener())
     title, text = to_text(raw) if "html" in kind else ("", raw)
     start = max(int(offset), 0)
     chunk = text[start:start + PAGE]
@@ -93,7 +155,7 @@ def fetch(url, offset=0):
 
 
 def tools(search_url):
-    found = [{"name": "fetch", "description": "Read a web page or text file from the internet as plain text.",
+    found = [{"name": "fetch", "description": "Read a public web page or text file from the internet as plain text.",
               "inputSchema": {"type": "object", "properties": {
                   "url": {"type": "string", "description": "Full http(s) address"},
                   "offset": {"type": "integer", "description": "Character position to continue a long page"}},

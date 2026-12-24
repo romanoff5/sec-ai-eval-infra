@@ -9,7 +9,7 @@ function Get-RuntimeIdentity([string]$Root, [string]$LocalState) {
         $s = Get-Content -LiteralPath $LocalState -Raw | ConvertFrom-Json
         if ($s.schema_version -ne 1 -or $s.mode -cne 'workstation') { throw 'Unsupported local runtime state' }
         $id = [pscustomobject]@{ Mode = 'workstation'; Sha = [string]$s.sha256; Context = [string]$s.context; Alias = [string]$s.alias
-            Image = [string]$s.build; Reasoning = [string]$s.reasoning; Port = [int]$s.port; ProcessId = [int]$s.process_id
+            Image = [string]$s.build; Options = [string]$s.options_sha256; Reasoning = [string]$s.reasoning; Port = [int]$s.port; ProcessId = [int]$s.process_id
             # ConvertFrom-Json turns ISO dates into DateTime; compare the round-trip text.
             StartedUtc = $(if ($s.started_utc -is [datetime]) { $s.started_utc.ToUniversalTime().ToString('o') } else { [string]$s.started_utc }) }
     } else {
@@ -24,6 +24,7 @@ function Get-RuntimeIdentity([string]$Root, [string]$LocalState) {
         }
         $id = [pscustomobject]@{ Mode = 'local'; Sha = (& $read 'model_artifact_sha256' $false); Context = (& $read 'model_context_size' $false)
             Alias = (& $read 'model_api_alias' $false); Image = (& $read 'llama_image' $true); Reasoning = (& $read 'llama_reasoning' $true)
+            Options = (& $read 'server_options_sha256' $true)
             Port = 0; ProcessId = 0; StartedUtc = '' }
     }
     if ($id.Sha -cnotmatch '^[a-f0-9]{64}$' -or $id.Context -notmatch '^[0-9]+$' -or

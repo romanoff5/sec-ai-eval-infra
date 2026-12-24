@@ -12,7 +12,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 def function(source, name):
     text = (ROOT / source).read_text(encoding="utf-8")
-    return re.search(r"function " + name + r"\(.*?\n}\n", text, re.S).group(0)
+    return re.search(r"function " + name + r"[ (].*?\n}\n", text, re.S).group(0)
 
 
 @unittest.skipUnless(shutil.which("pwsh"), "PowerShell 7 required")
@@ -90,13 +90,40 @@ $v = Get-RoutingVerdict @('127.0.0.1|8080','160.79.104.10|443') 8080 $true 12; $
             "self-hosted server processed no prompt tokens",
             "Claude CLI timed out;synthetic reply mismatch"])
 
+    def test_api_evidence_covers_server_options(self):
+        script = function("claude-local.ps1", "Test-CompatEvidence") + """
+$FullCheck=$false; $VerifyOnly=$false; $EvidenceMaxAgeDays=7
+$alias='a'; $image='i'; $reasoning='off'; $claudeVersion='2.1'; $evidenceFile=Join-Path $PSScriptRoot 'e.json'
+$record=[ordered]@{schema_version=1;status='PASS';coverage='api';alias='a';image='i';reasoning='off';options_sha256='one';claude_version='2.1';completed_utc=[datetime]::UtcNow.ToString('o')}
+foreach ($case in @(@('one','one'), @('one','two'), @('',''), @($null,'one'))) {
+  $record.options_sha256=$case[0]; $record | ConvertTo-Json | Set-Content -LiteralPath $evidenceFile
+  $identity=[pscustomobject]@{Options=$case[1]}
+  [bool](Test-CompatEvidence)
+}"""
+        self.assertEqual(self.run_ps(script), ["True", "False", "False", "False"])
+
+    def test_separate_claude_folder(self):
+        script = function("routing-guard.ps1", "Resolve-ClaudeConfigDir") + """
+$good=Join-Path $PSScriptRoot 'home'; $signedIn=Join-Path $PSScriptRoot 'signed-in'
+$null=New-Item -ItemType Directory $good, $signedIn; Set-Content (Join-Path $signedIn '.credentials.json') '{}'
+(Resolve-ClaudeConfigDir ($good + [IO.Path]::DirectorySeparatorChar)) -ceq (Resolve-Path $good).ProviderPath
+foreach ($p in @($signedIn, (Join-Path $HOME '.claude'), 'relative', (Join-Path $PSScriptRoot 'absent'))) {
+  try { $null=Resolve-ClaudeConfigDir $p; 'ACCEPTED' } catch { 'REFUSED' }
+}"""
+        self.assertEqual(self.run_ps(script), ["True"] + ["REFUSED"] * 4)
+
     def test_routing_capture_is_tool_less_and_cleans_up(self):
         local = (ROOT / "claude-local.ps1").read_text(encoding="utf-8")
         llm = (ROOT / "llm.ps1").read_text(encoding="utf-8")
-        self.assertIn("@('--bare', '--model', $alias, '--print', '--tools', '', '--max-turns', '1', '--debug-file', $debugLog, 'Return exactly the word READY.')", local)
+        self.assertIn("Get-RoutingArguments ([bool]$ClaudeConfigDir) $alias $debugLog", local)
+        arguments = self.run_ps(function("claude-local.ps1", "Get-RoutingArguments") +
+                                "foreach ($s in $false, $true) { ConvertTo-Json -Compress @(Get-RoutingArguments $s 'a' 'log') }")
+        common = ["--model", "a", "--print", "--tools", "", "--max-turns", "1", "--debug-file", "log", "Return exactly the word READY."]
+        self.assertEqual([json.loads(line) for line in arguments], [["--bare", *common], ["--strict-mcp-config", *common]])
         # Claude Code clamps auto-compaction to >= 100k tokens; smaller contexts must be refused.
-        self.assertIn("& $claudeExe --bare --model $alias @ClaudeArgs", local)
-        self.assertIn("& $claudeExe --bare --model $alias --print", local)
+        self.assertIn("$clientProfile, $clientArgs = 'bare', @('--bare')\nif ($ClaudeConfigDir) {", local)
+        self.assertIn("& $claudeExe @clientArgs --model $alias @ClaudeArgs", local)
+        self.assertIn("& $claudeExe @clientArgs --model $alias --print", local)
         self.assertIn("ANTHROPIC_API_KEY = 'local-session'", local)
         limits = (ROOT / "client-limits.ps1").read_text(encoding="utf-8")
         self.assertIn("$minCompact = 100000", limits)

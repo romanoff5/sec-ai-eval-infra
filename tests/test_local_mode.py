@@ -190,7 +190,10 @@ class WebToolTests(unittest.TestCase):
                                    "<nav>menu</nav><p>Hello   \u017b</p><script>bad()</script><p>World</p></body></html>"),
                          "/long": ("text/plain", "x" * 45000)}
                 kind, text = pages.get(self.path.split("?")[0], (None, ""))
-                self.send_response(200 if kind else 404)
+                moved = {"/moved": "/page", "/ftp": "ftp://127.0.0.1/x", "/file": "file:///etc/passwd"}.get(self.path)
+                self.send_response(302 if moved else 200 if kind else 404)
+                if moved:
+                    self.send_header("Location", moved)
                 self.send_header("Content-Type", kind or "text/plain")
                 self.end_headers()
                 self.wfile.write(text.encode())
@@ -218,21 +221,66 @@ class WebToolTests(unittest.TestCase):
         replies = [json.loads(line) for line in out.stdout.splitlines()]
         self.assertEqual([r["id"] for r in replies], [1, 2, 3, 4])
         self.assertEqual([t["name"] for t in replies[1]["result"]["tools"]], ["search", "fetch"])
-        text = replies[2]["result"]["content"][0]["text"]
+        # The test server is on this computer, which the real tool must not read.
+        self.assertTrue(replies[2]["result"]["isError"])
+        self.assertIn("not a public internet address", replies[2]["result"]["content"][0]["text"])
+        self.assertEqual(replies[3]["error"]["code"], -32601)
+
+    def test_page_text(self):
+        with patch.object(web_tools, "is_public", return_value=True):
+            text = web_tools.fetch(self.base + "/moved")
+        self.assertIn(f"URL: {self.base}/page", text)
         self.assertIn("Title: Ti", text)
         self.assertIn("Hello \u017b", text)
         for hidden in ("menu", "bad()", "no<"):
             self.assertNotIn(hidden, text)
-        self.assertEqual(replies[3]["error"]["code"], -32601)
+
+    def test_only_public_addresses(self):
+        for address in ("8.8.8.8", "2606:4700::1111", "::ffff:8.8.8.8", "64:ff9b::808:808"):
+            self.assertTrue(web_tools.is_public(address), address)
+        for address in ("127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1",
+                        "255.255.255.255", "::1", "::", "fe80::1%3", "fd00::1", "fec0::1", "ff02::1", "::ffff:127.0.0.1",
+                        "::ffff:192.168.1.1", "2002:7f00:1::", "64:ff9b::7f00:1"):
+            self.assertFalse(web_tools.is_public(address), address)
+
+    def test_private_pages_are_refused(self):
+        port = self.server.server_port
+        for host in ("127.0.0.1", "localhost", "2130706433"):  # The last one is 127.0.0.1 as a number.
+            result = web_tools.call("", "fetch", {"url": f"http://{host}:{port}/page"})
+            self.assertTrue(result["isError"], host)
+            self.assertNotIn("Hello", result["content"][0]["text"])
+        # A redirect is checked again, and cannot change to another protocol.
+        with patch.object(web_tools, "is_public", side_effect=[True, False]), self.assertRaisesRegex(ValueError, "not a public"):
+            web_tools.fetch(self.base + "/moved")
+        for path in ("/ftp", "/file"):
+            with patch.object(web_tools, "is_public", return_value=True):
+                self.assertTrue(web_tools.call("", "fetch", {"url": self.base + path})["isError"], path)
+
+    def test_the_checked_address_is_the_one_used(self):
+        answer = lambda *found: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (a, 80)) for a in found]
+        with patch.object(web_tools.socket, "getaddrinfo", side_effect=[answer("8.8.8.8"), answer("127.0.0.1")]) as lookup, \
+                patch.object(web_tools.socket, "create_connection", side_effect=OSError("closed")) as connect:
+            with self.assertRaises(OSError):
+                web_tools.fetch("http://changing.example/")
+        lookup.assert_called_once()
+        self.assertEqual([c.args[0] for c in connect.call_args_list], [("8.8.8.8", 80)])
+        # One private answer among public ones is enough to refuse, and a proxy setting is not used.
+        with patch.object(web_tools.socket, "getaddrinfo", return_value=answer("8.8.8.8", "10.0.0.1")), \
+                patch.object(web_tools.socket, "create_connection") as connect, patch.dict(os.environ, {"http_proxy": self.base}):
+            with self.assertRaisesRegex(ValueError, "not a public"):
+                web_tools.fetch("http://mixed.example/")
+        connect.assert_not_called()
 
     def test_search_and_paging(self):
         self.assertEqual(web_tools.search(self.base, "q", 3).count("https://e/"), 3)
-        first = web_tools.fetch(self.base + "/long")
-        self.assertIn("offset=20000 of 45000", first)
-        self.assertNotIn("Truncated", web_tools.fetch(self.base + "/long", 40000))
+        with patch.object(web_tools, "is_public", return_value=True):
+            self.assertIn("offset=20000 of 45000", web_tools.fetch(self.base + "/long"))
+            self.assertNotIn("Truncated", web_tools.fetch(self.base + "/long", 40000))
 
     def test_errors_are_reported_to_the_model(self):
-        for args in ({"url": self.base + "/missing"}, {"url": "file:///etc/passwd"}, {}):
+        with patch.object(web_tools, "is_public", return_value=True):
+            self.assertIn("HTTP 404", web_tools.call("", "fetch", {"url": self.base + "/missing"})["content"][0]["text"])
+        for args in ({"url": "file:///etc/passwd"}, {}):
             self.assertTrue(web_tools.call("", "fetch", args)["isError"])
         self.assertTrue(web_tools.call("", "search", {"query": "q"})["isError"])  # No search service configured.
 
@@ -334,7 +382,7 @@ class OperatorTests(unittest.TestCase):
     PROFILE = {"local_only": True, "context_size": 131072, "model_size_bytes": 35_000_000_000, "min_gpu_vram_mib": 4096,
                "min_host_ram_mib": 32000, "gpu_layers": "auto", "model_sha256": SHA}
     FACTS = {"gpus": 1, "gpu_free": 6000, "ram_total": 48000, "ram_free": 40000, "runtime": True, "missing": 0, "port_free": True}
-    STATE = {"schema_version": 1, "mode": "workstation", "process_id": 41, "started_utc": "2026-12-23T10:00:00.1234567Z", "sha256": SHA,
+    STATE = {"schema_version": 1, "mode": "workstation", "options_sha256": "o1", "process_id": 41, "started_utc": "2026-12-23T10:00:00.1234567Z", "sha256": SHA,
              "context": 131072, "alias": f"workstation-{SHA}-c131072", "build": "b", "reasoning": "off", "port": 8081}
 
     def setUp(self):
@@ -382,6 +430,35 @@ class OperatorTests(unittest.TestCase):
         # The same options reach the AWS server through Terraform.
         self.assertIn('jsondecode(file("${path.module}/models/server-flags.json"))', (ROOT / "main.tf").read_text(encoding="utf-8"))
         self.assertIn("${server_flags}", (ROOT / "bootstrap.sh.tftpl").read_text(encoding="utf-8"))
+
+    def test_options_fingerprint(self):
+        base = llm_local.options_sha256(self.PROFILE, ["--threads", "8"], "template")
+        self.assertEqual(base, llm_local.options_sha256(dict(self.PROFILE), ["--threads", "8"], "template"))
+        for profile, extra, template in ((self.PROFILE, ["--threads", "8", "--moe-cache-fit"], "template"), (self.PROFILE, ["--threads", "8"], None),
+                                         ({**self.PROFILE, "gpu_layers": "all"}, ["--threads", "8"], "template")):
+            self.assertNotEqual(base, llm_local.options_sha256(profile, extra, template))
+        with patch.object(llm_local, "SERVER_FLAGS", ["--other"]):
+            self.assertNotEqual(base, llm_local.options_sha256(self.PROFILE, ["--threads", "8"], "template"))
+
+    def test_full_api_check_runs_when_something_changed(self):
+        checks = []
+        def run(version="2.1", passes=True, **change):
+            with patch.object(llm_local, "ROOT", self.home), contextlib.redirect_stdout(io.StringIO()), \
+                    patch.object(llm_local, "api_check", side_effect=lambda s, quick: checks.append("identity" if quick else "full") or passes):
+                llm_local.check_once({**self.STATE, **change}, version)
+        run()
+        run()
+        run(None)  # VS Code accepts the record of the terminal client.
+        run(options_sha256="o2")
+        run(None, options_sha256="o3")
+        run(None, options_sha256="o3")
+        run(options_sha256="o3")  # The terminal client does not accept a record without its version.
+        self.assertEqual(checks, ["full", "identity", "identity", "full", "full", "identity", "full"])
+        old = {k: v for k, v in self.STATE.items() if k != "options_sha256"}  # Started by an earlier version of this tool.
+        with patch.object(self, "STATE", old):
+            run()
+            run()
+        self.assertEqual(checks[-2:], ["full", "full"])
 
     def test_prompt_cache_is_opt_in(self):
         self.assertEqual(llm_local.prompt_cache_args(self.cfg), [])
@@ -437,8 +514,10 @@ class OperatorTests(unittest.TestCase):
     def test_vscode_profile(self):
         settings, claude_home = self.home / "vscode/User/settings.json", self.home / "vscode-claude"
         def launch(state=self.STATE, folder=self.home, passes=True):
-            with patch.object(llm_local, "running_server", return_value=state), patch.object(llm_local, "api_check", return_value=passes), \
-                    patch.object(llm_local, "find_vscode", return_value="code-program"), contextlib.redirect_stdout(io.StringIO()), \
+            def check(s, version):
+                llm_local.require(passes and version is None, "check failed")
+            with patch.object(llm_local, "running_server", return_value=state), \
+                    patch.object(llm_local, "find_vscode", return_value="code-program"), patch.object(llm_local, "check_once", check), contextlib.redirect_stdout(io.StringIO()), \
                     patch.object(local_process, "start_detached") as start, \
                     patch.dict(os.environ, {"ANTHROPIC_API_KEY": "real", "CLAUDE_CODE_OAUTH_TOKEN": "real", "ELECTRON_RUN_AS_NODE": "1", "KEEP": "1"}):
                 llm_local.vscode(self.cfg, folder)
@@ -501,6 +580,23 @@ class OperatorTests(unittest.TestCase):
             launch(passes=False)
         launch()
         self.assertEqual(checks[-1], False)  # A failure discards the earlier evidence.
+        # A separate settings folder brings plugins, agents and skills, which --bare removes.
+        separate = self.home / "claude-home"
+        separate.mkdir()
+        self.cfg.claude_home = str(separate)
+        launch(["--continue"], ANTHROPIC_API_KEY="real", CLAUDE_CODE_OAUTH_TOKEN="real")
+        command, env = calls[-1]
+        self.assertNotIn("--bare", command)
+        self.assertNotIn("--strict-mcp-config", command)
+        self.assertEqual(command[-3:], ["--model", self.STATE["alias"], "--continue"])
+        self.assertEqual((env["CLAUDE_CONFIG_DIR"], env["ANTHROPIC_AUTH_TOKEN"]), (str(separate), "local-session"))
+        self.assertNotIn("real", env.values())
+        (separate / ".credentials.json").write_text("{}", encoding="utf-8")
+        for bad in (separate, self.home / "absent", "relative", pathlib.Path.home() / ".claude"):
+            self.cfg.claude_home = str(bad)
+            with self.assertRaisesRegex(ValueError, "claudeConfigDir"):
+                launch()
+        self.cfg.claude_home = ""
         for name, value in (("CLAUDE_CODE_USE_BEDROCK", "1"), ("ANTHROPIC_BASE_URL", "https://example.com")):
             count = len(calls)
             with self.assertRaises(ValueError):
@@ -567,10 +663,12 @@ class OperatorTests(unittest.TestCase):
             self.assertIsNone(opened.call_args.args[2])  # No folder: VS Code reopens the last project.
         progress = llm_local.Progress()
         seen = [progress.message()]
-        for line in ("Verifying model checksums (reads every file)...", "Server starting on 127.0.0.1:8081. Next: wait", "Ready. Next: claude"):
+        for line in ("Verifying model checksums (reads every file)...", "Server starting on 127.0.0.1:8081. Next: wait", "Ready. Next: claude",
+                     "Running the full API check for these settings...", "API check passed."):
             print(line, file=progress)
             seen.append(progress.message())
-        self.assertEqual(seen, ["Starting...", "Checking the model files...", "Loading the model...", "Opening VS Code..."])
+        self.assertEqual(seen, ["Starting...", "Checking the model files...", "Loading the model...", "Opening VS Code...",
+                                "Testing the model with these settings...", "Opening VS Code..."])
         with patch.object(sys, "executable", str(self.home / "pythonw.exe")):
             self.assertEqual(llm_local.web_server(self.cfg)["command"], str(self.home / "python.exe"))
         for running, expected in ((True, "stopped"), (False, "not running")):
@@ -644,6 +742,7 @@ http.server.HTTPServer((get("--host"), int(get("--port"))), H).serve_forever()
                 code, out, err = self.run_cli("wait")
                 self.assertEqual((code, "Ready" in out), (0, True), out + err)
                 self.assertIn("RUNNING", self.run_cli("status")[1])
+                self.assertRegex(llm_local.read_state(self.cfg)["options_sha256"], "^[a-f0-9]{64}$")
             finally:
                 self.assertIn("stopped", self.run_cli("stop")[1])
         self.assertEqual(self.run_cli("status")[0], 1)

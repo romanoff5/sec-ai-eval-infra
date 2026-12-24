@@ -23,6 +23,9 @@ param(
     [ValidateRange(0,30)][int]$EvidenceMaxAgeDays = 7,
     [ValidateRange(1,600)][int]$TimeoutSeconds = 120,
     [string]$ReportPath,
+    # Separate Claude settings folder with plugins, MCP servers and permissions. Without it the client
+    # runs with --bare, which has no plugins, agents or skills.
+    [string]$ClaudeConfigDir,
     # Extra arguments passed to the interactive claude CLI (e.g. --continue).
     [string[]]$ClaudeArgs = @()
 )
@@ -44,6 +47,10 @@ if ($LocalState) {
 }
 $sha, $context, $alias, $image, $reasoning = $identity.Sha, $identity.Context, $identity.Alias, $identity.Image, $identity.Reasoning
 $baseUrl = "http://127.0.0.1:$LocalPort"
+$clientProfile, $clientArgs = 'bare', @('--bare')
+if ($ClaudeConfigDir) {
+    $clientProfile, $clientArgs = (Resolve-ClaudeConfigDir $ClaudeConfigDir), @()
+}
 $claudeVersion = ''
 if (-not $VerifyOnly) {
     # Never override host-managed routing or an explicitly configured cloud provider.
@@ -70,11 +77,11 @@ if (-not $VerifyOnly) {
     $claudeHash = (Get-FileHash -LiteralPath $claudeExe -Algorithm SHA256).Hash.ToLowerInvariant()
     if (-not $RoutingEvidence) {
         $evidence = Read-RoutingEvidence $RoutingEvidencePath
-        Assert-RoutingEvidence $evidence $claudeExe $claudeVersion $claudeHash $alias $image $reasoning $LocalPort $firewallRule $EvidenceMaxAgeDays
+        Assert-RoutingEvidence $evidence $claudeExe $claudeVersion $claudeHash $alias $image $reasoning $LocalPort $firewallRule $EvidenceMaxAgeDays $clientProfile
     }
 }
 # Evidence of a full synthetic API pass is bound to model hash+context (alias), runtime image
-# digest, server reasoning mode and the exact client version. Any change requires the full suite again.
+# digest, server options, reasoning mode and the exact client version. Any change requires the full suite again.
 $evidenceDir = Join-Path $PSScriptRoot 'private/compat-state'
 $evidenceFile = Join-Path $evidenceDir ($alias + '.json')
 function Test-CompatEvidence {
@@ -83,7 +90,8 @@ function Test-CompatEvidence {
         $e = Get-Content -LiteralPath $evidenceFile -Raw | ConvertFrom-Json
         $age = [datetime]::UtcNow - ([datetime]::Parse($e.completed_utc, $null, [Globalization.DateTimeStyles]::RoundtripKind)).ToUniversalTime()
         return ($e.schema_version -eq 1 -and $e.status -eq 'PASS' -and $e.coverage -eq 'api' -and
-            $e.alias -ceq $alias -and $e.image -ceq $image -and [string]$e.reasoning -ceq [string]$reasoning -and $e.claude_version -ceq $claudeVersion -and
+            $e.alias -ceq $alias -and $e.image -ceq $image -and [string]$e.reasoning -ceq [string]$reasoning -and
+            $identity.Options -and [string]$e.options_sha256 -ceq $identity.Options -and $e.claude_version -ceq $claudeVersion -and
             $age.TotalDays -ge 0 -and $age.TotalDays -le $EvidenceMaxAgeDays)
     } catch { return $false }
 }
@@ -92,7 +100,7 @@ function Write-CompatEvidence {
     $null = New-Item -ItemType Directory -Force -Path $evidenceDir
     [ordered]@{
         schema_version = 1; status = 'PASS'; coverage = 'api'; alias = $alias; image = $image; reasoning = $reasoning
-        claude_version = $claudeVersion; completed_utc = [datetime]::UtcNow.ToString('o')
+        options_sha256 = $identity.Options; claude_version = $claudeVersion; completed_utc = [datetime]::UtcNow.ToString('o')
     } | ConvertTo-Json | Set-Content -LiteralPath $evidenceFile -Encoding utf8
 }
 # All tests use synthetic prompts, fixed loopback, and never invoke model-generated tools.
@@ -138,6 +146,12 @@ if ($reasoning -eq 'off') {
     $settings.CLAUDE_CODE_EFFORT_LEVEL = 'unset'
     $settings.MAX_THINKING_TOKENS = '0'
 }
+if ($ClaudeConfigDir) {
+    # The settings folder has no sign-in; also drop credentials inherited from this shell.
+    $settings.CLAUDE_CONFIG_DIR = $clientProfile
+    $settings.ANTHROPIC_API_KEY = $null
+    $settings.CLAUDE_CODE_OAUTH_TOKEN = $null
+}
 # Pure verdict (unit-tested): only loopback connections to the tunnel port are allowed, at least one
 # must be observed, the reply must be exact and the self-hosted server must have processed tokens.
 function Get-RoutingVerdict($Observed, [int]$Port, [bool]$ReplyOk, [double]$TokenDelta, [bool]$TimedOut = $false) {
@@ -152,6 +166,11 @@ function Get-RoutingVerdict($Observed, [int]$Port, [bool]$ReplyOk, [double]$Toke
     if (-not $ReplyOk) { $reasons += 'synthetic reply mismatch' }
     if ($TokenDelta -le 0) { $reasons += 'self-hosted server processed no prompt tokens' }
     return [pscustomobject]@{ Status = $(if ($reasons.Count) { 'FAIL' } else { 'PASS' }); External = $external; Reasons = $reasons }
+}
+function Get-RoutingArguments([bool]$SeparateFolder, [string]$Alias, [string]$DebugLog) {
+    # MCP servers are separate programs, which this evidence never covers; they are not started.
+    $(if ($SeparateFolder) { '--strict-mcp-config' } else { '--bare' })
+    '--model', $Alias, '--print', '--tools', '', '--max-turns', '1', '--debug-file', $DebugLog, 'Return exactly the word READY.'
 }
 function Get-PromptTokensTotal {
     $m = Invoke-WebRequest -Uri "http://127.0.0.1:$LocalPort/metrics" -TimeoutSec 10 -NoProxy
@@ -185,7 +204,7 @@ function Invoke-RoutingEvidence {
         $psi = [Diagnostics.ProcessStartInfo]::new($claudeExe)
         # The debug log (private, per run) shows what the client waits on; blocked connects leave no TCP entry.
         $debugLog = Join-Path $work 'claude-debug.log'
-        foreach ($a in @('--bare', '--model', $alias, '--print', '--tools', '', '--max-turns', '1', '--debug-file', $debugLog, 'Return exactly the word READY.')) { $psi.ArgumentList.Add($a) }
+        foreach ($a in Get-RoutingArguments ([bool]$ClaudeConfigDir) $alias $debugLog) { $psi.ArgumentList.Add($a) }
         $psi.WorkingDirectory = $work
         $psi.UseShellExecute = $false
         $psi.RedirectStandardOutput = $true
@@ -224,7 +243,7 @@ function Invoke-RoutingEvidence {
         schema_version = 2; kind = 'claude-routing-evidence'; status = $verdict.Status; reasons = $verdict.Reasons
         completed_utc = [datetime]::UtcNow.ToString('o'); claude_version = $claudeVersion
         claude_exe_sha256 = $claudeHash; claude_exe_path = $claudeExe; firewall_rule = $firewallRule
-        alias = $alias; image = $image; reasoning = $reasoning; local_port = $LocalPort
+        alias = $alias; image = $image; reasoning = $reasoning; local_port = $LocalPort; client_profile = $clientProfile
         outbound_block_enforced = [bool]$EnforceOutboundBlock; samples = $samples
         observed_endpoints = @($observed); external_endpoints = $verdict.External; connection_attempts = @($attempts)
         timed_out = $timedOut; timeout_seconds = $TimeoutSeconds; prompt_tokens_delta = $delta; stderr_tail = $stderrTail
@@ -252,14 +271,14 @@ try {
         Push-Location $smokeDir
         $pushed = $true
         $null = Assert-ClaudeFirewall $claudeExe
-        $reply = & $claudeExe --bare --model $alias --print --tools "" --max-turns 1 'Return exactly the word READY.'
+        $reply = & $claudeExe @clientArgs --model $alias --print --tools "" --max-turns 1 'Return exactly the word READY.'
         if ($LASTEXITCODE -ne 0 -or ($reply -join [Environment]::NewLine).Trim() -cne 'READY') {
             throw 'Synthetic Claude CLI smoke test failed'
         }
         Write-Host 'Synthetic CLI smoke passed; confirm actual routing using approved network evidence.'
     } else {
         Write-Host "Starting Claude Code in $((Get-Location).Path) -> $baseUrl ($alias, context $context)."
-        # --bare (live finding 2026-12-01): no user/plugin hooks, OAuth/keychain reads, background
+        # --bare, the default (live finding 2026-12-01): no user/plugin hooks, OAuth/keychain reads, background
         # prefetches or CLAUDE.md auto-discovery. A user-level plugin SessionStart hook injected a
         # role=system message mid-conversation (HTTP 500 from the chat template) and user-level
         # context from unrelated projects reached the prompt. Pass assessment instructions explicitly,
@@ -267,7 +286,7 @@ try {
         $null = Assert-ClaudeFirewall $claudeExe
         if ($LocalState) { Assert-LocalServer $identity }
         if ((Get-FileHash -LiteralPath $claudeExe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $claudeHash) { throw 'Claude executable changed before launch.' }
-        & $claudeExe --bare --model $alias @ClaudeArgs
+        & $claudeExe @clientArgs --model $alias @ClaudeArgs
         if ($LASTEXITCODE -ne 0) { throw 'Claude Code exited unsuccessfully; no alternate provider attempted by wrapper.' }
     }
 } finally {

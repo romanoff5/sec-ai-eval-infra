@@ -126,13 +126,16 @@ function Assert-ClaudeFirewall([string]$Exe) {
     return $name
 }
 
-function Assert-RoutingEvidence($Evidence, [string]$Exe, [string]$Version, [string]$Hash, [string]$Alias, [string]$Image, [string]$Reasoning, [int]$Port, [string]$RuleName, [int]$MaxAgeDays = 7) {
+function Assert-RoutingEvidence($Evidence, [string]$Exe, [string]$Version, [string]$Hash, [string]$Alias, [string]$Image, [string]$Reasoning, [int]$Port, [string]$RuleName, [int]$MaxAgeDays = 7, [string]$ClientProfile = 'bare') {
+    # Reports without the field predate claudeConfigDir and were all taken with --bare.
+    $recorded = if ($Evidence.PSObject.Properties.Name -contains 'client_profile') { [string]$Evidence.client_profile } else { 'bare' }
     if ($Evidence.schema_version -ne 2 -or $Evidence.kind -cne 'claude-routing-evidence' -or
         $Evidence.status -cne 'PASS' -or $Evidence.outbound_block_enforced -isnot [bool] -or
         -not $Evidence.outbound_block_enforced -or $Evidence.firewall_rule -cne $RuleName -or
         $Evidence.claude_exe_path -ine $Exe -or $Evidence.claude_version -cne $Version -or
         $Hash -cnotmatch '^[a-f0-9]{64}$' -or $Evidence.claude_exe_sha256 -cne $Hash -or
         $Evidence.alias -cne $Alias -or -not $Image -or $Evidence.image -cne $Image -or
+        $recorded -ine $ClientProfile -or
         -not $Reasoning -or $Evidence.reasoning -cne $Reasoning -or $Evidence.local_port -ne $Port -or
         $Evidence.timed_out -isnot [bool] -or $Evidence.timed_out -or $Evidence.samples -lt 1 -or
         $Evidence.prompt_tokens_delta -le 0 -or $Evidence.tools -cne 'none (--tools "")' -or
@@ -150,6 +153,17 @@ function Assert-RoutingEvidence($Evidence, [string]$Exe, [string]$Version, [stri
         else { [datetimeoffset]::Parse([string]$Evidence.completed_utc, [Globalization.CultureInfo]::InvariantCulture) }
     $age = [datetimeoffset]::UtcNow - $when
     if ($age.TotalSeconds -lt 0 -or $age.TotalDays -gt $MaxAgeDays) { throw 'Routing evidence is stale or future-dated; repeat the enforced check.' }
+}
+# A Claude settings folder for self-hosted models, never the one with the user's Claude sign-in.
+function Resolve-ClaudeConfigDir([string]$Path) {
+    if (-not [IO.Path]::IsPathFullyQualified($Path) -or -not (Test-Path -LiteralPath $Path -PathType Container)) {
+        throw 'claudeConfigDir must be an existing absolute folder.'
+    }
+    $full = (Resolve-Path -LiteralPath $Path).ProviderPath.TrimEnd('\', '/')
+    if ($full -ieq (Join-Path $HOME '.claude') -or (Test-Path -LiteralPath (Join-Path $full '.credentials.json'))) {
+        throw 'claudeConfigDir must not be the normal Claude folder: its sign-in, hooks and notes do not belong in a self-hosted session.'
+    }
+    return $full
 }
 function Read-RoutingEvidence([string]$Path) {
     if (-not $Path -or -not [IO.Path]::IsPathFullyQualified($Path) -or [IO.Path]::GetExtension($Path) -ine '.json' -or

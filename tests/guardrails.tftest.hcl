@@ -123,6 +123,10 @@ run "api_alias_binds_hash_and_context" {
     condition     = output.model_api_alias == "local-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-c16384"
     error_message = "API alias must bind the full artifact SHA256 and context."
   }
+  assert {
+    condition     = can(regex("^[a-f0-9]{64}$", output.server_options_sha256))
+    error_message = "The cached API evidence needs a fingerprint of the server options."
+  }
 }
 
 run "placeholder_account_rejected" {
