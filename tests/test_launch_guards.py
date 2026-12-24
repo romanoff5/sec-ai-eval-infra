@@ -179,7 +179,7 @@ function New-ReviewedPlan { throw 'PLANNED' }
         script = function("llm.ps1", "Show-GuestReason") + r"""
 function aws { $global:LASTEXITCODE = 0
   if ($args[1] -eq 'describe-instances') { '{"Reservations":[{"Instances":[{"InstanceId":"i-old","LaunchTime":"2026-01-01T00:00:00Z","State":{"Name":"terminated"}}]},{"Instances":[{"InstanceId":"i-new","LaunchTime":"2026-01-02T00:00:00Z","State":{"Name":"terminated"}}]}]}' }
-  elseif ($args -contains 'i-new') { '{"Output":"boot noise\r\nLLM-REASON Insufficient free model disk space\r\n[ 12.3] LLM-REASON second\u001b[0m\r\n"}' }
+  elseif ($args -contains 'i-new' -and $env:PYTHONUTF8 -eq '1') { '{"Output":"boot noise\r\nLLM-REASON Insufficient free model disk space\r\n[ 12.3] LLM-REASON second\u001b[0m\r\n"}' }
   else { throw 'WRONG_INSTANCE' } }
 Show-GuestReason @('--output','json')
 """

@@ -22,6 +22,9 @@ The bootstrap verifies the EBS serial and actual mount major/minor, refuses othe
 ## Stop and detach behavior
 The attachment resource uses skip_destroy, so compute=false removes it from state and terminates the instance; the guest unmounts /models during its own shutdown and EC2 then detaches the volume. Status can show the volume as in-use for a short time after termination; rerun status until STORAGE_ONLY.
 
+## Automatic upgrades are off on the guest
+On 2026-12-24 Ubuntu's `apt-daily-upgrade` ran during a paid session, and needrestart restarted the model server. The service counted as failed, so the guest powered off after 15 minutes. `prepare.sh` now masks the apt timers before it installs anything, waits for an upgrade that is already running, and keeps needrestart from restarting services. The trade-off is that security updates released after the AMI are not installed. The guest accepts no inbound connections and lives for at most `max_runtime_hours`; use a current reviewed AMI.
+
 ## Replacing the model disk
 EBS is billed for its size, not its contents, and a volume cannot shrink. To move to a smaller disk or stop paying between long breaks, with separate approval because deletion is permanent:
 

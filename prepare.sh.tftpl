@@ -17,6 +17,36 @@ cat > /opt/local-llm/report.sh <<'REPORT'
 exit 0
 REPORT
 chmod 0755 /opt/local-llm/report.sh
+cat > /opt/local-llm/ready.sh <<'READY'
+#!/bin/bash
+set -euo pipefail
+# Use monotonic SECONDS; HTTP 200 alone does not establish readiness.
+deadline=$(( SECONDS + 840 ))
+while (( SECONDS < deadline )); do
+  if curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:8080/health |
+      python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("status") == "ok" else 1)' 2>/dev/null; then
+    touch /run/local-llm-ready
+    logger -t local-llm 'Inference ready'
+    exit 0
+  fi
+  sleep 5
+done
+echo 'Inference readiness timeout'
+exit 1
+READY
+chmod 0755 /opt/local-llm/ready.sh
+# Ubuntu's daily upgrade restarts services through needrestart. It restarted the model server, which
+# ended a paid session (live, 2026-12-24). Every launch is a new guest that lives for hours at most.
+mkdir -p /etc/needrestart/conf.d
+echo "\$nrconf{restart} = 'l';" > /etc/needrestart/conf.d/local-llm.conf
+systemctl mask --now apt-daily.timer apt-daily-upgrade.timer
+# An upgrade that is already running must finish: stopping it could leave packages half installed.
+for attempt in $(seq 1 120); do
+  states=$(systemctl show -p ActiveState --value apt-daily.service apt-daily-upgrade.service)
+  [[ "$states" == *activating* ]] || break
+  sleep 5
+done
+systemctl mask apt-daily.service apt-daily-upgrade.service
 volume='${volume_id}'
 serial="$${volume//-/}"
 for attempt in $(seq 1 180); do

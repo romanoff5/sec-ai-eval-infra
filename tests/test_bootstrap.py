@@ -146,11 +146,10 @@ class BootstrapTests(unittest.TestCase):
         self.assertIsNotNone(bash, "Git Bash/bash is required for offline validation (set SEC_AI_BASH)")
         rendered = render()
         scripts = [rendered, render("prepare.sh.tftpl")]
-        for marker in ("READY", "WATCHDOG", "SPOT"):
+        for marker in ("READY", "REPORT", "WATCHDOG", "SPOT"):
             scripts.append(re.search(
-                rf"<<'{marker}'\n(.*?)\n{marker}\n", rendered, re.S
+                rf"<<'{marker}'\n(.*?)\n{marker}\n", rendered + scripts[1], re.S
             ).group(1))
-        scripts.append(re.search(r"<<'REPORT'\n(.*?)\nREPORT\n", scripts[1], re.S).group(1))
         for script in scripts:
             # Bytes, not text: Windows text-mode pipes would translate LF to CRLF.
             subprocess.run([bash, "-n"], input=script.encode("utf-8"), check=True)

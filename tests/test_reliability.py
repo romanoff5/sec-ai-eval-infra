@@ -10,7 +10,7 @@ from test_bootstrap import bash_path, render
 
 
 def extract(marker):
-    script = re.search(rf"<<'{marker}'\n(.*?)\n{marker}\n", render(), re.S).group(1)
+    script = re.search(rf"<<'{marker}'\n(.*?)\n{marker}\n", render() + render("prepare.sh.tftpl"), re.S).group(1)
     return (script.replace("/run/local-llm-spot-notice", "./spot-notice")
             .replace("/run/local-llm-ready", "./ready")
             .replace("/var/lib/local-llm", "./state"))
@@ -189,6 +189,27 @@ esac
         # Later output could describe client requests; the console is readable in the AWS account.
         (self.root / "ready").touch()
         self.assertEqual(self.report(), ["LLM-REASON Idle timeout reached (30 min)"])
+
+    def test_automatic_upgrades_cannot_restart_the_model_server(self):
+        script = render("prepare.sh.tftpl")
+        step = script[script.index("mkdir -p /etc/needrestart"):script.index("volume='")]
+        self.assertLess(script.index("mask --now apt-daily.timer"), script.index("apt-get update"))
+        # The first two polls find an upgrade in progress: it is waited for, never stopped.
+        self.stub("systemctl", '''#!/bin/bash
+echo "$*" >> actions
+if [[ "$1" == show ]]; then n=$(cat polls 2>/dev/null || echo 0); echo $((n + 1)) > polls; (( n < 2 )) && echo activating || echo inactive; fi
+exit 0
+''')
+        self.stub("sleep", "#!/bin/bash\nexit 0\n")
+        (self.root / "step.sh").write_bytes(("set -euo pipefail\n" + step.replace("/etc/needrestart", "./nr")).encode("utf-8"))
+        done = subprocess.run([self.bash, "-c", 'export PATH="./fake-bin:$PATH"; exec bash ./step.sh'],
+                              cwd=self.root, env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual((self.root / "nr/conf.d/local-llm.conf").read_text(), "$nrconf{restart} = 'l';\n")
+        actions = self.actions()
+        self.assertEqual(actions[0], "mask --now apt-daily.timer apt-daily-upgrade.timer")
+        self.assertEqual(sum(a.startswith("show") for a in actions), 3)
+        self.assertEqual(actions[-1], "mask apt-daily.service apt-daily-upgrade.service")
 
     def test_reason_is_reported_before_every_poweroff(self):
         unit = re.search(r"local-llm-terminate.service <<'UNIT'\n(.*?)\nUNIT\n", render(), re.S).group(1)

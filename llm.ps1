@@ -397,7 +397,13 @@ function Show-GuestReason([string[]]$AwsArgs) {
     if ($LASTEXITCODE -ne 0) { Write-Warning 'Cannot list project instances; guest reason unavailable.'; return }
     $latest = $found.Reservations.Instances | Where-Object { $_ } | Sort-Object LaunchTime -Descending | Select-Object -First 1
     if (-not $latest) { Write-Host 'Guest reason: no recent project instance found.'; return }
-    $console = aws ec2 get-console-output --instance-id $latest.InstanceId @AwsArgs | ConvertFrom-Json
+    # Boot output is not valid text in every Windows code page; without this the AWS CLI stops
+    # halfway (live, 2026-12-24).
+    $previous = $env:PYTHONUTF8
+    try {
+        $env:PYTHONUTF8 = '1'
+        $console = aws ec2 get-console-output --latest --instance-id $latest.InstanceId @AwsArgs | ConvertFrom-Json
+    } finally { $env:PYTHONUTF8 = $previous }
     if ($LASTEXITCODE -ne 0) { Write-Warning 'Console output unavailable (needs ec2:GetConsoleOutput).'; return }
     $lines = @([regex]::Matches([string]$console.Output, 'LLM-REASON ([\x20-\x7e]{1,200})') | ForEach-Object { $_.Groups[1].Value })
     Write-Host "Guest reason for $($latest.InstanceId) ($($latest.State.Name)):"
