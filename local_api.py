@@ -23,11 +23,13 @@ class LocalAPI:
         require(type(port) is int and 1024 <= port <= 65535, "invalid local port")
         self.timeout = timeout
         self.port = port
+        self.first_token_seconds = None  # Measured on the last streamed reply.
 
     def request(self, path, body=None, stream=False, allowed=(200,)):
         require(path in ("/health", "/v1/models", "/props", "/v1/messages", "/v1/messages/count_tokens"), "unsupported endpoint")
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=self.timeout)
         start = time.monotonic()
+        self.first_token_seconds = None
         try:
             headers = {"Accept": "text/event-stream" if stream else "application/json",
                        "anthropic-version": "2023-06-01", "Content-Type": "application/json"}
@@ -76,6 +78,8 @@ class LocalAPI:
                     require(isinstance(obj, dict), "invalid SSE data")
                     require(event_name == obj.get("type"), "SSE event type mismatch")
                     events.append(obj)
+                    if self.first_token_seconds is None and event_name == "content_block_delta":
+                        self.first_token_seconds = time.monotonic() - start
                     require(len(events) <= 8192, "too many SSE events")
                     if event_name == "message_stop":
                         return events

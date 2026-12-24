@@ -4,3 +4,5 @@
 *.sh text eol=lf
 *.tf text eol=lf
 *.hcl text eol=lf
+# Compared byte by byte in tests.
+tests/fixtures/* -text

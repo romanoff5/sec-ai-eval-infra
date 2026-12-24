@@ -25,7 +25,7 @@ import local_process
 import model_store
 from compatibility_check import run as check_api
 from local_api import ContractError, LocalAPI
-from model_manager import read_json, require
+from model_manager import read_json, require, runtime_args
 
 ROOT = Path(__file__).resolve().parent
 RUNTIME = read_json(ROOT / "models" / "local-runtime.json")
@@ -42,7 +42,9 @@ HELP = """commands:
   vscode           start the model if needed, then open VS Code on the current folder (or
                    --folder) with the Claude Code extension on it, in a separate profile
   verify           full synthetic API suite, without Claude Code
-  status, logs, stop, models
+  status, logs, stop
+  models           profiles, then the model files on disk; marks files that no profile uses
+  clear-prompts    delete the saved conversations in homeDir/prompt-cache (asks first)
   routing-check    routing evidence for claude --isolated (Windows only)
 
 After fetch, the model works offline. No command uses AWS or Terraform."""
@@ -79,7 +81,9 @@ def load_profile(cfg, name):
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", name), "Pass --model or set defaultModel to a valid profile name")
     path = cfg.profiles / f"{name}.tfvars.json"
     require(path.is_file(), f"Model profile not found: {path}")
-    return read_json(path)
+    profile = read_json(path)
+    runtime_args(profile.get("runtime_options"))  # Refuse a wrong option before the slow checksum step.
+    return profile
 
 
 def alias_of(profile):
@@ -87,8 +91,8 @@ def alias_of(profile):
 
 
 def reasoning_of(profile):
-    """Off unless the profile sets it: with thinking on, build b13645 sends stream blocks in an order
-    that breaks the Anthropic protocol (live, 2026-12-23), which Claude Code needs."""
+    """Off unless the profile sets it: with thinking on, build b13681 sends stream blocks in an order
+    that breaks the Anthropic protocol (live, 2026-12-25), which Claude Code needs."""
     return profile.get("reasoning") or "off"
 
 
@@ -100,13 +104,22 @@ def claude_limits(context):
     return {"output": output, "required": 100000 + output, "compact": max(100000, context * 3 // 4)}
 
 
-def gpu_free_mib():
+def gpu_mib(field):
     if not shutil.which("nvidia-smi"):
         return []
-    out = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+    out = subprocess.run(["nvidia-smi", f"--query-gpu=memory.{field}", "--format=csv,noheader,nounits"],
                          capture_output=True, text=True, timeout=30,
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
     return [int(line) for line in out.split() if line.isdigit()]
+
+
+def gpu_free_mib():
+    return gpu_mib("free")
+
+
+def gpu_used_mib():
+    """Of all programs together: Windows does not report the share of one program."""
+    return next(iter(gpu_mib("used")), None)
 
 
 def absent_files(cfg, profile):
@@ -151,7 +164,7 @@ def check(cfg, profile, small_context):
 
 def server_command(server, model, profile, port, template=None, extra=()):
     return [str(server), "-m", str(model), "--alias", alias_of(profile), "--host", "127.0.0.1", "--port", str(port),
-            *SERVER_FLAGS, "--ctx-size", str(profile["context_size"]), "--n-gpu-layers", str(profile["gpu_layers"]),
+            *SERVER_FLAGS, *runtime_args(profile.get("runtime_options")), "--ctx-size", str(profile["context_size"]), "--n-gpu-layers", str(profile["gpu_layers"]),
             "--reasoning", reasoning_of(profile), "--offline",
             *(["--chat-template-file", str(template)] if template else []), *extra]
 
@@ -243,6 +256,7 @@ def start(cfg, profile, small_context):
         "schema_version": 1, "mode": "workstation", "process_id": pid, "started_utc": found[1],
         "sha256": profile["model_sha256"], "context": profile["context_size"], "alias": alias_of(profile),
         "build": f"llama.cpp-{RUNTIME['build']}", "reasoning": reasoning_of(profile), "port": cfg.port,
+        "gpu_layers": str(profile["gpu_layers"]),
         "options_sha256": options}, indent=2), encoding="utf-8")
     print(f"Server starting on 127.0.0.1:{cfg.port}. Next: wait", flush=True)
 
@@ -254,6 +268,55 @@ def stop(cfg):
     s = running_server(cfg)
     require(local_process.stop(s["process_id"], s["started_utc"]), "The server did not stop; see logs")
     print("Local server stopped. Model files kept.")
+
+
+def model_files(cfg):
+    """[(name, bytes, used)] for everything in the model folder. Used means that a profile names it."""
+    known = {read_json(p).get("model_sha256") for p in cfg.profiles.glob("*.tfvars.json")}
+    rows = []
+    for path in sorted(cfg.cache.iterdir()) if cfg.cache.is_dir() else []:
+        if path.is_file():
+            complete = re.fullmatch(r"([a-f0-9]{64})(-\d{5}-of-\d{5})?[.]gguf", path.name)
+            rows.append((path.name, path.stat().st_size, bool(complete) and complete[1] in known))
+    return rows
+
+
+def prompt_files(cfg):
+    """Only what llama-server writes: *.cache files and its lock, directly in the prompt cache folder."""
+    folder = cfg.prompt_cache
+    if not folder.is_dir():
+        return []
+    require(folder.resolve() == cfg.home.resolve() / folder.name, f"The prompt cache folder is a link; review it yourself: {folder}")
+    return [p for p in sorted(folder.iterdir()) if p.is_file() and not p.is_symlink() and (p.suffix == ".cache" or p.name == ".lock")]
+
+
+def models(cfg):
+    for path in sorted(cfg.profiles.glob("*.tfvars.json")):
+        p = read_json(path)
+        print(f"  {path.name.removesuffix('.tfvars.json'):34} ctx {p['context_size']:<7} {p['model_size_bytes'] / 1024 ** 3:.1f} GiB")
+    rows = model_files(cfg)
+    print(f"Files in {cfg.cache}: {sum(size for _, size, _ in rows) / 1024 ** 3:.1f} GiB")
+    for name, size, used in rows:
+        print(f"  {name:88} {size / 1024 ** 3:5.1f} GiB{'' if used else '  NOT USED by any profile'}")
+    saved = sum(p.stat().st_size for p in prompt_files(cfg))
+    print(f"Saved conversations: {saved / 1024 ** 3:.1f} GiB (clear-prompts deletes them)")
+
+
+def clear_prompts(cfg):
+    """Delete saved conversations and nothing else. The running server still uses the files."""
+    if cfg.state.is_file():
+        s = read_json(cfg.state)
+        require(local_process.process(s["process_id"]) != ("llama-server", s["started_utc"]), "The local model server is running; use stop first")
+    found = prompt_files(cfg)
+    conversations = [p for p in found if p.suffix == ".cache"]
+    if not conversations:
+        print("There are no saved conversations.")
+        return
+    print(f"{len(conversations)} file(s), {sum(p.stat().st_size for p in conversations) / 1024 ** 3:.1f} GiB in {cfg.prompt_cache}. This cannot be undone.")
+    require(input("Type DELETE to delete them: ") == "DELETE", "Not confirmed; nothing deleted")
+    for path in found:
+        path.unlink()
+    print("Saved conversations deleted. Models and settings kept.")
 
 
 def api_check(s, identity_only, timeout=600):
@@ -633,9 +696,9 @@ def dispatch(args, extra):
         with cfg.output.open(encoding="utf-8", errors="replace") as f:
             print("".join(deque(f, 60)), end="")
     elif command == "models":
-        for path in sorted(cfg.profiles.glob("*.tfvars.json")):
-            p = read_json(path)
-            print(f"  {path.name.removesuffix('.tfvars.json'):34} ctx {p['context_size']:<7} {p['model_size_bytes'] / 1024 ** 3:.1f} GiB")
+        models(cfg)
+    elif command == "clear-prompts":
+        clear_prompts(cfg)
     elif command == "vscode":
         if args.desktop:
             return desktop(lambda: open_vscode(cfg, args.model, None), cfg.home)
@@ -653,7 +716,7 @@ def main(argv=None):
     at = argv.index("--") if "--" in argv else len(argv)
     parser = argparse.ArgumentParser(description=__doc__, epilog=HELP, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
     parser.add_argument("command", metavar="command", choices=("check", "fetch", "start", "wait", "claude", "vscode", "verify",
-                                                               "status", "logs", "stop", "models", "routing-check"))
+                                                               "status", "logs", "stop", "models", "clear-prompts", "routing-check"))
     parser.add_argument("--model", help="Profile name (default: defaultModel in the config)")
     parser.add_argument("--config", type=Path, default=Path.home() / ".sec-ai-eval" / "local.config.json", help="Private configuration, never in Git")
     parser.add_argument("--folder", type=Path, default=Path("."), help="vscode: the folder to open")

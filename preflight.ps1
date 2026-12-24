@@ -5,6 +5,8 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[0-9]{12}$')][string]$ExpectedAccountId,
     [Parameter(Mandatory)][ValidatePattern('^subnet-[a-f0-9]{8,17}$')][string]$SubnetId,
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9_+=,.@-]{1,128}$')][string]$InstanceProfile,
+    # Role that EventBridge Scheduler uses to terminate the instance (docs/operations.md).
+    [ValidatePattern('^([A-Za-z0-9_+=,.@-]{1,64})?$')][string]$TerminationRole = '',
     [Parameter(Mandatory)][ValidatePattern('^ami-[a-f0-9]{8,17}$')][string]$AmiId,
     [Parameter(Mandatory)][ValidatePattern('^https://huggingface\.co/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/resolve/[a-fA-F0-9]{40}/([A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+[.]gguf$')][string]$ModelUrl,
     # Split GGUF only: every part in order, as objects with sha256 and size_bytes (from model.tfvars.json).
@@ -111,6 +113,20 @@ function Get-ProfileVerdict($Attached, $Inline) {
     }
     return [pscustomobject]@{ Status = 'FAIL'; Detail = 'Dedicated SSM-only instance profile required; generic acknowledgement cannot override' }
 }
+# The role may do one thing: terminate instances of this project, for the scheduler of this account.
+function Get-TerminationRoleVerdict($Trust, $Attached, $Policies, [string]$Account) {
+    $t = @($Trust.Statement | Where-Object { $_ })
+    $p = @($Policies | ForEach-Object { $_.Statement } | Where-Object { $_ })
+    $trusted = $t.Count -eq 1 -and $t[0].Effect -eq 'Allow' -and @($t[0].Principal.PSObject.Properties).Count -eq 1 -and
+        (@($t[0].Principal.Service) -join ',') -eq 'scheduler.amazonaws.com' -and
+        (@($t[0].Condition.StringEquals.'aws:SourceAccount') -join ',') -eq $Account
+    $limited = @($Attached | Where-Object { $_ }).Count -eq 0 -and $p.Count -eq 1 -and $p[0].Effect -eq 'Allow' -and
+        (@($p[0].Action) -join ',') -eq 'ec2:TerminateInstances' -and
+        (@($p[0].Condition.StringEquals.'aws:ResourceTag/Project') -join ',') -eq 'sec-ai-eval-infra'
+    if ($trusted -and $limited) { return [pscustomobject]@{ Status = 'PASS'; Detail = 'Scheduler may terminate only instances with the project tag' } }
+    if (-not $trusted) { return [pscustomobject]@{ Status = 'FAIL'; Detail = 'termination_role must trust only scheduler.amazonaws.com for this account (docs/iam/termination-trust.json)' } }
+    return [pscustomobject]@{ Status = 'FAIL'; Detail = 'termination_role must hold exactly the policy in docs/iam/termination-policy.json' }
+}
 function Get-VolumeVerdict($Volume, [string]$Az) {
     if (-not $Volume -or $Volume.AvailabilityZone -ne $Az -or $Volume.State -ne 'available' -or -not $Volume.Encrypted) {
         return [pscustomobject]@{ Status = 'FAIL'; Detail = 'Retained model EBS must be encrypted, available and in the selected AZ; no automatic migration' }
@@ -216,7 +232,7 @@ if (($checks | Where-Object name -eq 'account').status -eq 'PASS') {
     }
     Test-Check ami {
         $ami = (Invoke-AwsJson @('ec2','describe-images','--image-ids',$AmiId)).Images[0]
-        if ($ami.State -eq 'available' -and $ami.Architecture -eq 'x86_64' -and $ami.RootDeviceType -eq 'ebs') { Add-Check ami PASS 'AMI available; verify publisher and NVIDIA driver separately' }
+        if ($ami.State -eq 'available' -and $ami.Architecture -eq 'x86_64' -and $ami.RootDeviceType -eq 'ebs') { Add-Check ami PASS "AMI available: $($ami.Name) (owner $($ami.ImageOwnerAlias ?? $ami.OwnerId)); it must include the NVIDIA driver, Docker and the container toolkit" }
         else { Add-Check ami FAIL 'AMI missing or incompatible' }
     }
     Test-Check profile {
@@ -230,6 +246,15 @@ if (($checks | Where-Object name -eq 'account').status -eq 'PASS') {
         $inline = (Invoke-AwsJson @('iam','list-role-policies','--role-name',$role)).PolicyNames
         $result = Get-ProfileVerdict $attached $inline
         Add-Check profile_least_privilege $result.Status $result.Detail
+    }
+    Test-Check termination_role {
+        if (-not $TerminationRole) { Add-Check termination_role FAIL 'termination_role is not set in the infrastructure tfvars; an administrator creates the role once (docs/operations.md)'; return }
+        $role = (Invoke-AwsJson @('iam','get-role','--role-name',$TerminationRole)).Role
+        $attached = (Invoke-AwsJson @('iam','list-attached-role-policies','--role-name',$TerminationRole)).AttachedPolicies
+        $policies = @((Invoke-AwsJson @('iam','list-role-policies','--role-name',$TerminationRole)).PolicyNames | Where-Object { $_ } |
+            ForEach-Object { (Invoke-AwsJson @('iam','get-role-policy','--role-name',$TerminationRole,'--policy-name',$_)).PolicyDocument })
+        $result = Get-TerminationRoleVerdict $role.AssumeRolePolicyDocument $attached $policies $ExpectedAccountId
+        Add-Check termination_role $result.Status $result.Detail
     }
     Test-Check launch_dry_run {
         # RunInstances --dry-run evaluates IAM, iam:PassRole and organization SCPs (including
@@ -257,7 +282,7 @@ if (($checks | Where-Object name -eq 'account').status -eq 'PASS') {
         $result = Get-DryRunVerdict $raw
         Add-Check launch_dry_run $result.Status $result.Detail
     }
-    Add-Check iam_permissions UNKNOWN 'Verify EC2 trust, SSM-only permissions, SSM session and operator termination rights with AWS administrator'
+    Add-Check iam_permissions UNKNOWN 'Verify EC2 trust, SSM-only permissions, SSM session, and operator rights to terminate, create a schedule with the termination role and create an alarm'
     Add-Check capacity UNKNOWN "$PurchaseOption capacity and billing credits cannot be guaranteed by preflight"
 }
 # Do not mistake a syntactically valid digest for a verified manifest.
@@ -292,7 +317,7 @@ if ($ReportPath) {
     $checks | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $ReportPath -Encoding utf8
 }
 if ($checks.status -contains 'FAIL') { exit 1 }
-$mandatory = @('account','instance','memory','offering','quota','subnet','ami','profile','profile_least_privilege','launch_dry_run')
+$mandatory = @('account','instance','memory','offering','quota','subnet','ami','profile','profile_least_privilege','termination_role','launch_dry_run')
 $mandatory += $(if ($PurchaseOption -eq 'spot') { 'spot_price' } else { 'on_demand_price' })
 if ($RetainedVolumeId) { $mandatory += 'retained_volume' }
 foreach ($name in $mandatory) {

@@ -1,4 +1,4 @@
-"""Validate v1 benchmark journals and rebuild metrics from normalized trials."""
+"""Validate benchmark journals (schema 1 and 2) and rebuild metrics from normalized trials."""
 import datetime
 import hashlib
 import json
@@ -6,7 +6,7 @@ import math
 import re
 import uuid
 
-from evaluation.scoring import load_dataset, score, strict_json, summarize
+from evaluation.scoring import dataset, score, strict_json, summarize
 
 MAX_FILE = 8 * 1024 * 1024
 MAX_LINE = 512 * 1024
@@ -16,6 +16,7 @@ ERRORS = {
     "request_error": {"context_budget", "time_budget_before_generation", "api_contract_or_transport"},
     "invalid_output": {"incomplete_or_tool_response", "answer_contract"},
 }
+MEMORY = {"gpu_all_programs", "server_resident"}
 REASONS = {"time_budget", "interrupted", "identity_or_runtime_error"} | ERRORS["request_error"]
 
 
@@ -40,21 +41,24 @@ def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def validate_header(h, data, digest):
+def validate_header(h, data):
     require(h.get("type") == "header" and type(h.get("schema_version")) is int
-            and h["schema_version"] == 1, "unsupported journal header")
+            and h["schema_version"] in (1, 2), "unsupported journal header")
+    # Schema 2 adds where the model ran and whether replies were streamed. Schema 1 was AWS only.
+    mode = h.get("mode") if h["schema_version"] == 2 else "aws"
+    require(mode in ("aws", "workstation"), "invalid mode")
+    require(h["schema_version"] == 1 or type(h.get("stream")) is bool, "invalid stream setting")
     require(str(uuid.UUID(h["run_id"])) == h["run_id"], "invalid run ID")
     dt = datetime.datetime.fromisoformat(h["started_utc"])
     require(dt.utcoffset() == datetime.timedelta(0), "timestamp must be UTC")
-    require(h.get("dataset_id") == data["dataset_id"] and h.get("dataset_sha256") == digest,
-            "dataset not supported by this importer")
+    require(h.get("dataset_id") == data["dataset_id"], "dataset not supported by this importer")
     hashes = h.get("code_sha256")
     require(isinstance(hashes, dict) and set(hashes) == CODE_FILES and all(map(hash_ok, hashes.values())),
             "invalid declared code fingerprints")
     require(hash_ok(h.get("artifact_sha256")), "invalid model hash")
     for field, regex in (
-        ("runtime_image_declared", r"ghcr[.]io/ggml-org/llama[.]cpp@sha256:[a-f0-9]{64}"),
-        ("instance_type_declared", r"[a-z0-9]{1,30}[.][a-z0-9]{1,30}"),
+        ("runtime_image_declared", r"ghcr[.]io/ggml-org/llama[.]cpp@sha256:[a-f0-9]{64}" if mode == "aws" else r"llama[.]cpp-b[0-9]{1,8}"),
+        ("instance_type_declared", r"[a-z0-9]{1,30}[.][a-z0-9]{1,30}" if mode == "aws" else r"workstation"),
         ("gpu_layers_declared", r"auto|all|[0-9]{1,6}"),
         ("python_version", r"[0-9]+[.][0-9]+[.][0-9]+[A-Za-z0-9.+-]{0,20}"),
     ):
@@ -87,14 +91,14 @@ def validate_header(h, data, digest):
     keys = ("type schema_version run_id started_utc dataset_id dataset_sha256 code_sha256 python_version "
             "artifact_sha256 context runtime_image_declared instance_type_declared gpu_layers_declared "
             "seed temperature repeats max_tokens timeout_seconds soft_time_budget_seconds hourly_usd_declared "
-            "planned selection").split()
+            "planned selection").split() + (["mode", "stream"] if h["schema_version"] == 2 else [])
     return {k: h[k] for k in keys}, cases
 
 
 def validate_trial(r, selected, case):
     require(r.get("type") == "trial" and r.get("case_id") == selected["case_id"]
             and type(r.get("iteration")) is int and r["iteration"] == selected["iteration"], "unexpected trial order")
-    require(r.get("category") == case["category"] and r.get("expected_verdict") == case["expected"]["verdict"],
+    require(r.get("category") == case["category"] and r.get("expected_verdict") == case["expected"].get("verdict"),
             "trial metadata disagrees with dataset")
     status = r.get("status")
     require(status in ("scored", "invalid_output", "request_error"), "invalid trial status")
@@ -120,6 +124,9 @@ def validate_trial(r, selected, case):
         require(number(duration) and duration <= r["elapsed_seconds"] + 0.000002, "invalid request duration")
         require(throughput is None or number(throughput), "invalid throughput")
         clean.update(usage=u, generation_request_seconds=duration)
+        if "time_to_first_token_seconds" in r:
+            require(number(r["time_to_first_token_seconds"]) and r["time_to_first_token_seconds"] <= duration, "invalid time to first token")
+            clean["time_to_first_token_seconds"] = r["time_to_first_token_seconds"]
     else:
         require(status == "request_error", "missing generation usage")
     if status != "request_error":
@@ -139,7 +146,7 @@ def latency_summary(values):
     }
 
 
-def metrics_for(header, cases, rows, elapsed):
+def metrics_for(header, cases, rows, elapsed, memory=None):
     metrics = summarize(rows, header["planned"])
     by_category = {}
     for category in sorted({cases[s["case_id"]]["category"] for s in header["selection"]}):
@@ -148,11 +155,14 @@ def metrics_for(header, cases, rows, elapsed):
     usage = {k: sum(r.get("usage", {}).get(k, 0) for r in rows) for k in ("input_tokens", "output_tokens")}
     rate = header["hourly_usd_declared"]
     cost = elapsed * rate / 3600 if elapsed is not None and rate is not None else None
-    return dict(metrics=metrics, by_category=by_category, observed_usage=usage,
+    first = [r["time_to_first_token_seconds"] for r in rows if "time_to_first_token_seconds" in r]
+    return dict(**({"measured_peak_memory_mib": memory} if memory else {}),
+                metrics=metrics, by_category=by_category, observed_usage=usage,
                 latency={
                     "attempted_trials": latency_summary([r["elapsed_seconds"] for r in rows]),
                     "generation_requests_with_usage": latency_summary(
                         [r["generation_request_seconds"] for r in rows if "usage" in r]),
+                    **({"time_to_first_token": latency_summary(first)} if first else {}),
                 },
                 estimated_benchmark_compute_usd=round(cost, 6) if cost is not None else None,
                 estimated_compute_usd_per_pass=round(cost / metrics["passed"], 6)
@@ -173,8 +183,8 @@ def parse_journal(path, allow_partial=False):
         require(isinstance(record, dict), "invalid journal record")
         records.append(record)
         require(len(records) <= 502, "too many records")
-    data, digest = load_dataset()
-    header, cases = validate_header(records[0], data, digest)
+    require(hash_ok(records[0].get("dataset_sha256")), "invalid dataset hash")
+    header, cases = validate_header(records[0], dataset(records[0]["dataset_sha256"])[0])
     rows, summary = [], None
     for r in records[1:]:
         require(summary is None, "record after summary")
@@ -196,7 +206,10 @@ def parse_journal(path, allow_partial=False):
                  and all(r["status"] != "request_error" for r in rows))
                 or (status == "partial" and reason in REASONS), "invalid completion status")
         require(status == "complete" or allow_partial, "partial run requires explicit import")
-    computed = metrics_for(header, cases, rows, elapsed)
+    memory = (summary or {}).get("measured_peak_memory_mib")
+    require(memory is None or (isinstance(memory, dict) and memory and set(memory) <= MEMORY
+                               and all(integer(v, 0, 1 << 24) for v in memory.values())), "invalid memory measurement")
+    computed = metrics_for(header, cases, rows, elapsed, memory)
     if summary is not None:
         for key in ("metrics", "by_category", "observed_usage"):
             require(canonical(summary.get(key)) == canonical(computed[key]), "summary metric mismatch: " + key)
@@ -207,6 +220,10 @@ def parse_journal(path, allow_partial=False):
                     "summary cost mismatch")
     cohort = {k: header[k] for k in ("dataset_sha256", "code_sha256", "selection", "temperature", "max_tokens",
                                       "timeout_seconds", "soft_time_budget_seconds", "python_version")}
+    if header["schema_version"] == 2:
+        # Without the mode: comparing the same tasks on this PC and on AWS is the point.
+        cohort["stream"] = header["stream"]
+        cohort["dataset_sha256"] = dataset(header["dataset_sha256"])[1]
     return dict(header=header, rows=rows, status=status, reason=reason, elapsed_seconds=elapsed,
                 computed=computed, prefix=prefix, prefix_sha256=hashlib.sha256(prefix).hexdigest(),
                 cohort_sha256=hashlib.sha256(canonical(cohort).encode()).hexdigest())

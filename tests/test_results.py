@@ -1,5 +1,6 @@
 """Offline SQLite and reporting tests using real v0.6 journal output."""
 import copy
+import hashlib
 import json
 import sqlite3
 from contextlib import closing
@@ -10,12 +11,14 @@ from unittest.mock import patch
 
 import evaluate
 import results
-from evaluation.journal import latency_summary, parse_journal
+from evaluation.journal import canonical, latency_summary, parse_journal
 from evaluation.reporting import comparison_rows, dashboard, f1, unit_cost
 from evaluation.runner import build_plan
-from evaluation.scoring import load_dataset
+from evaluation.scoring import dataset, load_dataset
 from evaluation.store import import_snapshot, open_db, runs, trials
-from test_evaluation import SHA, CTX, fake_api, reply
+from test_evaluation import SHA, CTX, fake_api, perfect, reply, streamed
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
 
 class ResultsTests(unittest.TestCase):
@@ -35,7 +38,7 @@ class ResultsTests(unittest.TestCase):
                 "run", "--approved-live", "--sha256", SHA, "--context", str(CTX),
                 "--runtime-image", "ghcr.io/ggml-org/llama.cpp@sha256:" + "b" * 64,
                 "--instance-type", "g7.4xlarge", "--gpu-layers", "auto", "--limit", "1",
-                "--hourly-usd", "0.60", "--report", str(self.journal)]), 0)
+                "--hourly-usd", "0.60", "--no-stream", "--report", str(self.journal)]), 0)
         self.raw = self.journal.read_bytes()
         self.records = [json.loads(line) for line in self.raw.splitlines()]
 
@@ -50,6 +53,62 @@ class ResultsTests(unittest.TestCase):
         self.assertEqual(s["status"], "complete")
         self.assertEqual(s["computed"]["metrics"]["passed"], 1)
         self.assertEqual(s["computed"]["observed_usage"]["output_tokens"], 30)
+
+    def test_schema_1_journal_gives_the_same_results(self):
+        """The fixture and the expected hashes were made with the code before schema 2 (commit 3b74757)."""
+        s = parse_journal(FIXTURES / "journal-v1.txt")
+        expected = json.loads((FIXTURES / "journal-v1.expected.json").read_text(encoding="utf-8"))
+        for part in ("computed", "rows", "header"):
+            self.assertEqual(hashlib.sha256(canonical(s[part]).encode()).hexdigest(), expected[part + "_sha256"], part)
+        self.assertEqual(s["cohort_sha256"], expected["cohort_sha256"])
+
+    def local_run(self):
+        """A run against the model on this PC, streamed, with the new dataset."""
+        plan = build_plan(dataset("security-tasks-v1")[0], 42, 1)
+        api, journal = fake_api(), self.root / "private/local.jsonl"
+        alias = f"workstation-{SHA}-c{CTX}"
+        get = api.get.side_effect
+        api.get.side_effect = lambda path: {"data": [{"id": alias}]} if path == "/v1/models" else get(path)
+        api.first_token_seconds = 0.0
+        api.post.side_effect = [x for _, c in plan for x in ({"input_tokens": 9}, streamed({**perfect(c), "model": alias}))]
+        state = {"sha256": SHA, "context": CTX, "port": 8081, "build": "llama.cpp-b13645", "process_id": 1, "gpu_layers": "auto"}
+        with patch.object(evaluate, "ROOT", self.root), patch.object(evaluate, "LocalAPI", return_value=api) as factory, \
+                patch("llm_local.Config"), patch("llm_local.running_server", return_value=state), \
+                patch("llm_local.gpu_used_mib", return_value=6000), patch("local_process.resident_mib", return_value=None):
+            self.assertEqual(evaluate.main(["run", "--approved-live", "--local", "--dataset", "security-tasks-v1", "--report", str(journal)]), 0)
+        self.assertEqual(factory.call_args.args[1], 8081)
+        return journal
+
+    def test_old_and_local_journals_share_a_database_and_report(self):
+        journal = self.local_run()
+        with closing(open_db(self.db)) as c:
+            for path in (FIXTURES / "journal-v1.txt", self.journal, journal):
+                self.assertEqual(import_snapshot(c, parse_journal(path)), "imported")
+            selected = runs(c)
+        rows = {r["instance_type_declared"]: r for r in comparison_rows(selected)}
+        local = rows["workstation"]
+        self.assertEqual((local["passed"], local["runtime_image_declared"]), (21, "llama.cpp-b13645"))
+        self.assertEqual(local["measured_peak_memory_mib"], {"gpu_all_programs": 6000})
+        self.assertEqual(local["latency"]["time_to_first_token"]["samples"], 21)
+        self.assertEqual(len({r["cohort_sha256"] for r in selected}), 3)
+        html = dashboard(selected)
+        self.assertIn("6000 / N/A", html)
+        self.assertIn("workstation / auto", html)
+
+    def test_schema_2_fields_are_checked(self):
+        records = [json.loads(line) for line in self.local_run().read_text(encoding="utf-8").splitlines()]
+        for change in (lambda r: r[0].update(mode="cloud"), lambda r: r[0].update(stream="yes"), lambda r: r[0].pop("mode"),
+                       lambda r: r[0].update(mode="aws"), lambda r: r[0].update(instance_type_declared="g7.4xlarge"),
+                       lambda r: r[-1].update(measured_peak_memory_mib={"prompt": 1}),
+                       lambda r: r[-1].update(measured_peak_memory_mib={"server_resident": "PRIVATE"}),
+                       lambda r: r[1].update(time_to_first_token_seconds=10 ** 6)):
+            altered = copy.deepcopy(records)
+            change(altered)
+            self.write(altered)
+            with self.assertRaises(ValueError):
+                self.snapshot()
+        self.write(records)
+        self.assertEqual(self.snapshot()["computed"]["metrics"]["passed"], 21)
 
     def test_import_idempotent(self):
         with closing(open_db(self.db)) as c:

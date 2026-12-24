@@ -67,7 +67,7 @@ Web pages can contain text that tries to steer the model. Review what it propose
 
 ## Speed and memory
 
-The GPU takes as much of the model as fits, and the rest runs on the CPU. If free RAM is short, Windows reads model data from disk again and again, which is much slower; `check` warns about that. Close other programs or choose a smaller quantization. `extraServerArgs` passes further llama-server options.
+The GPU takes as much of the model as fits, and the rest runs on the CPU. If free RAM is short, Windows reads model data from disk again and again, which is much slower; `check` warns about that. Close other programs or choose a smaller quantization. `models` lists the model files with their size and marks those that no profile uses. `runtime_options` in a profile set common server options within checked ranges ([model management](model-management.md#runtime-options)); `extraServerArgs` passes any other llama-server option and wins over them.
 
 The example config uses `--cpu-moe`, which keeps the expert weights in RAM and leaves the GPU for the context. Measured on 2026-12-23 with Qwen4-35B-A3B UD-Q4_K_M at 196608 tokens, build b13645, on a PC with an 8 GB laptop GPU and 48 GB of RAM: about 630 tokens/s reading a 154,000-token prompt, with 376 MiB of GPU memory and 2.9 GB of RAM left free. Close other large programs first.
 
@@ -86,14 +86,14 @@ Measured on 2026-12-24 with Qwen4 Cyber Q4_K_M, build b13645, one run each:
 | Saved chat continued with a new question | 11 seconds |
 | New chat with a different question | 36 seconds, no gain |
 
-- **The files contain your conversations**, unencrypted, for anyone who can read the folder. Leave the option off for work whose data must not stay on this PC, or delete the folder after the assessment while the server is stopped.
+- **The files contain your conversations**, unencrypted, for anyone who can read the folder. Leave the option off for work whose data must not stay on this PC, or run `llm_local.py stop` and then `llm_local.py clear-prompts` after the assessment. It asks first and deletes only the saved conversations. Deleted files can sometimes be recovered from a disk without encryption.
 - A file took about 460 MiB for 16,000 tokens.
 - Only a normal stop saves prompts. `llm_local.py stop` asks the server to exit and forces it after 60 seconds. Ending the process, shutting down or signing out of Windows loses what was only in memory.
 - llama.cpp marks the option as experimental.
 
 ## Thinking is off by default
 
-With thinking on, build b13645 sends stream blocks in an order that Claude Code cannot use, the same defect recorded for b12855. Set `"reasoning": "auto"` in the profile only with a build that passes `llm_local.py verify`. While thinking is off, the launcher also stops Claude Code from asking for an effort level, because the Qwen4 template rejects that combination.
+With thinking on, build b13681 (like b13645) sends stream blocks in an order that Claude Code cannot use, the same defect recorded for b12855. Set `"reasoning": "auto"` in the profile only with a build that passes `llm_local.py verify`. While thinking is off, the launcher also stops Claude Code from asking for an effort level, because the Qwen4 template rejects that combination.
 
 ## Validation
 

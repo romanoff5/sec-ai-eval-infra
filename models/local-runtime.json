@@ -1,19 +1,19 @@
 {
   "schema_version": 2,
-  "build": "b13645",
-  "description": "llama.cpp x64 CUDA 13.5 builds used by llm_local.py. The Linux checksums are the ones GitHub publishes for the release; that build has not been run yet.",
+  "build": "b13681",
+  "description": "llama.cpp x64 CUDA 13.5 builds used by llm_local.py. The same build exists as container image server-cuda-b13681. The Linux checksums are the ones GitHub publishes for the release; that build has not been run yet.",
   "platforms": {
     "win32": {
       "server": "llama-server.exe",
       "files": [
         {
-          "name": "llama-b13645-bin-win-cuda-13.5-x64.zip",
-          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13645/llama-b13645-bin-win-cuda-13.5-x64.zip",
-          "sha256": "9cb726bfdb90b2652458cee3fa58985e18cf5580f2dde8b88f834a136513e4f7"
+          "name": "llama-b13681-bin-win-cuda-13.5-x64.zip",
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13681/llama-b13681-bin-win-cuda-13.5-x64.zip",
+          "sha256": "c4383b2ed45c46bee11f18c73e1c115a832b2da280e70c3e2d894dc15c45f3a1"
         },
         {
           "name": "cudart-llama-bin-win-cuda-13.5-x64.zip",
-          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13645/cudart-llama-bin-win-cuda-13.5-x64.zip",
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13681/cudart-llama-bin-win-cuda-13.5-x64.zip",
           "sha256": "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba"
         }
       ]
@@ -22,14 +22,14 @@
       "server": "llama-server",
       "files": [
         {
-          "name": "llama-b13645-bin-ubuntu-cuda-13.5-x64.tar.gz",
-          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13645/llama-b13645-bin-ubuntu-cuda-13.5-x64.tar.gz",
-          "sha256": "13973147e4d66d392b0220cde79b9ca8c6a201cc1e25bfb66b51161066729b99"
+          "name": "llama-b13681-bin-ubuntu-cuda-13.5-x64.tar.gz",
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13681/llama-b13681-bin-ubuntu-cuda-13.5-x64.tar.gz",
+          "sha256": "c60442fdaa82c6f43a4641d5cc1dd8f7c3697813d8a27e61b546040df8298e2c"
         },
         {
-          "name": "cudart-llama-b13645-bin-ubuntu-cuda-13.5-x64.tar.gz",
-          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13645/cudart-llama-b13645-bin-ubuntu-cuda-13.5-x64.tar.gz",
-          "sha256": "c967eb7da2a9e5fa6b4482191b9743aa125cf8296aded6ef6962766813c06d1c"
+          "name": "cudart-llama-b13681-bin-ubuntu-cuda-13.5-x64.tar.gz",
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13681/cudart-llama-b13681-bin-ubuntu-cuda-13.5-x64.tar.gz",
+          "sha256": "14c19b5b22fa4de456f9c150eb42ec09cb1a569d2d8ffc530422df1a457e21c4"
         }
       ]
     }

@@ -10,6 +10,10 @@ from pathlib import Path
 MIB = 1024 ** 2
 GIB = 1024 ** 3
 REGISTRY = Path(__file__).resolve().parent / "models" / "registry.json"
+# Optional server settings of a profile, with their allowed values. main.tf reads the same file.
+RUNTIME_OPTIONS = json.loads((REGISTRY.parent / "runtime-options.json").read_text(encoding="utf-8"))
+KV_BLOCK = {"q4_0": 18, "q8_0": 34, "f16": 64}  # Bytes per 32 values.
+DEFAULT_CACHE_RAM_MIB = 8192  # llama-server's own default, covered by the 8 GiB host memory floor.
 
 
 def require(condition, message):
@@ -27,6 +31,24 @@ def match(obj, key, pattern):
     value = obj.get(key)
     require(isinstance(value, str) and re.fullmatch(pattern, value) is not None, f"Invalid {key}")
     return value
+
+
+def runtime_args(options):
+    """llama-server arguments for a profile's runtime_options. Without options: none, so the command stays the same."""
+    options = {} if options is None else options
+    require(isinstance(options, dict), "runtime_options must be an object")
+    unknown = sorted(set(options) - set(RUNTIME_OPTIONS))
+    require(not unknown, f"Unknown runtime option: {', '.join(map(str, unknown))}")
+    arguments = []
+    for name in sorted(options):
+        rule, value = RUNTIME_OPTIONS[name], options[name]
+        if "values" in rule:
+            require(isinstance(value, str) and value in rule["values"], f"{name} must be one of {', '.join(rule['values'])}")
+        else:
+            integer(options, name, rule["min"], rule["max"])
+        for flag in rule["flags"]:
+            arguments += [flag, str(value)]
+    return arguments
 
 
 MAX_PARTS = 16
@@ -125,13 +147,15 @@ def ceildiv(n, d):
     return (n + d - 1) // d
 
 
-def kv_bytes(m, context):
-    kv = m["kv"]
+def kv_bytes(m, context, kv_type="q8_0"):
+    kv, block = m["kv"], KV_BLOCK[kv_type]
     if kv["kind"] == "manual":
-        return kv["bytes_per_token"] * context + kv["fixed_bytes"]
-    # q8_0 stores 34 bytes per 32 values. Round each K/V head up to a block.
-    k = ceildiv(kv["head_dim_k"], 32) * 34
-    v = ceildiv(kv["head_dim_v"], 32) * 34
+        # Manifests state q8_0 bytes. A larger type scales them up; a smaller one is not credited,
+        # because the figure may include state that is not quantized.
+        return ceildiv(kv["bytes_per_token"] * max(block, KV_BLOCK["q8_0"]), KV_BLOCK["q8_0"]) * context + kv["fixed_bytes"]
+    # Round each K/V head up to a block.
+    k = ceildiv(kv["head_dim_k"], 32) * block
+    v = ceildiv(kv["head_dim_v"], 32) * block
     return kv["layers"] * kv["kv_heads"] * (k + v) * context
 
 
@@ -141,17 +165,21 @@ def estimate(m, profile, ram_mib, vram_mib, disk_gib, gpu_count=1):
     for value, label in ((ram_mib, "RAM"), (vram_mib, "VRAM"), (disk_gib, "disk")):
         require(type(value) is int and value > 0, f"Invalid {label}")
     require(profile["quantization"] == m["quantization"], "Manifest quantization does not match profile")
+    options = profile.get("runtime_options") or {}
+    runtime_args(options)
     context = profile["context_size"]
     require(type(context) is int and 2048 <= context <= m["max_context"], "Context exceeds declared model limit")
     model = artifact(m)
     weights, lazy = model["size_bytes"], model["lazy_bytes"]
-    kv = kv_bytes(m, context)
+    kv = kv_bytes(m, context, options.get("kv_type", "q8_0"))
     # Conservative planning heuristic, not a measured runtime requirement.
     overhead = max(2 * GIB, ceildiv(weights + kv, 10))
     # Tables read on demand from the mapped file (llama.cpp --lazy-mode auto) stay off the GPU.
     full_gpu = ceildiv(weights - lazy + kv + overhead, MIB)
     disk = ceildiv(weights + 4 * GIB, GIB)
-    full_fits = vram_mib >= full_gpu
+    # Expert weights kept in host memory make this a partial offload, whatever would fit.
+    cpu_experts = "cpu_moe_layers" in options
+    full_fits = vram_mib >= full_gpu and not cpu_experts
     if full_fits:
         # Full offload with mmap (llama.cpp default; the bootstrap never passes --no-mmap):
         # weights stream through reclaimable page cache into VRAM and the KV cache lives on
@@ -164,6 +192,7 @@ def estimate(m, profile, ram_mib, vram_mib, disk_gib, gpu_count=1):
         # read on demand is reclaimable page cache; export still requires --allow-lazy for it.
         host = ceildiv(weights - lazy + kv + max(8 * GIB, overhead), MIB)
         host_policy = "conservative-resident"
+    host += max(0, options.get("prompt_cache_ram_mib", DEFAULT_CACHE_RAM_MIB) - DEFAULT_CACHE_RAM_MIB)
     gpu_floor = full_gpu if full_fits else 4096
     reasons = []
     if ram_mib < host:
@@ -178,7 +207,7 @@ def estimate(m, profile, ram_mib, vram_mib, disk_gib, gpu_count=1):
         "context_size": context, "weights_bytes": weights, "lazy_bytes": lazy, "kv_bytes": kv,
         "runtime_overhead_bytes": overhead, "full_gpu_estimate_mib": full_gpu,
         "min_host_ram_mib": host, "host_ram_policy": host_policy, "min_gpu_vram_mib": gpu_floor,
-        "min_disk_gib": disk, "gpu_layers": "all" if full_fits else "auto",
+        "min_disk_gib": disk, "gpu_layers": "all" if full_fits else "auto", "runtime_options": options,
         "hardware": {"ram_mib": ram_mib, "vram_mib": vram_mib, "disk_gib": disk_gib, "gpu_count": gpu_count},
         "limitations": "Conservative sizing only; actual CUDA allocation, offload, speed, cache layout and existing disk usage require live verification."
     }
@@ -208,6 +237,8 @@ def terraform_vars(m, result, allow_hybrid=False, instance_type=None, allow_lazy
         data["llama_image"] = m["image"]
     if model["parts"]:
         data["model_parts"] = model["parts"]
+    if result["runtime_options"]:
+        data["runtime_options"] = result["runtime_options"]
     if instance_type is not None:
         # Binds the profile to the hardware it was sized for; Terraform/preflight still verify.
         require(isinstance(instance_type, str) and re.fullmatch(INSTANCE_TYPE, instance_type) is not None,
@@ -219,6 +250,11 @@ def terraform_vars(m, result, allow_hybrid=False, instance_type=None, allow_lazy
 def read_json(path):
     with open(path, encoding="utf-8-sig") as f:
         return json.load(f)
+
+
+def option(text):
+    name, _, value = text.partition("=")
+    return name, int(value) if value.isdigit() else value
 
 
 def main(argv=None):
@@ -233,6 +269,8 @@ def main(argv=None):
         p.add_argument("--vram-mib", required=True, type=int)
         p.add_argument("--disk-gib", required=True, type=int)
         p.add_argument("--gpu-count", type=int, default=1)
+        p.add_argument("--option", action="append", type=option, default=[], metavar="NAME=VALUE",
+                       help=f"Runtime option, repeatable: {', '.join(sorted(RUNTIME_OPTIONS))}")
         if command == "export":
             p.add_argument("--allow-hybrid", action="store_true")
             p.add_argument("--allow-lazy", action="store_true", help="Accept sizing that keeps lazy_bytes off the GPU")
@@ -246,7 +284,10 @@ def main(argv=None):
             return 0
         m = validate(read_json(args.manifest))
         require(args.profile in catalog["profiles"], "Unknown runtime profile")
-        result = estimate(m, catalog["profiles"][args.profile], args.ram_mib, args.vram_mib, args.disk_gib, args.gpu_count)
+        profile = catalog["profiles"][args.profile]
+        if args.option:
+            profile = {**profile, "runtime_options": {**profile.get("runtime_options", {}), **dict(args.option)}}
+        result = estimate(m, profile, args.ram_mib, args.vram_mib, args.disk_gib, args.gpu_count)
         if args.command == "estimate":
             print(json.dumps(result, indent=2))
             return 1 if result["status"] == "REJECT" else 0

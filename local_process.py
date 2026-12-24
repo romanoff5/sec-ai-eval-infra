@@ -77,6 +77,35 @@ def process(pid):
     return _windows_process(pid) if WINDOWS else _linux_process(pid)
 
 
+def _windows_resident(pid):
+    class Counters(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_uint32), ("faults", ctypes.c_uint32)] + [
+            (name, ctypes.c_size_t) for name in ("peak", "resident", "a", "b", "c", "d", "pagefile", "peak_pagefile")]
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    handle, counters = ctypes.c_void_p(handle), Counters(size=ctypes.sizeof(Counters))
+    try:
+        return counters.resident if kernel.K32GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.size) else None
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _linux_resident(pid):
+    try:
+        return int(Path(f"/proc/{pid}/statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    except OSError:
+        return None
+
+
+def resident_mib(pid):
+    """RAM a process uses now, in MiB, or None. Includes the model file as far as it is mapped into memory."""
+    value = _windows_resident(pid) if WINDOWS else _linux_resident(pid)
+    return None if value is None else value // 1024 ** 2
+
+
 def _windows_listeners(port):
     api = ctypes.windll.iphlpapi.GetExtendedTcpTable
     found = []

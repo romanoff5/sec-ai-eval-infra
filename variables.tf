@@ -28,6 +28,15 @@ variable "ssm_instance_profile" {
     error_message = "Specify an approved existing instance profile name."
   }
 }
+variable "termination_role" {
+  type        = string
+  default     = ""
+  description = "Existing IAM role name that EventBridge Scheduler uses to terminate the instance; required for compute."
+  validation {
+    condition     = var.termination_role == "" || (can(regex("^[A-Za-z0-9_+=,.@-]{1,64}$", var.termination_role)) && var.termination_role != "REPLACE")
+    error_message = "Specify an approved existing role name, not an ARN."
+  }
+}
 variable "associate_public_ip" {
   type    = bool
   default = false
@@ -139,6 +148,12 @@ variable "gpu_layers" {
     condition     = can(regex("^(auto|all|[0-9]{1,4})$", var.gpu_layers))
     error_message = "Use auto, all or a nonnegative layer count."
   }
+}
+
+variable "runtime_options" {
+  type        = map(string)
+  default     = {}
+  description = "Optional llama-server settings of the model profile; names and ranges are in models/runtime-options.json."
 }
 
 variable "max_runtime_hours" {

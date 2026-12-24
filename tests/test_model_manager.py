@@ -1,11 +1,13 @@
 """Offline tests for the model selection, sizing and immutable export contract."""
+import contextlib
 import copy
+import io
 import json
 import pathlib
 import tempfile
 import unittest
 
-from model_manager import GIB, MIB, estimate, kv_bytes, main, terraform_vars, validate
+from model_manager import GIB, MIB, RUNTIME_OPTIONS, estimate, kv_bytes, main, runtime_args, terraform_vars, validate
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -108,6 +110,51 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(r["status"], "FULL_GPU_ESTIMATE")
         self.assertLess(r["min_host_ram_mib"], 30720)
         self.assertEqual(estimate(m, PROFILE, 30720, 31744, 200)["status"], "REJECT")
+
+    def test_runtime_options(self):
+        self.assertEqual((runtime_args(None), runtime_args({})), ([], []))
+        self.assertEqual(runtime_args({"threads": 8, "kv_type": "f16", "ubatch_size": 2048}),
+                         ["--cache-type-k", "f16", "--cache-type-v", "f16", "--threads", "8", "--ubatch-size", "2048"])
+        for name, rule in RUNTIME_OPTIONS.items():
+            wrong = ["f32", "q8_0 --host 0.0.0.0", 8] if "values" in rule else [rule["min"] - 1, rule["max"] + 1, "8", True, 1.5]
+            for value in wrong:
+                with self.subTest(name=name, value=value), self.assertRaises(ValueError):
+                    runtime_args({name: value})
+        for bad in ({"host": "0.0.0.0"}, ["threads"], "threads"):
+            with self.assertRaises(ValueError):
+                runtime_args(bad)
+
+    def test_sizing_uses_the_options(self):
+        def sized(m, vram=49152, **options):
+            return estimate(m, {**PROFILE, "runtime_options": options}, 65536, vram, 200)
+        m, base = manifest(), estimate(manifest(), PROFILE, 65536, 49152, 200)
+        self.assertEqual({**sized(m), "runtime_options": {}}, base)
+        self.assertEqual(sized(m, kv_type="f16")["kv_bytes"], base["kv_bytes"] * 64 // 34)
+        self.assertEqual(sized(m, kv_type="q4_0")["kv_bytes"], base["kv_bytes"] * 18 // 34)
+        m["kv"] = {"kind": "manual", "bytes_per_token": 34000, "fixed_bytes": MIB}
+        self.assertEqual(sized(m, kv_type="f16")["kv_bytes"], 64000 * 32768 + MIB)
+        self.assertEqual(sized(m, kv_type="q4_0")["kv_bytes"], 34000 * 32768 + MIB)
+        # A larger KV type can push a model off the GPU.
+        self.assertEqual(sized(manifest(), base["full_gpu_estimate_mib"], kv_type="f16")["status"], "HYBRID_REVIEW")
+        self.assertEqual(sized(manifest(), cpu_moe_layers=48)["status"], "HYBRID_REVIEW")
+        self.assertEqual(sized(manifest(), prompt_cache_ram_mib=12288)["min_host_ram_mib"], base["min_host_ram_mib"] + 4096)
+        self.assertEqual(sized(manifest(), prompt_cache_ram_mib=0)["min_host_ram_mib"], base["min_host_ram_mib"])
+        self.assertNotIn("runtime_options", terraform_vars(manifest(), base))
+        self.assertEqual(terraform_vars(manifest(), sized(manifest(), threads=8))["runtime_options"], {"threads": 8})
+        with self.assertRaises(ValueError):
+            sized(manifest(), threads=0)
+
+    def test_options_on_the_command_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, out = pathlib.Path(tmp) / "m.json", pathlib.Path(tmp) / "m.tfvars.json"
+            source.write_text(json.dumps(manifest()), encoding="utf-8")
+            command = ["export", "--manifest", str(source), "--profile", "quality-32k", "--ram-mib", "65536", "--vram-mib", "49152",
+                       "--disk-gib", "200", "--out", str(out), "--option"]
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main([*command, "threads=500"]), 1)
+                self.assertFalse(out.exists())
+                self.assertEqual(main([*command, "threads=8", "--option", "kv_type=f16"]), 0)
+            self.assertEqual(json.loads(out.read_text())["runtime_options"], {"threads": 8, "kv_type": "f16"})
 
     def test_insufficient_disk(self):
         self.assertEqual(estimate(manifest(), PROFILE, 65536, 49152, 30)["status"], "REJECT")

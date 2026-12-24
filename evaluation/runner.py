@@ -4,9 +4,9 @@ import random
 import time
 from pathlib import Path
 
-from api_contract import identity, message, text_content, token_count
+from api_contract import identity, message, streamed_message, text_content, token_count, tools_content
 from local_api import ContractError
-from evaluation.scoring import prompt, score, strict_json, summarize
+from evaluation.scoring import prompt, score, strict_json, summarize, tool_answer
 
 
 def build_plan(data, seed, repeats, limit=None, category=None):
@@ -23,26 +23,32 @@ def code_fingerprint():
     root = Path(__file__).resolve().parents[1]
     names = ("evaluate.py", "evaluation/runner.py", "evaluation/scoring.py",
              "local_api.py", "api_contract.py")
-    return {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names}
+    return {name: hashlib.sha256((root / name).read_bytes().replace(b"\r\n", b"\n")).hexdigest() for name in names}
 
 
-def run(api, plan, sha, context, max_tokens, max_seconds, emit, hourly_usd=None):
-    """Emit normalized trial records and final summary; no raw output is retained."""
+def run(api, plan, sha, context, max_tokens, max_seconds, emit, hourly_usd=None, prefix="local", stream=False, memory=None):
+    """Emit normalized trial records and final summary; no raw output is retained.
+
+    stream measures the time to the first token. memory() returns current use in MiB by name; the
+    summary keeps the highest value seen after a trial. Requested tools are scored, never executed."""
     started = time.monotonic()
+    peak = {}
     rows = []
     status = "complete"
     reason = None
     try:
-        alias = identity(api, sha, context)
+        alias = identity(api, sha, context, prefix)
         for iteration, case in plan:
             if time.monotonic() - started >= max_seconds:
                 status, reason = "partial", "time_budget"
                 break
             row = {"case_id": case["id"], "category": case["category"], "iteration": iteration,
-                   "expected_verdict": case["expected"]["verdict"], "status": "request_error"}
+                   "expected_verdict": case["expected"].get("verdict"), "status": "request_error"}
             t0 = time.monotonic()
             try:
                 request = {"model": alias, "messages": [{"role": "user", "content": prompt(case)}]}
+                if "tools" in case:
+                    request["tools"] = case["tools"]
                 count = token_count(api.post("/v1/messages/count_tokens", request))
                 row["counted_input_tokens"] = count
                 if count + max_tokens > context:
@@ -50,19 +56,26 @@ def run(api, plan, sha, context, max_tokens, max_seconds, emit, hourly_usd=None)
                 elif time.monotonic() - started >= max_seconds:
                     row["error"] = "time_budget_before_generation"
                 else:
-                    request.update(max_tokens=max_tokens, temperature=0, stream=False)
+                    request.update(max_tokens=max_tokens, temperature=0, stream=stream)
                     t1 = time.monotonic()
-                    result = message(api.post("/v1/messages", request), alias)
+                    if stream:
+                        result = streamed_message(api.post("/v1/messages", request, stream=True), alias, overlapping=True)
+                    else:
+                        result = message(api.post("/v1/messages", request), alias)
                     elapsed = time.monotonic() - t1
+                    if stream and api.first_token_seconds is not None:
+                        row["time_to_first_token_seconds"] = round(min(api.first_token_seconds, elapsed), 6)
                     row["generation_request_seconds"] = round(elapsed, 6)
                     row["usage"] = {k: result["usage"][k] for k in ("input_tokens", "output_tokens")}
                     row["output_tokens_per_request_second"] = (
                         round(result["usage"]["output_tokens"] / elapsed, 3) if elapsed > 0 else None)
-                    if result["stop_reason"] not in ("end_turn", "stop_sequence"):
+                    allowed = ("end_turn", "stop_sequence", "tool_use") if "tools" in case else ("end_turn", "stop_sequence")
+                    if result["stop_reason"] not in allowed:
                         row.update(status="invalid_output", error="incomplete_or_tool_response")
                     else:
                         try:
-                            row.update(status="scored", score=score(case, strict_json(text_content(result))))
+                            answer = tool_answer(case, tools_content(result)) if "tools" in case else strict_json(text_content(result))
+                            row.update(status="scored", score=score(case, answer))
                         except (ValueError, TypeError, KeyError):
                             row.update(status="invalid_output", error="answer_contract")
             except (ContractError, ValueError, TypeError, KeyError, AttributeError):
@@ -70,6 +83,8 @@ def run(api, plan, sha, context, max_tokens, max_seconds, emit, hourly_usd=None)
             row["elapsed_seconds"] = round(time.monotonic() - t0, 6)
             rows.append(row)
             emit({"type": "trial", **row})
+            for name, value in (memory() if memory else {}).items():
+                peak[name] = max(value, peak.get(name, 0))
             if row["status"] == "request_error":
                 status, reason = "partial", row["error"]
                 break
@@ -95,6 +110,7 @@ def run(api, plan, sha, context, max_tokens, max_seconds, emit, hourly_usd=None)
         "estimated_benchmark_compute_usd": round(cost, 6) if cost is not None else None,
         "estimated_compute_usd_per_pass": round(cost / metrics["passed"], 6)
         if cost is not None and metrics["passed"] else None,
+        **({"measured_peak_memory_mib": peak} if peak else {}),
     }
     emit(summary)
     return summary

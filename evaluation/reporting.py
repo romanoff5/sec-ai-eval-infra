@@ -43,7 +43,8 @@ def comparison_rows(runs):
             "confirmed_precision": m["confirmed_precision"], "evidence_precision": m["evidence_precision"],
             "evidence_recall": m["evidence_recall"], "field_accuracy": m["field_accuracy"],
             "input_tokens": u["input_tokens"], "output_tokens": u["output_tokens"], "elapsed_seconds": elapsed,
-            "latency": r["latency"],
+            "latency": r["latency"], "measured_peak_memory_mib": r.get("measured_peak_memory_mib"),
+            "tool_selection": m.get("tool_selection"),
             "output_tokens_per_benchmark_second": u["output_tokens"] / elapsed if elapsed else None,
             "hourly_usd_declared": h["hourly_usd_declared"],
             "confirmed_f1": f1(m["confirmed_precision"], m["confirmed_detection_rate"]),
@@ -83,6 +84,7 @@ summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere}code{over
 <p>Offline snapshot of imported synthetic benchmark runs. No ranking across different cohorts.</p>
 <p class="muted">Costs are estimated benchmark-only compute, not actual AWS billing. Missing data is N/A.
 Conditional metrics use scored trials only. Coverage and end-to-end pass rate include unscored trials.
+Time to first token and memory are measured during the run; memory only on this PC.
 Hardware, image and offload are declared; runtime identity is self-reported. Public pilot data is not a held-out benchmark.</p>"""]
     parts.append(f"<p><strong>{len(runs)}</strong> runs · <strong>{len(cohorts)}</strong> comparison cohorts</p>")
     if not runs:
@@ -99,7 +101,7 @@ Hardware, image and offload are declared; runtime identity is self-reported. Pub
         parts.append(table(
             ["Run / model hash", "Hardware / offload", "Context", "Status", "Scored / planned", "Coverage",
              "Passed", "E2E pass", "Scored pass", "Detection", "F1", "Negative FP", "Unknown FP", "Unknown accuracy",
-             "Input / output tokens", "Seconds", "Gen. p50 s", "Gen. p95 s", "Output tok/s (run)", "USD est.", "USD/pass est.", "USD/detection est.", "USD/M output tok est."],
+             "Input / output tokens", "Seconds", "First token p50 s (measured)", "Peak GPU / server MiB (measured)", "Gen. p50 s", "Gen. p95 s", "Output tok/s (run)", "USD est.", "USD/pass est.", "USD/detection est.", "USD/M output tok est."],
             [[r["run_id"][:8] + " / " + r["artifact_sha256"][:12], r["instance_type_declared"] + " / " + r["gpu_layers_declared"],
               r["context"], r["status"] + ("" if r["eligible_for_complete_comparison"] else " *"),
               f"{r['scored']}/{r['planned']}", percent(r["coverage"]), r["passed"],
@@ -107,6 +109,8 @@ Hardware, image and offload are declared; runtime identity is self-reported. Pub
               percent(r["confirmed_detection_rate"]), percent(r["confirmed_f1"]), percent(r["negative_false_positive_rate"]),
               percent(r["false_confirmation_on_unknown_rate"]), percent(r["insufficient_evidence_accuracy"]),
               f"{r['input_tokens']} / {r['output_tokens']}", decimal(r["elapsed_seconds"], 1),
+              decimal(r["latency"].get("time_to_first_token", {}).get("p50_seconds"), 3),
+              " / ".join(str((r["measured_peak_memory_mib"] or {}).get(k, "N/A")) for k in ("gpu_all_programs", "server_resident")),
               decimal(r["latency"]["generation_requests_with_usage"]["p50_seconds"], 3),
               decimal(r["latency"]["generation_requests_with_usage"]["p95_seconds"], 3),
               decimal(r["output_tokens_per_benchmark_second"], 2), decimal(r["estimated_benchmark_compute_usd"], 6),
@@ -130,6 +134,6 @@ Hardware, image and offload are declared; runtime identity is self-reported. Pub
             labels = ("confirmed", "not_confirmed", "insufficient_evidence")
             parts.append("<h3>Confusion matrix (gold rows, predicted columns)</h3>" +
                          table(["Gold / predicted", *labels], [[g, *[m["verdict_confusion"][g][p] for p in labels]] for g in labels]))
-            parts.append("<h3>Observed latency (not TTFT)</h3><pre>" + escape(json.dumps(r["latency"], indent=2)) + "</pre>")
+            parts.append("<h3>Observed latency</h3><pre>" + escape(json.dumps(r["latency"], indent=2)) + "</pre>")
             parts.append("<h3>All metrics</h3><pre>" + escape(json.dumps(m, indent=2)) + "</pre></details>")
     return "\n".join(parts) + "</body></html>\n"

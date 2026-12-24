@@ -83,8 +83,11 @@ function Invoke-Preflight($c, $m) {{ throw 'REACHED_PREFLIGHT' }}
             "Get-ProjectResources", "Select-UnmanagedResources")) + """
 function aws {
     $global:LASTEXITCODE = 0
+    if ($args[1] -like 'describe-*' -and $args[0] -ne $(if ($args[1] -eq 'describe-alarms') { 'cloudwatch' } else { 'ec2' })) { throw 'WRONG_SERVICE' }
     switch ($args[1]) {
         'get-caller-identity' { '{"Account":"123456789012"}' }
+        'list-schedules' { '{"Schedules":[{"Name":"sec-ai-eval-deadline-i-1","GroupName":"default","State":"ENABLED"}]}' }
+        'describe-alarms' { '{"MetricAlarms":[{"AlarmName":"sec-ai-eval-hung-guest-i-0","StateValue":"INSUFFICIENT_DATA"}]}' }
         'describe-instances' { '{"Reservations":[{"Instances":[{"InstanceId":"i-1","State":{"Name":"running"},"InstanceType":"g7.4xlarge","Placement":{"AvailabilityZone":"eu-north-1a"}}]}]}' }
         'describe-volumes' { '{"Volumes":[{"VolumeId":"vol-1","State":"in-use","Size":200},{"VolumeId":"vol-2","State":"available","Size":200}]}' }
         'describe-snapshots' { '{"Snapshots":[]}' }
@@ -94,11 +97,12 @@ function aws {
 }
 $found = @(Get-ProjectResources $c)
 $found.Count
-(Select-UnmanagedResources $found @('i-1','vol-1','sg-1')).Id
-@(Select-UnmanagedResources $found @('i-1','vol-1','vol-2','sg-1')).Count
+$managed = @('i-1','vol-1','sg-1','default/sec-ai-eval-deadline-i-1')
+(Select-UnmanagedResources $found $managed).Id
+@(Select-UnmanagedResources $found @($managed + 'vol-2' + 'sec-ai-eval-hung-guest-i-0')).Count
 @(Select-UnmanagedResources $null @()).Count
 """
-        self.assertEqual(self.run_ps(script), ["4", "vol-2", "0", "0"])
+        self.assertEqual(self.run_ps(script), ["6", "vol-2", "sec-ai-eval-hung-guest-i-0", "0", "0"])
 
     def test_inventory_fails_closed(self):
         base = FAIL + CONFIG + function("llm.ps1", "Get-ProjectResources")
@@ -128,6 +132,91 @@ function aws { $global:LASTEXITCODE = 0
         self.assertEqual(self.status("eu-north-1a"), "STORAGE_ONLY")
         self.assertEqual(self.status("eu-north-1b"), "UNSAFE")
         self.assertIn("-AuthorizedAz (Get-AuthorizedAz", (ROOT / "llm.ps1").read_text(encoding="utf-8"))
+
+    def running(self, scheduler, alarms):
+        """status.ps1 for a running instance; returns status and both outside controls."""
+        volume = {"VolumeId": "vol-1", "State": "in-use", "Encrypted": True, "AvailabilityZone": "eu-north-1a",
+                  "Attachments": [{"State": "attached", "InstanceId": "i-1"}], "Tags": [{"Key": "Project", "Value": "sec-ai-eval-infra"}]}
+        instance = {"InstanceId": "i-1", "State": {"Name": "running"}, "Placement": {"AvailabilityZone": "eu-north-1a"}, "Tags": volume["Tags"]}
+        replies = {"get-caller-identity": {"Account": "123456789012"}, "describe-volumes": {"Volumes": [volume]},
+                   "describe-instances": {"Reservations": [{"Instances": [instance]}]}, "list-schedules": scheduler, "describe-alarms": alarms,
+                   "describe-instance-information": {"InstanceInformationList": [{"InstanceId": "i-1", "PingStatus": "Online"}]}}
+        script = """function terraform { $global:LASTEXITCODE = 0; if ($args[0] -eq 'state') { return @('aws_ebs_volume.models','aws_instance.llm[0]') }
+  '{"expected_account_id":{"value":"123456789012"},"aws_profile":{"value":""},"models_volume_id":{"value":"vol-1"},"instance_id":{"value":"i-1"}}' }
+function aws { $r = $replies[$args[1]]; $global:LASTEXITCODE = if ($r -eq 'null') { 254 } else { 0 }; if ($r -ne 'null') { $r } }
+$replies = @{ """ + "; ".join(f"'{k}' = '{json.dumps(v)}'" for k, v in replies.items()) + " }\n"
+        script += f"$r = & '{(ROOT / 'status.ps1').as_posix()}' -ExpectedAccountId 123456789012 -Json | ConvertFrom-Json\n"
+        return self.run_ps(script + "$r.status; $r.external_deadline; $r.external_health\nexit 0\n")
+
+    def test_status_reports_the_outside_controls(self):
+        schedule = {"Schedules": [{"Name": "sec-ai-eval-deadline-i-1", "State": "ENABLED"}]}
+        alarm = {"MetricAlarms": [{"AlarmName": "sec-ai-eval-hung-guest-i-1", "ActionsEnabled": True}]}
+        self.assertEqual(self.running(schedule, alarm), ["SSM_READY", "armed", "armed"])
+        # An apply that failed halfway leaves an instance without them.
+        self.assertEqual(self.running({"Schedules": []}, {"MetricAlarms": []}), ["SSM_READY", "MISSING", "MISSING"])
+        # A denied query is not reported as missing, and does not hide the instance state.
+        self.assertEqual(self.running(None, None), ["SSM_READY", "unknown", "unknown"])
+
+    def review(self, compute, changes):
+        """New-ReviewedPlan over synthetic Terraform changes; returns what stopped it, or OK."""
+        plan = json.dumps({"resource_changes": [
+            {"address": t + ".x", "type": t, "change": {"actions": a}} for t, a in changes]})
+        with tempfile.TemporaryDirectory() as tmp:
+            script = FAIL + CONFIG + f"$Root = '{pathlib.Path(tmp).as_posix()}'\nfunction Get-TerraformVarArgs {{ @() }}\n"
+            script += f"function terraform {{ $global:LASTEXITCODE = 0; if ($args[1] -eq 'show') {{ '{plan}' }} }}\n"
+            script += function("llm.ps1", "New-ReviewedPlan") + f"\ntry {{ $null = New-ReviewedPlan $c $null ${compute}; 'OK' }} catch {{ $_.Exception.Message }}\n"
+            return self.run_ps(script)[-1]
+
+    def test_plan_review_knows_the_outside_controls(self):
+        controls = [("aws_scheduler_schedule", ["delete"]), ("aws_cloudwatch_metric_alarm", ["delete"])]
+        self.assertEqual(self.review("false", controls + [("aws_instance", ["delete"])]), "OK")
+        for unsafe in (("aws_ebs_volume", ["delete"]), ("aws_security_group", ["delete"]), ("aws_scheduler_schedule", ["create"])):
+            self.assertIn("rejected by safety review", self.review("false", controls + [unsafe]))
+        self.assertEqual(self.review("true", [("aws_scheduler_schedule", ["create"]), ("aws_cloudwatch_metric_alarm", ["create"])]), "OK")
+
+    def test_model_disk_report_marks_unused_files(self):
+        used, old = "a" * 64, "b" * 64
+        lines = [f"MODEL-FILE 21474836480 {used}-00001-of-00002.gguf", f"MODEL-FILE 1 {old}.gguf",
+                 f"MODEL-FILE 1 {used}.gguf.corrupt.20261224T000000Z.1", "Filesystem Size", f"note MODEL-FILE 1 {used}.gguf"]
+        script = function("llm.ps1", "Get-ModelDiskReport") + "\n$text = @('" + "','".join(lines) + "') -join \"`n\"\n"
+        script += f"Get-ModelDiskReport $text @('{used}') | ForEach-Object {{ \"$($_.GiB) $($_.Profile) $($_.File.Length)\" }}\n"
+        self.assertEqual(self.run_ps(script), ["20 used 84", "0 NOT USED 69", "0 NOT USED 96"])
+
+    def test_an_old_plan_is_not_applied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = pathlib.Path(tmp) / "p.tfplan"
+            plan.write_text("x")
+            script = FAIL + function("llm.ps1", "Assert-FreshPlan") + f"""
+Assert-FreshPlan '{plan.as_posix()}'; 'FRESH'
+(Get-Item '{plan.as_posix()}').LastWriteTimeUtc = [datetime]::UtcNow.AddMinutes(-16)
+try {{ Assert-FreshPlan '{plan.as_posix()}' }} catch {{ $_.Exception.Message }}
+"""
+            out = self.run_ps(script)
+        self.assertEqual(out[0], "FRESH")
+        self.assertIn("nothing applied", out[1])
+        text = function("llm.ps1", "Invoke-Start")
+        self.assertLess(text.index("Assert-FreshPlan"), text.index("Invoke-Apply"))
+
+    def test_termination_role_may_only_terminate_this_project(self):
+        trust = json.loads((ROOT / "docs/iam/termination-trust.json").read_text(encoding="utf-8"))
+        policy = json.loads((ROOT / "docs/iam/termination-policy.json").read_text(encoding="utf-8"))
+        def changed(document, **keys):
+            return {**document, "Statement": [{**document["Statement"][0], **keys}]}
+        wider = [policy, changed(policy, Action="ec2:*")]
+        cases = [(trust, [], [policy], "PASS"), (trust, [], wider[1:], "FAIL"), (trust, [], wider, "FAIL"), (trust, [], [], "FAIL"),
+                 (trust, [], [changed(policy, Condition={})], "FAIL"), (trust, [{"PolicyArn": "x"}], [policy], "FAIL"),
+                 (changed(trust, Condition={}), [], [policy], "FAIL"),
+                 (changed(trust, Principal={"Service": "scheduler.amazonaws.com", "AWS": "*"}), [], [policy], "FAIL"),
+                 (changed(trust, Principal="*"), [], [policy], "FAIL")]
+        script = function("preflight.ps1", "Get-TerminationRoleVerdict")
+        for t, attached, policies, _ in cases:
+            script += "\n$i = '" + json.dumps([t, attached, policies]) + "' | ConvertFrom-Json -NoEnumerate\n"
+            script += "(Get-TerminationRoleVerdict $i[0] $i[1] $i[2] '000000000000').Status"
+        self.assertEqual(self.run_ps(script), [c[3] for c in cases])
+        preflight = (ROOT / "preflight.ps1").read_text(encoding="utf-8")
+        self.assertRegex(preflight, r"\$mandatory = @\([^)]*'termination_role'")
+        # The schedule must name exactly the instance it was created for.
+        self.assertIn("jsonencode({ InstanceIds = [aws_instance.llm[0].id] })", (ROOT / "main.tf").read_text(encoding="utf-8"))
 
     def test_status_without_a_disk_in_state(self):
         # The old disk ID stays in the outputs after the disk leaves the state.

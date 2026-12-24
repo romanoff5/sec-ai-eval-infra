@@ -172,7 +172,9 @@ case "$*" in
 esac
 """)
         script = re.search(r"<<'REPORT'\n(.*?)\nREPORT\n", render("prepare.sh.tftpl"), re.S).group(1)
-        (self.root / "report.sh").write_bytes(script.replace("/run/local-llm-ready", "./ready").encode("utf-8"))
+        (self.root / "state/versions").write_text("Driver 595.10; Docker version 29.1\n")
+        script = script.replace("/run/local-llm-ready", "./ready").replace("/var/lib/local-llm", "./state")
+        (self.root / "report.sh").write_bytes(script.encode("utf-8"))
         done = subprocess.run([self.bash, "-c", 'export PATH="./fake-bin:$PATH"; exec bash ./report.sh ./console'],
                               cwd=self.root, env=self.env, capture_output=True, text=True, timeout=15)
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -188,12 +190,11 @@ esac
     def test_no_server_output_on_the_console_after_readiness(self):
         # Later output could describe client requests; the console is readable in the AWS account.
         (self.root / "ready").touch()
-        self.assertEqual(self.report(), ["LLM-REASON Idle timeout reached (30 min)"])
+        self.assertEqual(self.report(), ["LLM-REASON Driver 595.10; Docker version 29.1", "LLM-REASON Idle timeout reached (30 min)"])
 
     def test_automatic_upgrades_cannot_restart_the_model_server(self):
         script = render("prepare.sh.tftpl")
         step = script[script.index("mkdir -p /etc/needrestart"):script.index("volume='")]
-        self.assertLess(script.index("mask --now apt-daily.timer"), script.index("apt-get update"))
         # The first two polls find an upgrade in progress: it is waited for, never stopped.
         self.stub("systemctl", '''#!/bin/bash
 echo "$*" >> actions

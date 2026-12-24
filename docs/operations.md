@@ -16,6 +16,30 @@
 
 In the target member account, open IAM > Roles > Create role > AWS service > EC2. Attach only the AWS-managed policy `AmazonSSMManagedInstanceCore`, name the role (for example `sec-ai-eval-ssm-role`), and verify that the instance profile exists. The EC2 trust principal is `ec2.amazonaws.com`. Do not attach application, administrator, Bedrock, S3 or other data-plane permissions. Set `ssm_instance_profile` in the private infrastructure tfvars to the actual instance profile name (not ARN). The launching operator needs separately authorized `iam:PassRole`; this is not a permission granted to the guest. The preflight requires exactly the AWS-managed SSM core policy and no inline policies; neither unreadable policies nor extra permissions can be bypassed with generic acknowledgement. This checks attached policies, not the complete effective permission set or trust policy.
 
+### Termination from outside the guest (administrator creates one role)
+
+The timers inside the guest stop working if the guest hangs. Two controls outside it therefore exist for every instance, and Terraform creates and removes them with the instance:
+
+- **Deadline.** An EventBridge Scheduler entry terminates the instance 30 minutes after `max_runtime_hours`, counted from the plan.
+- **Hung guest.** A CloudWatch alarm terminates it after 15 failed EC2 instance status checks in a row, one per minute.
+
+The scheduler needs one IAM role. Replace `000000000000` with the account ID in copies of [termination-trust.json](iam/termination-trust.json) and [termination-policy.json](iam/termination-policy.json), then run once:
+
+~~~powershell
+aws iam create-role --profile YOUR_PROFILE --role-name sec-ai-eval-terminate --assume-role-policy-document file://private/termination-trust.json
+aws iam put-role-policy --profile YOUR_PROFILE --role-name sec-ai-eval-terminate --policy-name terminate-project-instance --policy-document file://private/termination-policy.json
+~~~
+
+Set `termination_role = "sec-ai-eval-terminate"` in the infrastructure tfvars. The role can only terminate instances with the project tag; preflight fails if it is missing, trusts anything else or allows more. The operator needs `iam:PassRole` for it, `scheduler:CreateSchedule`, `GetSchedule`, `ListSchedules` and `DeleteSchedule`, and `cloudwatch:PutMetricAlarm`, `DescribeAlarms`, `DeleteAlarms` and `TagResource`. The first alarm in an account also needs `iam:CreateServiceLinkedRole`.
+
+`status` shows `external_deadline` and `external_health` as `armed`, `MISSING` or `unknown`, and warns unless both are armed. `start` refuses a reviewed plan older than 15 minutes, because the Spot price and the outside deadline date from the plan.
+
+Set up an AWS Budgets alert once as well. It can arrive late and stops nothing.
+
+### Which AMI
+
+The guest installs nothing. The AMI must contain the NVIDIA driver, Docker and the NVIDIA container toolkit; a missing one stops the launch and appears in `launch-diagnostics`. Amazon's "Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 24.04)" is built for this and was used in the live session of 2026-12-24. Preflight prints the name and owner of the configured AMI. The guest records the installed versions, and `diagnostics -Remote` shows them.
+
 For existing storage, retain its AZ. Example infrastructure settings (review against the private configuration; do not copy credentials):
 
 ~~~hcl
@@ -61,7 +85,7 @@ Two further checks run before preflight, so nothing is paid for first:
 - **Context.** Claude Code needs at least 116384 tokens of server context, so `start` and `resume` refuse smaller profiles and `-Model auto` skips them. `-AllowSmallContext` accepts one for API or evaluation use only.
 - **Second deployment.** `NO_STATE` only means that this checkout has no state file, and `NO_STORAGE` that its state holds no model disk. If project-tagged instances or volumes already exist in eu-north-1, `start` stops instead of creating a second billable volume. Run it from the checkout that holds the state. `-AllowSecondDeployment` is for a reviewed separate deployment, such as the AZ migration in reliability.md.
 
-`llm.ps1 orphans` lists project-tagged instances, volumes, snapshots, security groups and launch templates that are missing from this checkout's state. It is read-only, exits 1 when it finds any, and covers eu-north-1 only.
+`llm.ps1 orphans` lists project-tagged instances, volumes, snapshots, security groups and launch templates, and schedules and alarms with the project's name prefix, that are missing from this checkout's state. It is read-only, exits 1 when it finds any, and covers eu-north-1 only.
 
 Terminal 1 (keep open):
 
@@ -101,6 +125,8 @@ Claude Code, its plugins and its tools always run on your PC; only the model run
 | Control | Default | Behavior |
 |---|---|---|
 | Hard runtime deadline | 8 h (`max_runtime_hours`) | Guest timer and persisted deadline; terminates regardless of activity |
+| Outside deadline | 30 min after the hard deadline | EventBridge Scheduler; works when the guest hangs |
+| Hung guest | 15 failed status checks | CloudWatch alarm; terminates the instance |
 | Inference idle, no SSM session | 30 min (`idle_timeout_minutes`) | No tokens processed and no open SSM session |
 | Inference idle, SSM session open | 120 min (`connected_idle_timeout_minutes`, max 480) | Tunnel/shell open but no tokens processed, e.g. long local tool runs |
 | Estimated per-launch compute | USD 5 (`session_compute_cap_usd`) | Terraform rejects Spot max price x deadline above it |
@@ -117,7 +143,7 @@ The per-session compute allowance is an estimate, not a cumulative spending limi
 
 ## Troubleshooting
 
-- `llm.ps1 diagnostics` checks local tools, AWS state, the tunnel port and runtime identity. `-Remote` adds guest service status, recent `local-llm` journal lines, GPU memory and disk usage via SSM Run Command (needs `ssm:SendCommand`; read-only commands).
+- `llm.ps1 diagnostics` checks local tools, AWS state, the tunnel port and runtime identity. `-Remote` adds guest service status, recent `local-llm` journal lines, GPU memory, the container restrictions and disk usage via SSM Run Command. It also lists the files on the model disk and marks those that no profile uses; it deletes nothing (needs `ssm:SendCommand`; read-only commands).
 - Port in use: another tunnel or a local proxy owns `localPort`. Change `localPort` in the config.
 - `launch_dry_run FAIL ... organization SCP`: the AWS Organization forbids this launch (for example a `DenySpotMarket` statement with `ec2:InstanceMarketType = spot`). A new role or user in the member account cannot override an SCP; only the organization administrator can change the policy or exempt the account. Decode the message from a failed call with `aws sts decode-authorization-message` to see the matched statement.
 - **Why did the server shut down?** Run `llm.ps1 launch-diagnostics` within about an hour. The guest writes a short reason to the EC2 console before it powers off, and server output is included only if the model never became ready. It needs `ec2:GetConsoleOutput`.

@@ -58,7 +58,7 @@ TimeoutStopSec=45s
 Restart=no
 ExecStartPre=-/usr/bin/docker rm -f local-llm
 EnvironmentFile=/opt/local-llm/template/server.env
-ExecStart=/usr/bin/docker run --rm --name local-llm --gpus all --security-opt no-new-privileges --cap-drop ALL --pids-limit 512 --log-opt max-size=10m --log-opt max-file=3 -p 127.0.0.1:8080:8080 -v /models:/models:ro -v /opt/local-llm/template:/template:ro ${image} -m /models/${model_filename} --alias ${model_alias} --host 0.0.0.0 --port 8080 ${server_flags} --ctx-size ${context_size} --n-gpu-layers ${gpu_layers} --reasoning ${reasoning} $TEMPLATE_ARGS
+ExecStart=/usr/bin/docker run --rm --name local-llm --gpus all --security-opt no-new-privileges --cap-drop ALL --user 65534:65534 --read-only --tmpfs /tmp:size=64m,noexec,nosuid $MEMORY_ARGS --pids-limit 512 --log-opt max-size=10m --log-opt max-file=3 -p 127.0.0.1:8080:8080 -v /models:/models:ro -v /opt/local-llm/template:/template:ro ${image} -m /models/${model_filename} --alias ${model_alias} --host 0.0.0.0 --port 8080 ${server_flags} --ctx-size ${context_size} --n-gpu-layers ${gpu_layers} --reasoning ${reasoning} $TEMPLATE_ARGS
 ExecStartPost=/opt/local-llm/ready.sh
 ExecStop=-/usr/bin/docker stop -t 30 local-llm
 [Install]
@@ -154,37 +154,7 @@ AccuracySec=5s
 [Install]
 WantedBy=timers.target
 UNIT
-cat > /opt/local-llm/spot-check.sh <<'SPOT'
-#!/bin/bash
-set -euo pipefail
-# No AWS credentials or API permissions; IMDSv2 only, no proxy.
-if [[ -e /run/local-llm-spot-notice ]]; then
-  # Retry termination if the prior poweroff request did not complete.
-  systemctl --no-block start local-llm-terminate.service
-  exit 0
-fi
-base=http://169.254.169.254/latest
-token=$(curl --noproxy '*' -fsS --connect-timeout 1 --max-time 2 -X PUT \
-  -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' "$base/api/token") || exit 1
-[[ -n "$token" ]] || exit 1
-body=$(mktemp)
-trap 'rm -f -- "$body"' EXIT
-code=$(curl --noproxy '*' -sS --connect-timeout 1 --max-time 2 \
-  -H "X-aws-ec2-metadata-token: $token" -o "$body" -w '%%{http_code}' "$base/meta-data/spot/instance-action") || exit 1
-[[ "$code" != 404 ]] || exit 0
-[[ "$code" == 200 ]] || exit 1
-# A valid interruption notice requires action and time.
-action=$(python3 -c 'import json,sys; d=json.load(sys.stdin); a=d.get("action"); sys.exit(1) if a not in ("terminate","stop","hibernate") or not d.get("time") else print(a)' < "$body") || exit 1
-touch /run/local-llm-spot-notice
-logger -t local-llm "Spot interruption: $action; stopping workload"
-# Best effort only: no force detach, no new compute. Stop both units before syncing.
-timeout 55s systemctl stop local-llm.service local-llm-prepare.service || true
-if mountpoint -q /models; then
-  timeout 10s sync -f /models || true
-fi
-systemctl --no-block start local-llm-terminate.service
-SPOT
-chmod 0755 /opt/local-llm/spot-check.sh
+# spot-check.sh is the first thing prepare.sh writes; until then the timer below only retries.
 cat > /etc/systemd/system/local-llm-spot.service <<'UNIT'
 [Unit]
 Description=Poll EC2 Spot interruption notice

@@ -40,7 +40,7 @@ Keep the public repository free of corporate identifiers, account-specific setti
 
 - Authenticate using the organization's approved AWS CLI login/SSO profile. Do not copy temporary credentials or long-lived access keys into GitHub.
 - Copy terraform.tfvars.example to terraform.tfvars (ignored), or keep the real file outside this repository and pass -var-file explicitly on every plan.
-- Required account-specific fields: expected_account_id, aws_profile, subnet_id, ssm_instance_profile. VPC is derived from the subnet; no separate VPC ID is required.
+- Required account-specific fields: expected_account_id, aws_profile, subnet_id, ssm_instance_profile, termination_role ([one-time setup](docs/operations.md#termination-from-outside-the-guest-administrator-creates-one-role)). VPC is derived from the subnet; no separate VPC ID is required.
 - Back up the private configuration in an approved password manager secure note, encrypted storage or an authorized private repository. Do not store AWS session caches in Git.
 - Keep Terraform state and plans in restricted, encrypted storage; back up state securely. For shared or repeatable deployments, use an approved private encrypted S3 backend with versioning and locking, configured outside the public source tree. Do not commit state even to a private repository.
 - GitHub Actions deployment is not enabled. If approved later, use AWS OIDC with a dedicated least-privilege role and restricted GitHub environment, not static AWS keys. Account-specific environment secrets and Terraform backend configuration should be managed separately; never expose them to untrusted pull request code.
@@ -68,10 +68,10 @@ Set compute_enabled=true only when authorized and ready. Before enabling compute
 
 ~~~powershell
 $m = Get-Content .\private\model.tfvars.json -Raw | ConvertFrom-Json
-.\preflight.ps1 -Profile YOUR_PROFILE -ExpectedAccountId APPROVED_ACCOUNT_ID -SubnetId subnet-REPLACE -InstanceProfile APPROVED_PROFILE -AmiId APPROVED_AMI -ModelUrl $m.model_url -ModelSha256 $m.model_sha256 -Image $m.llama_image -ModelSizeBytes $m.model_size_bytes -ModelParts $m.model_parts -MinHostRamMib $m.min_host_ram_mib -MinGpuVramMib $m.min_gpu_vram_mib
+.\preflight.ps1 -Profile YOUR_PROFILE -ExpectedAccountId APPROVED_ACCOUNT_ID -SubnetId subnet-REPLACE -InstanceProfile APPROVED_PROFILE -TerminationRole APPROVED_ROLE -AmiId APPROVED_AMI -ModelUrl $m.model_url -ModelSha256 $m.model_sha256 -Image $m.llama_image -ModelSizeBytes $m.model_size_bytes -ModelParts $m.model_parts -MinHostRamMib $m.min_host_ram_mib -MinGpuVramMib $m.min_gpu_vram_mib
 ~~~
 
-For nondefault instance, storage, price, runtime or public IP settings, pass the corresponding options. Exit 1 = FAIL; exit 2 = UNKNOWN requiring review; exit 0 = checks passed or unknowns explicitly acknowledged. Account, instance type, memory, offering, total quota, subnet, AMI, profile and launch dry-run checks must pass even with -AcknowledgeUnverifiedChecks. The launch dry run (`ec2 run-instances --dry-run` with the planned Spot, IMDS, profile, public IP, encrypted root volume and tags) is the only preflight check that sees organization SCPs; IAM policy simulation does not. Only use that switch after independent review of the remaining UNKNOWN checks. This is a read-only check, not an authorization or capacity guarantee.
+For nondefault instance, storage, price, runtime or public IP settings, pass the corresponding options. Exit 1 = FAIL; exit 2 = UNKNOWN requiring review; exit 0 = checks passed or unknowns explicitly acknowledged. Account, instance type, memory, offering, total quota, subnet, AMI, profile, termination role and launch dry-run checks must pass even with -AcknowledgeUnverifiedChecks. The launch dry run (`ec2 run-instances --dry-run` with the planned Spot, IMDS, profile, public IP, encrypted root volume and tags) is the only preflight check that sees organization SCPs; IAM policy simulation does not. Only use that switch after independent review of the remaining UNKNOWN checks. This is a read-only check, not an authorization or capacity guarantee.
 
 ~~~powershell
 terraform init
@@ -112,7 +112,7 @@ For diagnostics use `llm.ps1 diagnostics -Remote`, or an authorized SSM session 
 
 ## Synthetic security evaluation (v0.6)
 
-The bundled 24-case pilot evaluates candidate-finding triage across eight security domains. It supports a completely offline plan, deterministic fixture scoring, per-category metrics, repeated trials and private append-only JSONL reports. It does not execute generated tools or scan real systems.
+The bundled 24-case pilot evaluates candidate-finding triage across eight security domains; a second set of 21 tasks covers prompt injection, code review, tool selection and long context. With `--local` it runs against the model on this PC. It supports a completely offline plan, deterministic fixture scoring, per-category metrics, repeated trials and private append-only JSONL reports. It does not execute generated tools or scan real systems.
 
 ~~~powershell
 python evaluate.py plan
@@ -136,7 +136,7 @@ python results.py dashboard --out private/dashboard-01.html
 Start-Process private/dashboard-01.html
 ~~~
 
-Python 3.9+; no inference, AWS calls or web server. The importer validates the current bundled dataset, reconstructs metrics and separates comparison cohorts; incomplete results require explicit opt-in. See [Observability and Reporting](docs/observability-reporting.md) for recovery, latency, cost and interpretation limitations.
+Python 3.9+; no inference, AWS calls or web server. The importer validates the registered datasets, reconstructs metrics and separates comparison cohorts; incomplete results require explicit opt-in. See [Observability and Reporting](docs/observability-reporting.md) for recovery, latency, cost and interpretation limitations.
 
 ## Release candidate and validation gates (v1.0)
 

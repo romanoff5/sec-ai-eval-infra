@@ -432,7 +432,13 @@ class OperatorTests(unittest.TestCase):
         self.assertIn("${server_flags}", (ROOT / "bootstrap.sh.tftpl").read_text(encoding="utf-8"))
 
     def test_options_fingerprint(self):
+        plain = llm_local.server_command("srv", "m.gguf", self.PROFILE, 8081)
+        tuned = llm_local.server_command("srv", "m.gguf", {**self.PROFILE, "runtime_options": {"kv_type": "f16"}}, 8081)
+        self.assertEqual([x for x in tuned if x not in plain], ["f16", "f16"])
+        self.assertGreater(tuned.index("f16"), tuned.index("q8_0"))  # llama-server uses the last value.
+        self.assertEqual(plain, llm_local.server_command("srv", "m.gguf", {**self.PROFILE, "runtime_options": {}}, 8081))
         base = llm_local.options_sha256(self.PROFILE, ["--threads", "8"], "template")
+        self.assertNotEqual(base, llm_local.options_sha256({**self.PROFILE, "runtime_options": {"threads": 8}}, ["--threads", "8"], "template"))
         self.assertEqual(base, llm_local.options_sha256(dict(self.PROFILE), ["--threads", "8"], "template"))
         for profile, extra, template in ((self.PROFILE, ["--threads", "8", "--moe-cache-fit"], "template"), (self.PROFILE, ["--threads", "8"], None),
                                          ({**self.PROFILE, "gpu_layers": "all"}, ["--threads", "8"], "template")):
@@ -459,6 +465,72 @@ class OperatorTests(unittest.TestCase):
             run()
             run()
         self.assertEqual(checks[-2:], ["full", "full"])
+
+    def disk(self):
+        """A home folder with used, unused and unfinished files, and a prompt cache."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        home = pathlib.Path(temp.name)
+        for folder in ("profiles", "models", "prompt-cache/keep"):
+            (home / folder).mkdir(parents=True)
+        (home / "c.json").write_text(json.dumps({"homeDir": str(home)}))
+        used, old = "a" * 64, "b" * 64
+        (home / "profiles/m.tfvars.json").write_text(json.dumps({"context_size": 131072, "model_size_bytes": 9, "model_sha256": used}))
+        for name in (f"{used}-00001-of-00002.gguf", f"{old}.gguf", f"{used}-00002-of-00002.gguf.part", f"{used}.gguf.corrupt.1"):
+            (home / "models" / name).write_bytes(b"x")
+        for name in ("p1.cache", "p2.cache", ".lock", "notes.txt", "keep/p3.cache"):
+            (home / "prompt-cache" / name).write_bytes(b"x")
+        return llm_local.Config(home / "c.json")
+
+    def test_memory_of_a_process(self):
+        before = local_process.resident_mib(os.getpid())
+        block = b"x" * (64 * 1024 ** 2)
+        self.assertGreater(local_process.resident_mib(os.getpid()), before + 32)
+        self.assertEqual(len(block), 64 * 1024 ** 2)
+        self.assertIsNone(local_process.resident_mib(2 ** 22 + 7))
+
+    def test_models_marks_files_no_profile_uses(self):
+        cfg = self.disk()
+        self.assertEqual({name: used for name, _, used in llm_local.model_files(cfg)}, {
+            "a" * 64 + "-00001-of-00002.gguf": True, "b" * 64 + ".gguf": False,
+            "a" * 64 + "-00002-of-00002.gguf.part": False, "a" * 64 + ".gguf.corrupt.1": False})
+        before = sorted(p for p in cfg.home.rglob("*"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            llm_local.models(cfg)
+        self.assertEqual(out.getvalue().count("NOT USED"), 3)
+        self.assertEqual(sorted(p for p in cfg.home.rglob("*")), before)
+
+    def test_clear_prompts_deletes_only_saved_conversations(self):
+        cfg = self.disk()
+        def files():
+            return {p.relative_to(cfg.home).as_posix() for p in cfg.home.rglob("*") if p.is_file()}
+        before, quiet = files(), contextlib.redirect_stdout(io.StringIO())
+        with quiet, patch("builtins.input", return_value="yes"), self.assertRaisesRegex(ValueError, "nothing deleted"):
+            llm_local.clear_prompts(cfg)
+        cfg.state.write_text(json.dumps({"process_id": 41, "started_utc": "t"}))
+        with patch.object(local_process, "process", return_value=("llama-server", "t")), patch("builtins.input", side_effect=AssertionError), \
+                self.assertRaisesRegex(ValueError, "stop first"):
+            llm_local.clear_prompts(cfg)
+        cfg.state.unlink()
+        self.assertEqual(files(), before)
+        with quiet, patch("builtins.input", return_value="DELETE"):
+            llm_local.clear_prompts(cfg)
+        self.assertEqual(before - files(), {"prompt-cache/p1.cache", "prompt-cache/p2.cache", "prompt-cache/.lock"})
+        with quiet, patch("builtins.input", side_effect=AssertionError):  # Nothing left: no question.
+            llm_local.clear_prompts(cfg)
+
+    def test_clear_prompts_refuses_a_linked_folder(self):
+        cfg = self.disk()
+        outside = cfg.home / "outside"
+        (cfg.home / "prompt-cache").rename(outside)
+        try:
+            (cfg.home / "prompt-cache").symlink_to(outside, target_is_directory=True)
+        except OSError:
+            self.skipTest("creating links needs a privilege on Windows")
+        with self.assertRaisesRegex(ValueError, "is a link"):
+            llm_local.clear_prompts(cfg)
+        self.assertTrue((outside / "p1.cache").exists())
 
     def test_prompt_cache_is_opt_in(self):
         self.assertEqual(llm_local.prompt_cache_args(self.cfg), [])

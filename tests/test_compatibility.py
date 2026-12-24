@@ -121,6 +121,16 @@ class ContractTests(unittest.TestCase):
     def test_stream_tool_json(self):
         self.assertEqual(tools_content(streamed_message(events("tool"), ALIAS)), [tool()])
 
+    def test_stream_overlapping_blocks(self):
+        # The order llama-server b13681 sends: the tool block starts before the text block stops.
+        first, second = events(), events("tool")
+        shifted = [dict(e, index=1) for e in second[1:-3]]
+        items = first[:-3] + shifted + [e for e in first if e["type"] == "content_block_stop"]
+        items += [dict(e, index=1) for e in second if e["type"] == "content_block_stop"] + second[-2:]
+        with self.assertRaisesRegex(ContractError, "invalid block start"):
+            streamed_message(items, ALIAS)
+        self.assertEqual(streamed_message(items, ALIAS, overlapping=True)["content"], [text(), tool()])
+
     def test_stream_rejects_truncation(self):
         with self.assertRaises(ContractError):
             streamed_message(events()[:-1], ALIAS)

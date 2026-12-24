@@ -3,7 +3,7 @@
 ## Scope and trust boundary
 The public catalog (models/registry.json) lists planning candidates and runtime profiles; none is a verified artifact or a recommendation to deploy. Use any GGUF, in one file or split into parts, from an approved Hugging Face repository with a compatible pinned official llama.cpp CUDA image. The operator must independently verify repository revision, artifact SHA256, exact bytes, license, model limits, architecture metadata and image support. The local CLI validates syntax and consistency, not authenticity. No downloads, AWS calls, credentials or automatic deploys from the CLI.
 
-Current scope: one NVIDIA GPU, x86_64, GGUF in one file or 2-16 parts, one inference slot, q8_0 K/V cache. Multi-GPU tensor splitting, vLLM and other engines are deferred. The example manifest intentionally contains invalid placeholders. Do not treat Qwen candidate names as verified file listings.
+Current scope: one NVIDIA GPU, x86_64, GGUF in one file or 2-16 parts, one inference slot, q8_0 K/V cache unless the profile sets another. Multi-GPU tensor splitting, vLLM and other engines are deferred. The example manifest intentionally contains invalid placeholders. Do not treat Qwen candidate names as verified file listings.
 
 ## Profiles
 - quality-16k: Q8_0, 16384 tokens
@@ -18,7 +18,7 @@ Current scope: one NVIDIA GPU, x86_64, GGUF in one file or 2-16 parts, one infer
 
 Claude Code needs at least 116384 tokens of server context, so only the 128k profiles work with `llm.ps1 claude`. The smaller profiles are for API and evaluation use; `llm.ps1 start` refuses them without `-AllowSmallContext`.
 
-Quantization describes model weights, not the KV cache. All profiles retain q8_0 K/V. The declared model context limit must cover the selected profile.
+Quantization describes model weights, not the KV cache. All profiles use q8_0 K/V unless `kv_type` is set. The declared model context limit must cover the selected profile.
 
 ## Private workflow (PowerShell)
 1. Use the approved AWS account/profile and obtain actual nominal instance specs from EC2 describe-instance-types. Allow headroom for OS, driver and existing workloads; the CLI takes operator-supplied available hardware assumptions in MiB (RAM/VRAM) and GiB (disk).
@@ -47,6 +47,38 @@ python model_manager.py export --manifest private/model.manifest.json --profile 
 ~~~
 
 FULL_GPU_ESTIMATE selects gpu_layers=all. HYBRID_REVIEW selects gpu_layers=auto only after explicit --allow-hybrid during export. REJECT never exports. A hybrid estimate does not establish a viable layer placement or performance. The output cannot overwrite an existing file, cannot be an auto-loaded tfvars file and never sets compute_enabled or account fields. Use a fresh output filename for a different profile.
+
+## Runtime options
+
+A profile can carry `runtime_options`, which set the llama-server options below in both modes. Without them the server command stays as it is. The names and ranges are in [runtime-options.json](../models/runtime-options.json); a wrong name or value is refused at export, at `llm_local.py start` and in the Terraform plan.
+
+| Option | llama-server flag | Values |
+|---|---|---|
+| `batch_size`, `ubatch_size` | `--batch-size`, `--ubatch-size` | 32-16384, 32-8192 |
+| `threads` | `--threads` | 1-256 |
+| `kv_type` | `--cache-type-k` and `--cache-type-v` | `f16`, `q8_0` (default), `q4_0` |
+| `cpu_moe_layers` | `--n-cpu-moe` | 1-512; more than the model has means all |
+| `prompt_cache_ram_mib` | `--cache-ram` | 0-65536 (llama-server uses 8192 by default) |
+
+Set them during export, so that the sizing takes them into account:
+
+~~~powershell
+python model_manager.py export --manifest MANIFEST --profile performance-128k --ram-mib 48000 --vram-mib 8188 --disk-gib 150 --allow-hybrid --option cpu_moe_layers=512 --option threads=8 --out PROFILE.tfvars.json
+~~~
+
+`kv_type` changes the KV estimate. For `kv.kind=manual`, state `bytes_per_token` for q8_0: `f16` scales it up, and `q4_0` is not credited. `cpu_moe_layers` always counts as partial offload and needs `--allow-hybrid`. A changed option runs the full API suite again before the next session. Quality and speed of a new combination still need a live check.
+
+## Updating llama.cpp
+
+Local mode pins a build in [local-runtime.json](../models/local-runtime.json); AWS pins a container image digest in each manifest. Use the same build for both. Container images are published about once a day, so most builds have none; look for a `server-cuda-bNNNNN` tag first.
+
+1. Put the new build and its checksums into `models/local-runtime.json`, then run `llm_local.py fetch`. The previous build stays in `homeDir\runtime-bNNNNN`.
+2. Run `llm_local.py start`, `wait`, and `verify` three times. Then set `"reasoning": "auto"` in a copy of the profile and repeat. Every check must pass each time; `multiple_tools` also fails on duplicated tool calls.
+3. Do one coding task with `llm_local.py claude`.
+4. Export the AWS profiles again with the digest of the same build, and run the API suite in the next approved session.
+5. To go back, restore `models/local-runtime.json` from Git. The old build is still on disk, so nothing is downloaded.
+
+Keep thinking off unless every run with it on passed.
 
 ## Split models (manifest schema 2)
 Large models are often published as several files named `<name>-0000N-of-0000M.gguf`. Copy models/manifest.split.example.json and list every part in order, each with its own SHA256 and exact size. Schema 1 manifests and existing single-file profiles are unchanged.

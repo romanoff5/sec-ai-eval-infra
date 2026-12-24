@@ -1,0 +1,11 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "ec2:TerminateInstances",
+      "Resource": "arn:aws:ec2:eu-north-1:000000000000:instance/*",
+      "Condition": { "StringEquals": { "aws:ResourceTag/Project": "sec-ai-eval-infra" } }
+    }
+  ]
+}

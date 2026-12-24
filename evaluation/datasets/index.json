@@ -1,0 +1,15 @@
+[
+  {
+    "dataset_id": "security-review-pilot-v1",
+    "file": "security-review-v1.json",
+    "scoring": 1,
+    "sha256": "1607bb58e9db7b477d9d8aa1e72def61baad3a42ded13810788361695eb3d4ad",
+    "crlf_sha256": "02b1f5da9653a4f8a7b73b37984899553421bead459a0417346eb244604c53c8"
+  },
+  {
+    "dataset_id": "security-tasks-v1",
+    "file": "security-tasks-v1.json",
+    "scoring": 2,
+    "sha256": "48e566a39ddbcf998cc542a3ba7b57dc256b89cb3bd6e53cea72a37edc4c3e89"
+  }
+]

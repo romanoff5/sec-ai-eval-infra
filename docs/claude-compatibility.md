@@ -69,6 +69,21 @@ Not tested: a real Spot interruption, the deadline and idle shutdown, a hung gue
 
 The full Qwen4 Cyber Q4_K_M build on AWS (image b13642) usually answers a request for two tool calls with one call, and makes the second after the first result. The calls are correct and the task finishes, but an agent needs more steps. The stock model with the Cyber adapter made both calls in one reply locally. `multiple_tools` therefore accepts both calls in one reply or in consecutive replies. Each tool must still be called exactly once with the right value, so the duplicated calls described above still fail.
 
+## llama.cpp b13681 (live in local mode, 2026-12-25)
+
+Qwen4 Cyber Q4_K_M at 196608 tokens on the workstation, synthetic prompts. The container image of this build has not been run on AWS yet.
+
+| Test | Thinking off | Thinking on |
+|---|---|---|
+| API suite, three runs | 7 of 7 each time | `streaming` failed each time with `invalid block start` |
+| Tool checks run separately, three times | Part of the suite | Plain and multiple tool calls passed, each made once; the streamed tool call failed with the same error |
+| Coding task in Claude Code | Passed; test file unchanged | Not run |
+| 21 tasks of `security-tasks-v1` | 18 passed | Not run |
+
+Thinking stays off. The duplicated calls of b12855 did not appear in these runs; the stream order is still wrong.
+
+The wrong order also occurs with thinking off, when a reply has text and then a tool call: the tool block starts before the text block stops. b13645 sends the same order for the same request. The API suite does not show it, because its tool prompts produce no text first. Claude Code completed its coding tasks anyway, with b13681 here and b13642 on AWS.
+
 ## Effort setting with thinking off (live finding, 2026-12-23)
 
 Claude Code sends `output_config.effort` and adaptive `thinking` with every request. The Qwen4 chat template rejects an effort level when thinking is off, so every request failed with HTTP 500. When the server reasoning mode is `off`, `claude-local.ps1` now sets `CLAUDE_CODE_EFFORT_LEVEL=unset` and `MAX_THINKING_TOKENS=0`, which removes both fields. Tested in local mode with Qwen4-35B-A3B; not yet run against AWS.

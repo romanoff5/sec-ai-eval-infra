@@ -195,7 +195,8 @@ function Get-TerraformVarArgs($c, [string]$ModelFile, [bool]$ComputeOn) {
     $az = Get-AuthorizedAz $infra
     # Infrastructure identity and placement are operator-owned, not model-profile overrides.
     $tfVarArgs += @("-var=expected_account_id=$($c.expectedAccountId)", "-var=aws_profile=$($c.profile)",
-        "-var=authorized_az=$az", "-var=subnet_id=$($infra['subnet_id'])", "-var=ssm_instance_profile=$($infra['ssm_instance_profile'])")
+        "-var=authorized_az=$az", "-var=subnet_id=$($infra['subnet_id'])", "-var=ssm_instance_profile=$($infra['ssm_instance_profile'])",
+        "-var=termination_role=$($infra['termination_role'])")
     if ($ComputeOn) {
         if (-not $c.amiId -or $c.amiId -notmatch '^ami-[a-f0-9]{8,17}$') { Fail 'Config amiId (immutable, reviewed AMI ID) is required for compute' }
         $tfVarArgs += "-var=ami_id=$($c.amiId)"
@@ -222,6 +223,9 @@ function Invoke-Status($c, [switch]$Quiet) {
     $s = ($json | Out-String | ConvertFrom-Json)
     if (-not $Quiet) {
         $s | Format-List | Out-Host
+        if (@($s.external_deadline, $s.external_health) | Where-Object { $_ -in @('MISSING','unknown') }) {
+            Write-Warning 'Termination from outside the guest is not confirmed; only the timers inside the guest limit the cost. Run llm.ps1 stop if you do not need the instance.'
+        }
         if (-not (Test-StateBackedUp $c)) { Write-Warning "The current Terraform state has no copy in $(Get-StateBackupDir $c). The next start or stop makes one." }
     }
     return $s.status
@@ -243,21 +247,24 @@ function Get-RetainedResources {
 
 # Read-only inventory by the provider's default Project tag. Any failed query stops the caller:
 # an incomplete inventory must not be mistaken for an empty account.
-function Get-ProjectResources($c, [string[]]$Types = @('instance','volume','snapshot','security-group','launch-template')) {
+function Get-ProjectResources($c, [string[]]$Types = @('instance','volume','snapshot','security-group','launch-template','schedule','alarm')) {
     $aws = @('--region','eu-north-1','--profile',$c.profile,'--output','json','--no-cli-pager')
     $identity = aws sts get-caller-identity @aws | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or $identity.Account -ne $c.expectedAccountId) { Fail 'Cannot verify approved AWS account' }
     $tag = 'Name=tag:Project,Values=sec-ai-eval-infra'
     foreach ($type in $Types) {
         $query = switch ($type) {
-            'instance'        { @('describe-instances','--filters',$tag,'Name=instance-state-name,Values=pending,running,stopping,stopped') }
-            'volume'          { @('describe-volumes','--filters',$tag) }
-            'snapshot'        { @('describe-snapshots','--owner-ids','self','--filters',$tag) }
-            'security-group'  { @('describe-security-groups','--filters',$tag) }
-            'launch-template' { @('describe-launch-templates','--filters',$tag) }
+            'instance'        { @('ec2','describe-instances','--filters',$tag,'Name=instance-state-name,Values=pending,running,stopping,stopped') }
+            'volume'          { @('ec2','describe-volumes','--filters',$tag) }
+            'snapshot'        { @('ec2','describe-snapshots','--owner-ids','self','--filters',$tag) }
+            'security-group'  { @('ec2','describe-security-groups','--filters',$tag) }
+            'launch-template' { @('ec2','describe-launch-templates','--filters',$tag) }
+            # Schedules have no tags, so both are found by the name prefix used in main.tf.
+            'schedule'        { @('scheduler','list-schedules','--name-prefix','sec-ai-eval-') }
+            'alarm'           { @('cloudwatch','describe-alarms','--alarm-name-prefix','sec-ai-eval-') }
             default           { Fail "Unknown resource type: $type" }
         }
-        $raw = aws ec2 @query @aws
+        $raw = aws @query @aws
         if ($LASTEXITCODE -ne 0) { Fail "Cannot list project resources ($type); inventory incomplete" }
         $r = $raw | ConvertFrom-Json
         switch ($type) {
@@ -266,6 +273,8 @@ function Get-ProjectResources($c, [string[]]$Types = @('instance','volume','snap
             'snapshot'        { $r.Snapshots | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Type = $type; Id = $_.SnapshotId; State = $_.State; Detail = "$($_.VolumeSize) GiB source" } } }
             'security-group'  { $r.SecurityGroups | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Type = $type; Id = $_.GroupId; State = 'n/a'; Detail = 'not billed' } } }
             'launch-template' { $r.LaunchTemplates | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Type = $type; Id = $_.LaunchTemplateId; State = 'n/a'; Detail = 'not billed' } } }
+            'schedule'        { $r.Schedules | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Type = $type; Id = "$($_.GroupName)/$($_.Name)"; State = $_.State; Detail = 'terminates one instance' } } }
+            'alarm'           { $r.MetricAlarms | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Type = $type; Id = $_.AlarmName; State = $_.StateValue; Detail = 'terminates one instance' } } }
         }
     }
 }
@@ -301,7 +310,7 @@ function Invoke-Preflight($c, [string]$ModelFile) {
     $p = @{
         Profile = $c.profile; ExpectedAccountId = $c.expectedAccountId
         SubnetId = $infra['subnet_id']; InstanceProfile = $infra['ssm_instance_profile']; AmiId = $c.amiId
-        AuthorizedAz = (Get-AuthorizedAz $infra)
+        AuthorizedAz = (Get-AuthorizedAz $infra); TerminationRole = [string]$infra['termination_role']
         ModelUrl = $m.model_url; ModelSha256 = $m.model_sha256; Image = $m.llama_image
         ModelParts = @($m.model_parts | Where-Object { $_ })
         ModelSizeBytes = [long]$m.model_size_bytes; MinHostRamMib = [int]$m.min_host_ram_mib; MinGpuVramMib = [int]$m.min_gpu_vram_mib
@@ -333,14 +342,16 @@ function New-ReviewedPlan($c, [string]$ModelFile, [bool]$ComputeOn) {
     if ($LASTEXITCODE -ne 0) { Fail 'Cannot read saved plan' }
     $changes = @($plan.resource_changes | Where-Object { -not ($_.change.actions.Count -eq 1 -and $_.change.actions[0] -eq 'no-op') })
     $problems = [System.Collections.Generic.List[string]]::new()
+    # Everything that exists only while compute is on.
+    $computeTypes = @('aws_instance','aws_volume_attachment','aws_launch_template','aws_scheduler_schedule','aws_cloudwatch_metric_alarm')
     foreach ($rc in $changes) {
         $acts = $rc.change.actions -join ','
         Write-Host ("  {0,-16} {1}" -f $acts, $rc.address)
         if ($rc.type -eq 'aws_ebs_volume' -and $rc.change.actions -contains 'delete') { $problems.Add("model volume would be deleted/replaced: $($rc.address)") }
         if ($rc.type -eq 'aws_ebs_volume' -and $rc.change.actions -contains 'update') { $problems.Add("model volume would be modified: $($rc.address)") }
-        if ($ComputeOn -and $rc.change.actions -contains 'delete' -and $rc.type -notin @('aws_instance','aws_volume_attachment','aws_launch_template')) { $problems.Add("unexpected deletion: $($rc.address)") }
+        if ($ComputeOn -and $rc.change.actions -contains 'delete' -and $rc.type -notin $computeTypes) { $problems.Add("unexpected deletion: $($rc.address)") }
         if (-not $ComputeOn -and $rc.change.actions -contains 'create') { $problems.Add("stop plan would create: $($rc.address)") }
-        if (-not $ComputeOn -and $rc.change.actions -contains 'delete' -and $rc.type -notin @('aws_instance','aws_volume_attachment','aws_launch_template')) { $problems.Add("stop plan would delete: $($rc.address)") }
+        if (-not $ComputeOn -and $rc.change.actions -contains 'delete' -and $rc.type -notin $computeTypes) { $problems.Add("stop plan would delete: $($rc.address)") }
     }
     if ($changes.Count -eq 0) { Write-Host '  (no changes)' }
     if ($problems.Count -gt 0) {
@@ -355,6 +366,13 @@ function Confirm-Paid([string]$Word, [string]$Summary, [switch]$AllowYes) {
     if ($AllowYes -and $Yes) { return }
     $answer = Read-Host "Type $Word to apply this exact saved plan (anything else aborts)"
     if ($answer -cne $Word) { Fail 'Not confirmed; nothing applied' }
+}
+
+# The Spot price check and the outside deadline both date from the moment the plan was made.
+function Assert-FreshPlan([string]$File, [int]$Minutes = 15) {
+    if ((Get-Item -LiteralPath $File).LastWriteTimeUtc -lt [datetime]::UtcNow.AddMinutes(-$Minutes)) {
+        Fail "The reviewed plan is older than $Minutes minutes; nothing applied. Run start again."
+    }
 }
 
 # Terraform state is one local file. Keep a dated copy of every version; nothing is deleted here.
@@ -507,14 +525,16 @@ Paid launch review
   instance      : $(Get-Setting $infra $m 'instance_type' 'g7.4xlarge') $(if ($market -eq 'on-demand') { "ON-DEMAND, reviewed price `$$price/h" } else { "one-time Spot, max `$$price/h" })
   placement     : $(Get-AuthorizedAz $infra)
   create timeout: $(Get-Setting $infra $m 'instance_create_timeout_minutes' 5) min waiting for a created instance; capacity errors fail after 3 provider retries
-  limits        : hard deadline ${hours}h; idle ${idle} min (${connectedIdle} min while an SSM session is open)
+  limits        : hard deadline ${hours}h, enforced from outside 30 min later; idle ${idle} min (${connectedIdle} min while an SSM session is open)
   max compute   : `$$([Math]::Round($price * $hours, 2)) for this launch (estimate; EBS, transfer and snapshots extra)
   plan          : $($reviewed.File) ($($reviewed.Changes) resource changes)
 "@
     Confirm-Paid 'START' $summary
+    Assert-FreshPlan $reviewed.File
     Invoke-Apply $c $reviewed.File
     Write-Step 'waiting for EC2, EBS attachment and SSM (read-only polling)'
     if (Wait-SsmReady $c) {
+        Invoke-Status $c | Out-Null  # Shows whether both outside controls are armed.
         Write-Host 'Next: llm.ps1 connect (keep open), then in another terminal: llm.ps1 wait; llm.ps1 claude' -ForegroundColor Green
     }
 }
@@ -542,6 +562,15 @@ function Invoke-Claude($c) {
     if ($c.claudeConfigDir) { $p.ClaudeConfigDir = [string]$c.claudeConfigDir }
     if ($FullCheck) { $p.FullCheck = $true }
     & (Join-Path $Root 'claude-local.ps1') @p
+}
+
+# Files on the model disk, from the guest's "MODEL-FILE <bytes> <name>" lines. Nothing is deleted.
+function Get-ModelDiskReport([string]$Text, [string[]]$KnownIds) {
+    foreach ($m in [regex]::Matches($Text, '(?m)^MODEL-FILE ([0-9]+) (\S+)\s*$')) {
+        $name = $m.Groups[2].Value
+        $used = $name -cmatch '^([a-f0-9]{64})(-[0-9]{5}-of-[0-9]{5})?[.]gguf$' -and $KnownIds -contains $Matches[1]
+        [pscustomobject]@{ GiB = [Math]::Round([long]$m.Groups[1].Value / 1GB, 1); Profile = $(if ($used) { 'used' } else { 'NOT USED' }); File = $name }
+    }
 }
 
 function Invoke-Models($c) {
@@ -585,7 +614,8 @@ function Invoke-Diagnostics($c) {
         $cmds = @('systemctl --no-pager --lines=0 status local-llm-prepare local-llm local-llm-watchdog.timer local-llm-deadline.timer',
             'journalctl --no-pager -o short-iso -n 60 -u local-llm-prepare -u local-llm -t local-llm',
             'nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv',
-            'df -h /models; ls -la /models | head -20; free -m',
+            'df -h /models; find /models -maxdepth 1 -type f -printf "MODEL-FILE %s %f\n"; free -m',
+            'cat /var/lib/local-llm/versions; docker inspect --format "user {{.Config.User}} read-only {{.HostConfig.ReadonlyRootfs}} memory {{.HostConfig.Memory}}" local-llm; iptables -S DOCKER-USER; iptables -S INPUT',
             'cat /var/lib/local-llm/deadline; date +%s') | ForEach-Object { "{ $_ ; } 2>&1 | LC_ALL=C tr -cd '\11\12\40-\176' || true" }
         $paramJson = @{ commands = $cmds } | ConvertTo-Json -Compress
         $paramFile = Join-Path ([IO.Path]::GetTempPath()) ("llm-diag-" + [guid]::NewGuid().ToString('N') + '.json')
@@ -602,6 +632,9 @@ function Invoke-Diagnostics($c) {
                 if ($inv -and $inv.Status -notin @('Pending','InProgress','Delayed')) { break }
             }
             Write-Host $inv.StandardOutputContent
+            $known = @(Get-ChildItem -LiteralPath $c.modelsDir -Filter '*.tfvars.json' -File | ForEach-Object { [string](Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json).model_sha256 })
+            Write-Step 'Model disk: files compared with your model profiles'
+            Get-ModelDiskReport ([string]$inv.StandardOutputContent) $known | Format-Table -AutoSize | Out-Host
             if ($inv.StandardErrorContent) { Write-Host $inv.StandardErrorContent -ForegroundColor DarkYellow }
         } finally { Remove-Item -LiteralPath $paramFile -Force -ErrorAction SilentlyContinue }
     }

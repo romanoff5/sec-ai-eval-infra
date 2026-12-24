@@ -33,6 +33,21 @@ function Invoke-AwsJson([string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw 'AWS read-only query failed' }
     $raw | ConvertFrom-Json
 }
+# The two controls in main.tf that terminate the instance from outside. A failed query is not a
+# missing control, and it must not hide the state of the instance.
+function Get-ExternalControl([string]$Id, [string]$Kind) {
+    try {
+        if ($Kind -eq 'deadline') {
+            $name = "sec-ai-eval-deadline-$Id"
+            $on = (Invoke-AwsJson @('scheduler','list-schedules','--name-prefix',$name)).Schedules | Where-Object { $_.Name -eq $name -and $_.State -eq 'ENABLED' }
+        } else {
+            $name = "sec-ai-eval-hung-guest-$Id"
+            $on = (Invoke-AwsJson @('cloudwatch','describe-alarms','--alarm-names',$name)).MetricAlarms | Where-Object { $_.AlarmName -eq $name -and $_.ActionsEnabled }
+        }
+        if ($on) { return 'armed' }
+        return 'MISSING'
+    } catch { return 'unknown' }
+}
 $identity = Invoke-AwsJson @('sts','get-caller-identity')
 if ($identity.Account -ne $ExpectedAccountId) { throw 'AWS account mismatch; no resource queries made' }
 $result = [ordered]@{
@@ -41,6 +56,8 @@ $result = [ordered]@{
     volume_state = 'unknown'
     attachment_state = 'unknown'
     ssm = 'unknown'
+    external_deadline = 'n/a'
+    external_health = 'n/a'
     detail = ''
 }
 try {
@@ -85,6 +102,8 @@ try {
             $result.status = 'WAIT'
             $result.detail = 'Compute is not yet running.'
         } else {
+            $result.external_deadline = Get-ExternalControl $instanceId 'deadline'
+            $result.external_health = Get-ExternalControl $instanceId 'health'
             $attachments = @($v.Attachments | Where-Object { $_ })
             if ($attachments.Count -eq 1) { $result.attachment_state = $attachments[0].State }
             if ($i.Placement.AvailabilityZone -ne $v.AvailabilityZone -or

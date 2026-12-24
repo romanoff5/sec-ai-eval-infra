@@ -1,6 +1,16 @@
 # Changelog
 
 ## Unreleased — v1.1 groundwork
+- **Action needed before the next AWS launch:** an administrator creates one IAM role and `termination_role` is set in the infrastructure tfvars ([operations](docs/operations.md#termination-from-outside-the-guest-administrator-creates-one-role)). Preflight fails without it.
+- Added: two controls outside the guest terminate an instance whose own timers do not work: a scheduled deadline 30 minutes after `max_runtime_hours`, and an alarm on failed EC2 status checks. `status` shows both. Tested with mocked AWS only.
+- Changed: the guest installs no packages. The AMI must contain the NVIDIA driver, Docker and the container toolkit, and the guest records their versions. Changes user data; not run live yet.
+- Security: the inference container runs as a non-root user with a read-only filesystem and a memory limit, and cannot open connections. Changes user data; not run live yet.
+- Changed: `start` refuses a reviewed plan that is older than 15 minutes.
+- Added: `runtime_options` in a model profile set batch size, threads, KV type, MoE offload and prompt cache in both modes, within checked ranges. The sizing takes the KV type into account.
+- Added: `llm_local.py models` and `llm.ps1 diagnostics -Remote` list model files and mark those that no profile uses. `llm_local.py clear-prompts` deletes saved conversations after a confirmation.
+- Added: dataset registry and a second dataset with 21 tasks; `evaluate.py run --local` evaluates the model on this PC; time to first token and peak memory are measured. Journals made before still import with the same results.
+- Changed: local mode uses llama.cpp b13681. Tested live on Windows with thinking off; thinking stays off, because streaming still fails with it on. Run `llm_local.py fetch` once.
+- Fixed: the dataset hash depended on the line endings of the checkout, so a journal made on Windows could not be imported on Linux.
 - Security: the `fetch` web tool reads public addresses only. Before, it also read pages on this PC and the local network, without a permission prompt, so text on a web page could have made the model read an internal service. Redirects are checked too, and the system proxy is not used.
 - Added: `claudeConfigDir` in both private configs starts Claude Code with a separate settings folder instead of `--bare`, so plugins, agents, skills and MCP servers work with a self-hosted model. Routing evidence records the mode; reports taken with `--bare` do not cover it.
 - Fixed: the cached API check now also covers the server options and the chat template, and `llm_local.py vscode` uses it. Before, a changed option such as `--moe-cache-fit` could reuse an old PASS for 7 days. The next start runs the full check once.

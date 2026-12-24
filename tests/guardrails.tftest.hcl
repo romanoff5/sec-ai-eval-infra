@@ -12,6 +12,7 @@ variables {
   expected_account_id  = "123456789012"
   subnet_id            = "subnet-0123456789abcdef0"
   ssm_instance_profile = "mock-ssm"
+  termination_role     = "mock-terminate"
   ami_id               = "ami-0123456789abcdef0"
   model_url            = "https://huggingface.co/example/mock/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/model.gguf"
   model_filename       = "model.gguf"
@@ -25,7 +26,7 @@ variables {
 run "storage_only" {
   command = plan
   assert {
-    condition     = length(aws_instance.llm) == 0 && length(aws_volume_attachment.models) == 0 && length(aws_launch_template.llm) == 0
+    condition     = length(aws_instance.llm) == 0 && length(aws_volume_attachment.models) == 0 && length(aws_launch_template.llm) == 0 && length(aws_scheduler_schedule.deadline) == 0 && length(aws_cloudwatch_metric_alarm.hung_guest) == 0
     error_message = "Compute-disabled plan must not launch or attach compute."
   }
 }
@@ -39,6 +40,48 @@ run "pinned_compute" {
     condition     = length(aws_instance.llm) == 1 && length(aws_launch_template.llm) == 1 && aws_launch_template.llm[0].instance_initiated_shutdown_behavior == "terminate"
     error_message = "Pinned compute must use terminate on guest poweroff."
   }
+}
+
+run "external_termination_controls" {
+  command = plan
+  variables {
+    compute_enabled   = true
+    max_runtime_hours = 3
+  }
+  assert {
+    # The deadline is the guest limit plus 30 minutes, counted from the plan.
+    condition = (
+      timecmp("${substr(aws_scheduler_schedule.deadline[0].schedule_expression, 3, 19)}Z", timeadd(plantimestamp(), "210m")) <= 0 &&
+      timecmp("${substr(aws_scheduler_schedule.deadline[0].schedule_expression, 3, 19)}Z", timeadd(plantimestamp(), "205m")) >= 0
+    )
+    error_message = "The outside deadline must follow the guest deadline by 30 minutes."
+  }
+  assert {
+    condition = (
+      aws_scheduler_schedule.deadline[0].action_after_completion == "DELETE" &&
+      aws_scheduler_schedule.deadline[0].schedule_expression_timezone == "UTC" &&
+      aws_scheduler_schedule.deadline[0].target[0].arn == "arn:aws:scheduler:::aws-sdk:ec2:terminateInstances" &&
+      aws_scheduler_schedule.deadline[0].target[0].role_arn == "arn:aws:iam::123456789012:role/mock-terminate"
+    )
+    error_message = "The schedule must terminate through the reviewed role and remove itself."
+  }
+  assert {
+    condition = (
+      aws_cloudwatch_metric_alarm.hung_guest[0].metric_name == "StatusCheckFailed_Instance" &&
+      aws_cloudwatch_metric_alarm.hung_guest[0].treat_missing_data == "missing" &&
+      one(aws_cloudwatch_metric_alarm.hung_guest[0].alarm_actions) == "arn:aws:automate:eu-north-1:ec2:terminate"
+    )
+    error_message = "A hung guest must be terminated; missing data must not."
+  }
+}
+
+run "missing_termination_role" {
+  command = plan
+  variables {
+    compute_enabled  = true
+    termination_role = ""
+  }
+  expect_failures = [aws_instance.llm]
 }
 
 run "missing_checksum" {
@@ -261,6 +304,56 @@ run "reasoning_mode_is_restricted" {
     reasoning = "on"
   }
   expect_failures = [var.reasoning]
+}
+
+run "default_server_command_is_unchanged" {
+  command = plan
+  variables {
+    compute_enabled = true
+  }
+  assert {
+    condition     = join(" ", local.server_args) == "--cors-origins localhost --no-ui --no-slots --parallel 1 --metrics --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --jinja"
+    error_message = "Without runtime_options the server command must stay the same."
+  }
+}
+
+run "runtime_options_reach_the_server" {
+  command = plan
+  variables {
+    compute_enabled = true
+    runtime_options = { threads = 8, kv_type = "f16", ubatch_size = 2048 }
+  }
+  assert {
+    condition     = endswith(join(" ", local.server_args), "--jinja --cache-type-k f16 --cache-type-v f16 --threads 8 --ubatch-size 2048")
+    error_message = "Options must follow the common flags, sorted by name as in model_manager.py."
+  }
+}
+
+run "runtime_option_out_of_range" {
+  command = plan
+  variables {
+    compute_enabled = true
+    runtime_options = { batch_size = 16385 }
+  }
+  expect_failures = [aws_instance.llm]
+}
+
+run "runtime_option_unknown" {
+  command = plan
+  variables {
+    compute_enabled = true
+    runtime_options = { host = "0.0.0.0" }
+  }
+  expect_failures = [aws_instance.llm]
+}
+
+run "runtime_option_injection" {
+  command = plan
+  variables {
+    compute_enabled = true
+    runtime_options = { kv_type = "q8_0 --host 0.0.0.0" }
+  }
+  expect_failures = [aws_instance.llm]
 }
 
 run "split_model_plans" {

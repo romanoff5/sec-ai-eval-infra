@@ -115,16 +115,64 @@ class BootstrapTests(unittest.TestCase):
                 entry = struct.pack("<Q", len(chat_template.KEY)) + chat_template.KEY + struct.pack("<IQ", 8, len(data)) + data
                 (root / "models" / VALUES["model_filename"]).write_bytes((b"GGUF" if template else b"BAD!") + entry)
                 text = step.replace("/opt/local-llm", "./opt").replace("/models/", "./models/")
-                text = "set -euo pipefail\nlogger() { echo \"$@\" >> log; }\npython3() { \"$PY\" \"$@\"; }\n" + text
+                text = "set -euo pipefail\ncontainer_mib=41000\nlogger() { echo \"$@\" >> log; }\npython3() { \"$PY\" \"$@\"; }\n" + text
                 (root / "s.sh").write_bytes(text.encode("utf-8"))
                 done = subprocess.run([bash_path(), "./s.sh"], cwd=tmp, env=dict(os.environ, PY=sys.executable), capture_output=True, text=True, timeout=60)
                 # Even an unreadable model must not fail this step: that would end a paid session.
                 self.assertEqual(done.returncode, 0, done.stderr)
-                self.assertEqual((root / "opt/template/server.env").read_text(), expected)
+                self.assertEqual((root / "opt/template/server.env").read_text(), expected + "MEMORY_ARGS=--memory 41000m\n")
                 self.assertEqual((root / "log").exists(), template is None)
         unit = render()
         self.assertIn("EnvironmentFile=/opt/local-llm/template/server.env", unit)
         self.assertRegex(unit, r"-v /opt/local-llm/template:/template:ro .* --reasoning off \$TEMPLATE_ARGS\n")
+
+    def test_container_is_restricted(self):
+        run = re.search(r"^ExecStart=/usr/bin/docker run (.*)$", render(), re.M).group(1)
+        options = run[:run.index(VALUES["image"])]
+        for option in ("--user 65534:65534", "--read-only", "--tmpfs /tmp:size=64m,noexec,nosuid", "--cap-drop ALL",
+                       "--security-opt no-new-privileges", "$MEMORY_ARGS", "-v /models:/models:ro", "-p 127.0.0.1:8080:8080"):
+            self.assertIn(option, options)
+
+    def prepare_step(self, first, last, stubs, **values):
+        """Run part of prepare.sh with stand-in commands; returns (exit code, output, recorded calls)."""
+        with patch.dict(VALUES, values):
+            script = render("prepare.sh.tftpl")
+        step = script[script.index(first):script.index(last)].replace("/var/lib/local-llm/", "./").replace("/proc/meminfo", "./meminfo")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "meminfo").write_text("MemAvailable: 31457280 kB\n")
+            (root / "s.sh").write_bytes(("set -euo pipefail\n" + stubs + "\n" + step + '\necho "limit ${container_mib:-none}"\n').encode("utf-8"))
+            done = subprocess.run([bash_path(), "./s.sh"], cwd=tmp, capture_output=True, text=True, timeout=60)
+            calls = (root / "calls").read_text().splitlines() if (root / "calls").exists() else []
+            return done.returncode, done.stdout, calls
+
+    def test_nothing_is_installed_at_launch(self):
+        self.assertNotRegex(render("prepare.sh.tftpl"), r"apt-get|gpg |add-apt|pip ")
+        stub = 'command() { [[ "$2" != %s ]]; }'
+        code, out, _ = self.prepare_step("for tool in docker", "# Ubuntu's daily upgrade", stub % "nvidia-ctk")
+        self.assertEqual((code, out), (1, "The AMI has no nvidia-ctk; use a reviewed AMI that includes it\n"))
+        self.assertEqual(self.prepare_step("for tool in docker", "# Ubuntu's daily upgrade", stub % "nothing")[0], 0)
+
+    def test_memory_limit_and_blocked_connections(self):
+        first, last = "nvidia-smi\necho", "# One line per file"
+        stubs = """nvidia-smi() { case "$*" in *driver*) echo 595.10;; *memory.free*) echo 32000;; esac; }
+docker() { echo 'Docker version 29.1'; }
+nvidia-ctk() { [[ "$1" != --version ]] || printf 'NVIDIA Container Toolkit CLI version 1.18\\ncommit: x\\n'; }
+systemctl() { echo "systemctl $*" >> calls; }
+iptables() { echo "iptables $*" >> calls; }"""
+        code, out, calls = self.prepare_step(first, last, stubs, min_host_ram_mib="16035")
+        self.assertEqual(code, 0)
+        self.assertIn("Driver 595.10; Docker version 29.1; NVIDIA Container Toolkit CLI version 1.18\n", out)
+        self.assertIn("limit 29696", out)  # 30720 MiB available, minus 1 GiB for the guest.
+        # Docker rebuilds its chains on a restart, so the rules must come after it.
+        self.assertEqual(calls, ["systemctl enable docker", "systemctl restart docker",
+                                 "iptables -I DOCKER-USER -i docker0 -m conntrack --ctstate NEW -j DROP",
+                                 "iptables -I INPUT -i docker0 -m conntrack --ctstate NEW -j DROP"])
+        # Never below what the profile was reviewed for.
+        self.assertIn("limit 30500", self.prepare_step(first, last, stubs, min_host_ram_mib="30500")[1])
+        # A rule that cannot be set stops the launch.
+        broken = stubs + "\niptables() { return 1; }"
+        self.assertNotEqual(self.prepare_step(first, last, broken, min_host_ram_mib="16035")[0], 0)
 
     def test_reasoning_mode_reaches_llama_server(self):
         # llama.cpp b12855: "off" sets enable_thinking=false; live checks then passed without a stream shim.

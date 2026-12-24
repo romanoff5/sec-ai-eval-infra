@@ -1,12 +1,43 @@
 #!/bin/bash
 set -euo pipefail
-export DEBIAN_FRONTEND=noninteractive
+cat > /opt/local-llm/spot-check.sh <<'SPOT'
+#!/bin/bash
+set -euo pipefail
+# No AWS credentials or API permissions; IMDSv2 only, no proxy.
+if [[ -e /run/local-llm-spot-notice ]]; then
+  # Retry termination if the prior poweroff request did not complete.
+  systemctl --no-block start local-llm-terminate.service
+  exit 0
+fi
+base=http://169.254.169.254/latest
+token=$(curl --noproxy '*' -fsS --connect-timeout 1 --max-time 2 -X PUT \
+  -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' "$base/api/token") || exit 1
+[[ -n "$token" ]] || exit 1
+body=$(mktemp)
+trap 'rm -f -- "$body"' EXIT
+code=$(curl --noproxy '*' -sS --connect-timeout 1 --max-time 2 \
+  -H "X-aws-ec2-metadata-token: $token" -o "$body" -w '%%{http_code}' "$base/meta-data/spot/instance-action") || exit 1
+[[ "$code" != 404 ]] || exit 0
+[[ "$code" == 200 ]] || exit 1
+# A valid interruption notice requires action and time.
+action=$(python3 -c 'import json,sys; d=json.load(sys.stdin); a=d.get("action"); sys.exit(1) if a not in ("terminate","stop","hibernate") or not d.get("time") else print(a)' < "$body") || exit 1
+touch /run/local-llm-spot-notice
+logger -t local-llm "Spot interruption: $action; stopping workload"
+# Best effort only: no force detach, no new compute. Stop both units before syncing.
+timeout 55s systemctl stop local-llm.service local-llm-prepare.service || true
+if mountpoint -q /models; then
+  timeout 10s sync -f /models || true
+fi
+systemctl --no-block start local-llm-terminate.service
+SPOT
+chmod 0755 /opt/local-llm/spot-check.sh
 # Runs before every poweroff. The journal is deleted with the root disk, so the reason goes to the
 # EC2 console (llm.ps1 launch-diagnostics). Unit output is included only before the server is
 # ready: later it could describe client requests.
 cat > /opt/local-llm/report.sh <<'REPORT'
 #!/bin/bash
 {
+  cat /var/lib/local-llm/versions
   journalctl -b -q --no-pager -o cat -n 3 -t local-llm
   if [[ ! -e /run/local-llm-ready ]]; then
     journalctl -b -q --no-pager -o cat -n 8 -u local-llm-prepare
@@ -35,6 +66,10 @@ echo 'Inference readiness timeout'
 exit 1
 READY
 chmod 0755 /opt/local-llm/ready.sh
+# Everything comes with the reviewed AMI. Installing at launch would run whatever is current that day.
+for tool in docker nvidia-ctk nvidia-smi iptables curl python3 e2fsck; do
+  command -v "$tool" >/dev/null || { echo "The AMI has no $tool; use a reviewed AMI that includes it"; exit 1; }
+done
 # Ubuntu's daily upgrade restarts services through needrestart. It restarted the model server, which
 # ended a paid session (live, 2026-12-24). Every launch is a new guest that lives for hours at most.
 mkdir -p /etc/needrestart/conf.d
@@ -90,26 +125,24 @@ else
 fi
 [[ $(findmnt -rn -M /models -o MAJ:MIN) == "$dev_mm" ]] || exit 1
 printf '%s\n' "$dev_mm" > /var/lib/local-llm/model-device
-apt-get update
-apt-get install -y ca-certificates curl gnupg python3 e2fsprogs
-if ! command -v docker >/dev/null; then
-  apt-get install -y docker.io
-fi
-if ! command -v nvidia-ctk >/dev/null; then
-  curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | gpg --dearmor --yes -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
-  curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' > /etc/apt/sources.list.d/nvidia-container-toolkit.list
-  apt-get update
-  apt-get install -y nvidia-container-toolkit
-fi
 nvidia-smi
+echo "Driver $(nvidia-smi --query-gpu=driver_version --format=csv,noheader); $(docker --version); $(nvidia-ctk --version | sed -n 1p)" | tee /var/lib/local-llm/versions
 # Fail before model download if observed capacity is below the reviewed estimate.
 ram_mib=$(awk '/^MemAvailable:/ {print int($2/1024); exit}' /proc/meminfo)
 gpu_free=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits | awk '{$1=$1;print}')
 [[ "$ram_mib" =~ ^[0-9]+$ && "$gpu_free" =~ ^[0-9]+$ ]] || { echo 'Single GPU and numeric RAM/VRAM required'; exit 1; }
 (( ram_mib >= ${min_host_ram_mib} && gpu_free >= ${min_gpu_vram_mib} )) || { echo 'Actual available memory below reviewed sizing thresholds'; exit 1; }
+# The container gets everything the sizing asked for, but leaves 1 GiB for the guest's own timers and SSM.
+container_mib=$(( ram_mib - 1024 ))
+(( container_mib >= ${min_host_ram_mib} )) || container_mib=${min_host_ram_mib}
 nvidia-ctk runtime configure --runtime=docker
 systemctl enable docker
 systemctl restart docker
+# The container only answers requests; the guest downloads the model and the image. Drop every
+# connection the container opens, to the internet, the VPC or the guest. Replies still pass.
+for chain in DOCKER-USER INPUT; do
+  iptables -I "$chain" -i docker0 -m conntrack --ctstate NEW -j DROP
+done
 # One line per file: sha256 size cache-name url
 downloads='${model_downloads}'
 verify_model() {
@@ -185,4 +218,5 @@ ${chat_template}
 ADJUST
 python3 $t/adjust.py '/models/${model_filename}' $t/chat.jinja || { rm -f $t/chat.jinja; logger -t local-llm 'Chat template not adjusted'; }
 echo "TEMPLATE_ARGS=$([[ ! -s $t/chat.jinja ]] || echo --chat-template-file /template/chat.jinja)" > $t/server.env
+echo "MEMORY_ARGS=--memory $${container_mib}m" >> $t/server.env
 docker image inspect '${image}' >/dev/null 2>&1 || docker pull '${image}'

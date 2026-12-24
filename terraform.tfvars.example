@@ -3,6 +3,7 @@ expected_account_id  = "000000000000" # Replace with approved account ID.
 aws_profile          = "sec-ai-eval"
 subnet_id            = "subnet-REPLACE"
 ssm_instance_profile = "REPLACE"
+termination_role     = "REPLACE"
 associate_public_ip  = false
 compute_enabled      = false
 

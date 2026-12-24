@@ -82,8 +82,12 @@ def tools_content(value):
     return [b for b in value["content"] if b["type"] == "tool_use"]
 
 
-def streamed_message(events, alias):
-    """Assemble SSE text and input_json_delta; enforce ordering and complete blocks."""
+def streamed_message(events, alias, overlapping=False):
+    """Assemble SSE text and input_json_delta; enforce ordering and complete blocks.
+
+    overlapping accepts a block that starts before the previous one stops. llama-server does that
+    when text comes before a tool call. Only the evaluation, which scores the model, allows it.
+    """
     require(isinstance(events, list), "invalid SSE event list")
     envelope, stop, ended = None, False, False
     blocks, opened, closed, partial = {}, set(), set(), {}
@@ -101,7 +105,7 @@ def streamed_message(events, alias):
         require(envelope is not None, "event before message_start")
         if kind == "content_block_start":
             i, block = event.get("index"), event.get("content_block")
-            require(not stop and type(i) is int and i == len(blocks) and not opened and isinstance(block, dict), "invalid block start")
+            require(not stop and type(i) is int and i == len(blocks) and (overlapping or not opened) and isinstance(block, dict), "invalid block start")
             blocks[i] = dict(block)
             opened.add(i)
             partial[i] = []

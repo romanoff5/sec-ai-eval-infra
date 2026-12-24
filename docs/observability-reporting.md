@@ -1,9 +1,9 @@
 # v0.7 Observability and Reporting
 
 ## Scope and trust boundary
-An offline SQLite results store and static HTML dashboard for the v0.6 synthetic candidate-finding triage benchmark. No AWS calls, inference requests, cloud adapters, remote CI, background service or deployment. Python 3.9+ (standard library only). It does not collect GPU telemetry, TTFT, actual AWS billing or Claude Code agent activity. Those require separate approved instrumentation. The dashboard compares benchmark observations, not the general security competence of models.
+An offline SQLite results store and static HTML dashboard for the v0.6 synthetic candidate-finding triage benchmark. No AWS calls, inference requests, cloud adapters, remote CI, background service or deployment. Python 3.9+ (standard library only). It does not collect actual AWS billing or Claude Code agent activity. Time to first token and peak memory come from the journal when the run measured them. Those require separate approved instrumentation. The dashboard compares benchmark observations, not the general security competence of models.
 
-The importer validates journals against the bundled v1 dataset and reconstructs scores, aggregate metrics, category metrics and confusion matrices. It checks declared code hashes for format and includes them in the comparison cohort, but does not authenticate historical code, the runtime, timings or model output. A consistent fabricated journal can still pass; this is integrity checking against fixture ground truth, not signed evidence or attestation.
+The importer validates journals against the registered dataset with the same hash and reconstructs scores, aggregate metrics, category metrics and confusion matrices. It checks declared code hashes for format and includes them in the comparison cohort, but does not authenticate historical code, the runtime, timings or model output. A consistent fabricated journal can still pass; this is integrity checking against fixture ground truth, not signed evidence or attestation.
 
 ## Workflow (PowerShell)
 Run from the repository directory. Create or obtain journals using the v0.6 workflow, and keep them in the ignored private directory. Import completed files rather than importing a currently active writer.
@@ -27,7 +27,7 @@ python results.py --db private/experiment.sqlite3 dashboard --out private/experi
 Use --cohort FULL_SHA256 on compare or dashboard to isolate a comparison group. list and compare emit JSON; show includes normalized per-trial observations. Dashboard is an exclusive new HTML file (never overwrites), with no scripts, external assets or HTTP server. Regenerate under a new filename after import. A missing database is not created by read-only commands. Exit 0 = success, 1 = operation failure.
 
 ## Import and recovery
-- Accepts only the bundled known dataset hash, schema version 1 and at most 8 MiB / 502 complete records / 512 KiB per record. Selection order, repeat structure, case identity, score, summary metrics and usage are checked. Costs are recomputed from elapsed time and declared rate with a small rounding tolerance.
+- Accepts only registered dataset hashes, journal schema 1 or 2 and at most 8 MiB / 502 complete records / 512 KiB per record. Selection order, repeat structure, case identity, score, summary metrics and usage are checked. Costs are recomputed from elapsed time and declared rate with a small rounding tolerance.
 - Complete imports are transactional. Same run ID and identical complete-line prefix: unchanged. Changed data under the same run ID: rejected. A previously interrupted journal with no summary may be extended only if the stored complete-line prefix is byte-identical.
 - Missing summary or a torn trailing line requires --allow-partial. A journal with a final summary marked partial also requires that flag. A summary followed by extra bytes or another record is rejected. Malformed complete lines are never silently skipped.
 - Interrupted without summary has unknown total run duration and cost; these remain null. Coverage and error counts are still calculated from complete trials. Original journal remains unchanged. Keep originals as the source for rebuilding the derived database.
@@ -37,7 +37,7 @@ python results.py import private/interrupted-01.jsonl --allow-partial
 ~~~
 
 ## Comparison method
-Cohort fingerprint includes dataset SHA256, declared evaluation code fingerprints, exact ordered trial selection, temperature, output token limit, request timeout, soft time budget and Python version. Different cohorts are separate sections. A cohort permits comparison of different model artifacts, runtime images, context sizes, offload and hardware, all of which are explicitly reported and may confound performance. For a controlled model-only comparison keep these other parameters fixed. No automatic cross-cohort ranking, pooled average or claim of statistical significance.
+Cohort fingerprint includes dataset SHA256, declared evaluation code fingerprints, exact ordered trial selection, temperature, output token limit, request timeout, soft time budget, Python version and, for schema 2, whether replies were streamed. Runs on this PC and on AWS can share a cohort. Different cohorts are separate sections. A cohort permits comparison of different model artifacts, runtime images, context sizes, offload and hardware, all of which are explicitly reported and may confound performance. For a controlled model-only comparison keep these other parameters fixed. No automatic cross-cohort ranking, pooled average or claim of statistical significance.
 
 Status complete means the runner reached its completion condition, not that every answer was correct or valid. Complete-comparison eligibility additionally requires full scored coverage. Partial/low-coverage results remain visible and clearly marked. Always interpret end-to-end pass rate with scored pass rate and coverage. See evaluation-framework.md for metric definitions.
 

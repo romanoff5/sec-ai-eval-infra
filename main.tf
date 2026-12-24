@@ -67,6 +67,13 @@ locals {
       replace(local.model_cache_file, "-00001-of-", format("-%05d-of-", i + 1)),
       replace(var.model_url, "-00001-of-", format("-%05d-of-", i + 1)),
   ])]))
+  # Shared with workstation mode. Options come after the common flags, so a KV type set here wins.
+  server_flags    = jsondecode(file("${path.module}/models/server-flags.json"))
+  runtime_options = jsondecode(file("${path.module}/models/runtime-options.json"))
+  runtime_args = flatten([for name, value in var.runtime_options : [
+    for flag in try(local.runtime_options[name].flags, []) : [flag, value]
+  ]])
+  server_args = concat(local.server_flags, local.runtime_args)
   # Normalize line endings: a CRLF checkout would otherwise produce a "#!/bin/bash<CR>" shebang
   # that never runs, leaving the instance without its deadline, idle and Spot handlers.
   # server_flags and chat_template are shared with workstation mode (llm_local.py).
@@ -84,7 +91,7 @@ locals {
     model_filename       = local.model_cache_file
     model_alias          = local.model_api_alias
     image                = var.llama_image
-    server_flags         = join(" ", jsondecode(file("${path.module}/models/server-flags.json")))
+    server_flags         = join(" ", local.server_args)
     context_size         = var.context_size
     reasoning            = var.reasoning
     gpu_layers           = var.gpu_layers
@@ -158,8 +165,20 @@ resource "aws_instance" "llm" {
       error_message = "Compute requires an explicitly pinned AMI, model revision, SHA256 and image digest."
     }
     precondition {
+      condition     = var.termination_role != ""
+      error_message = "Compute requires termination_role, so the instance can be terminated from outside the guest (docs/operations.md)."
+    }
+    precondition {
       condition     = var.model_size_bytes > 0 && var.min_host_ram_mib > 0 && var.min_gpu_vram_mib > 0 && var.model_size_bytes + 4 * 1073741824 <= var.models_disk_gib * 1073741824
       error_message = "Compute requires reviewed model sizing and sufficient EBS capacity (including 4 GiB reserve)."
+    }
+    precondition {
+      condition = alltrue([for name, value in var.runtime_options : (
+        !contains(keys(local.runtime_options), name) ? false :
+        can(local.runtime_options[name].values) ? contains(local.runtime_options[name].values, value) :
+        can(regex("^[0-9]{1,6}$", value)) && try(tonumber(value) >= local.runtime_options[name].min && tonumber(value) <= local.runtime_options[name].max, false)
+      )])
+      error_message = "runtime_options has an unknown name or a value outside the range in models/runtime-options.json."
     }
     precondition {
       # The part count in the URL, the total size and the ordered checksums must all agree.
@@ -208,6 +227,40 @@ resource "aws_volume_attachment" "models" {
   # shutdown and EC2 detaches the (non delete-on-termination) volume afterwards.
   skip_destroy = true
 }
+# Both controls act from outside the guest, so a hung guest cannot disable them. They only
+# terminate this instance; the model disk is a separate resource and is never touched.
+# plantimestamp() is fixed in the saved plan; llm.ps1 start refuses to apply an old plan.
+resource "aws_scheduler_schedule" "deadline" {
+  count                        = var.compute_enabled ? 1 : 0
+  name                         = "sec-ai-eval-deadline-${aws_instance.llm[0].id}"
+  description                  = "Terminate the evaluation instance after its own deadline"
+  schedule_expression          = "at(${formatdate("YYYY-MM-DD'T'hh:mm:ss", timeadd(plantimestamp(), "${var.max_runtime_hours * 60 + 30}m"))})"
+  schedule_expression_timezone = "UTC"
+  action_after_completion      = "DELETE"
+  flexible_time_window {
+    mode = "OFF"
+  }
+  target {
+    arn      = "arn:aws:scheduler:::aws-sdk:ec2:terminateInstances"
+    role_arn = "arn:aws:iam::${var.expected_account_id}:role/${var.termination_role}"
+    input    = jsonencode({ InstanceIds = [aws_instance.llm[0].id] })
+  }
+}
+resource "aws_cloudwatch_metric_alarm" "hung_guest" {
+  count               = var.compute_enabled ? 1 : 0
+  alarm_name          = "sec-ai-eval-hung-guest-${aws_instance.llm[0].id}"
+  alarm_description   = "Terminate the evaluation instance when it stops answering EC2 status checks"
+  namespace           = "AWS/EC2"
+  metric_name         = "StatusCheckFailed_Instance"
+  dimensions          = { InstanceId = aws_instance.llm[0].id }
+  statistic           = "Maximum"
+  period              = 60
+  evaluation_periods  = 15
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "missing"
+  alarm_actions       = ["arn:aws:automate:eu-north-1:ec2:terminate"]
+}
 output "instance_id" {
   value = try(aws_instance.llm[0].id, null)
 }
@@ -243,7 +296,7 @@ output "llama_reasoning" {
 # Covers what the deployed server was started with, for the cached API compatibility evidence.
 output "server_options_sha256" {
   value = var.compute_enabled ? sha256(jsonencode([
-    jsondecode(file("${path.module}/models/server-flags.json")), var.gpu_layers, var.reasoning,
+    local.server_args, var.gpu_layers, var.reasoning,
     replace(file("${path.module}/chat_template.py"), "\r\n", "\n"),
   ])) : null
 }

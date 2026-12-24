@@ -1,6 +1,6 @@
 # Improvement specification
 
-Status, 2026-12-24: steps 1-4 are done; steps 5-11 are proposals and not approved. Written against commit `9e8008e`, so the problems in steps 1-4 describe the code before the change. It covers the open items of the [v1.1 roadmap](v1.1-roadmap.md) and adds what a new review of the code found. IDs such as A03 refer to the [architecture audit](v1.1-architecture-audit.md).
+Status, 2026-12-25: steps 1-4 and 9-11 are done. Step 8 is done for local mode; AWS needs the same build. Steps 5 and 6 are built and tested offline, but not proven live. Step 7 needs the operator. Written against commit `9e8008e`, so the problems below describe the code before the change. It covers the open items of the [v1.1 roadmap](v1.1-roadmap.md) and adds what a new review of the code found. IDs such as A03 refer to the [architecture audit](v1.1-architecture-audit.md).
 
 ## Where the project stands
 
@@ -18,13 +18,13 @@ Status, 2026-12-24: steps 1-4 are done; steps 5-11 are proposals and not approve
 | 2 | Repeat the API suite when server options change | New | Done |
 | 3 | Run the Linux tests on this PC | A18 | Done |
 | 4 | Bring the documents up to date | New | Done |
-| 5 | Terminate compute from outside the guest | A03 | Decision 1, an IAM role |
-| 6 | Pin guest packages and restrict the container | A09, A10 | Decision 2, a live launch |
+| 5 | Terminate compute from outside the guest | A03 | Built; an IAM role, then step 7 |
+| 6 | Pin guest packages and restrict the container | A09, A10 | Built; proven in step 7 |
 | 7 | One live acceptance session, then release v1.0 | Release gate | Decision 3, a budget |
-| 8 | Update llama.cpp and retest thinking | A07 follow-up | Local GPU, then AWS |
-| 9 | Extend the evaluation | A14, TTFT | Nothing; a local model run to confirm |
-| 10 | Runtime profiles | A12 | Live check of each new profile |
-| 11 | Show disk use and delete saved conversations | A20 | Nothing |
+| 8 | Update llama.cpp and retest thinking | A07 follow-up | Local mode done, thinking stays off; AWS in step 7 |
+| 9 | Extend the evaluation | A14, TTFT | Done |
+| 10 | Runtime profiles | A12 | Done; live check of each new profile |
+| 11 | Show disk use and delete saved conversations | A20 | Done |
 
 Steps 5 and 6 come before step 7 because acceptance records are valid only for the exact commit tested. A guest change after the session would mean paying for a second one. Steps 8-11 can follow the release in any order.
 
@@ -112,6 +112,8 @@ Several statements predate the live session or later changes:
 
 **Remaining risk.** If the apply fails after the instance starts but before the schedule exists, only the guest timers protect the budget. `status` must report this case.
 
+**Built.** The AWS documentation confirms both actions for any instance metric and API call of this kind; it does not mention Spot. `stop` already terminates one-time Spot instances with the same API call. The setup is in [operations](operations.md#termination-from-outside-the-guest-administrator-creates-one-role).
+
 ### 6. Pin guest packages and restrict the container
 
 **Problem.** Docker and the NVIDIA toolkit are installed at each launch in whatever version is current. An upstream change can break a paid launch or bring in untrusted code. The container also has no fixed user, read-only filesystem or memory limit, and it can open outbound connections.
@@ -125,9 +127,11 @@ Several statements predate the live session or later changes:
 
 **Done when** a live launch passes the full API suite with these limits, and a connection attempt from inside the container fails.
 
+**Built.** Decision 2 is settled by the AMI already in use: Amazon's Deep Learning Base image includes all three. The memory limit is the memory available at the launch minus 1 GiB, and never less than the profile asks for. Connections are blocked with firewall rules on the guest, because a Docker network without internet access cannot publish the API port.
+
 ### 7. One live acceptance session, then release v1.0
 
-**Precondition.** Steps 5 and 6 are merged, local CI passes on the exact commit, and that commit is frozen.
+**Precondition.** The termination role exists, steps 5 and 6 are merged, local CI passes on the exact commit, and that commit is frozen.
 
 | Test | Expected result |
 |---|---|
@@ -136,7 +140,9 @@ Several statements predate the live session or later changes:
 | Interactive work for at least two hours, with compaction | No loss of context facts, no unexpected shutdown |
 | Long local tool run with an open tunnel | Not cut off before the connected idle limit |
 | Idle shutdown and deadline, with short limits | Instance terminated, disk kept, reason shown by `launch-diagnostics` |
-| Guest timers turned off | Terminated by the control from step 5 |
+| Guest timers turned off | Terminated by the scheduled deadline from step 5, disk intact |
+| Guest frozen, for example with a kernel crash | Terminated by the alarm from step 5 |
+| `diagnostics -Remote`, and a connection attempt from inside the container | User, read-only filesystem and memory limit shown; the attempt fails |
 | Spot interruption through AWS FIS | Clean stop, no relaunch, disk reused at the next start |
 | Synthetic benchmark and report | Import and dashboard work |
 
@@ -156,6 +162,10 @@ The tests end the instance several times, so this is a series of short launches.
 - Check for duplicated tool calls, the second defect found with b12855.
 - Write down the upgrade procedure, including how to go back to the previous build.
 
+**Prepared.** The upgrade procedure is in [model management](model-management.md#updating-llamacpp). The build is b13681, the newest on 2026-12-25 that also exists as a container image (`sha256:c6ad467a2ce52c369a72e9f81140c0ebfd725b176f1351dfdb247d8d96d79f47`).
+
+**Result.** Local mode now uses b13681. With thinking off every check passed three times; with thinking on `streaming` failed three times, so thinking stays off ([details](claude-compatibility.md#llamacpp-b13681-live-in-local-mode-2026-12-25)). For AWS, export the profiles again with this image before the acceptance session.
+
 **Done when** both modes run the same release. Turn thinking on only if all runs pass.
 
 ### 9. Extend the evaluation
@@ -169,6 +179,8 @@ The tests end the instance several times, so this is a series of short launches.
 4. Time to first token and memory use, labelled as measured. Estimates stay separate.
 
 **Done when** an old and a new journal import into the same database, and a local run produces a report.
+
+**Done.** A journal recorded with the previous code gives identical results. The first run with the real local model passed 18 of 21 tasks.
 
 This stays optional research and does not block operational use.
 
@@ -195,9 +207,9 @@ This stays optional research and does not block operational use.
 
 | # | Question | Recommendation |
 |---|---|---|
-| 1 | May the project use EventBridge Scheduler, a CloudWatch alarm and one new IAM role? | Yes. This removes the largest cost risk |
-| 2 | Which AMI contains the driver, Docker and the toolkit? | Pick a current one from AWS or Canonical and review it before step 6 |
-| 3 | What is the total budget for the acceptance launches? | Set it after step 6, using current Spot prices |
+| 1 | Create the IAM role for the scheduler | Yes. The code is ready, and preflight fails without the role |
+| 2 | Which AMI contains the driver, Docker and the toolkit? | Settled: the one in use |
+| 3 | What is the total budget for the acceptance launches? | Set it now, using current Spot prices |
 | 4 | Should the inference server require an API key (A04)? | Not now. The API is reachable only through loopback and SSM, and browsers are blocked. The remaining risk is another program on your own PC. Revisit this if the PC is shared |
 
 ## Not planned
