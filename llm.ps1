@@ -69,7 +69,7 @@ Other:
   llm.ps1 models                 List private model profiles and the deployed model
   llm.ps1 diagnostics [-Remote]  Local tool/tunnel/identity checks; -Remote adds guest logs via SSM
   llm.ps1 orphans                Read-only list of project-tagged AWS resources missing from local state
-  llm.ps1 launch-diagnostics     Read-only recent RunInstances errors for selected type/subnet
+  llm.ps1 launch-diagnostics     Read-only: why the last guest shut down, and recent RunInstances errors
   llm.ps1 routing-check [-EnforceOutboundBlock]  Tool-less Claude CLI request with connection capture;
                                  use claude-firewall.ps1 -Action Install separately as administrator;
                                  writes private/routing-evidence/<utc>.json for routingEvidenceRef
@@ -220,7 +220,10 @@ function Invoke-Status($c, [switch]$Quiet) {
     }
     $json = & (Join-Path $Root 'status.ps1') -ExpectedAccountId $c.expectedAccountId -Profile $c.profile -AuthorizedAz (Get-AuthorizedAz (Read-TfVars $c.infraVarFile)) -Json
     $s = ($json | Out-String | ConvertFrom-Json)
-    if (-not $Quiet) { $s | Format-List | Out-Host }
+    if (-not $Quiet) {
+        $s | Format-List | Out-Host
+        if (-not (Test-StateBackedUp $c)) { Write-Warning "The current Terraform state has no copy in $(Get-StateBackupDir $c). The next start or stop makes one." }
+    }
     return $s.status
 }
 
@@ -354,6 +357,28 @@ function Confirm-Paid([string]$Word, [string]$Summary, [switch]$AllowYes) {
     if ($answer -cne $Word) { Fail 'Not confirmed; nothing applied' }
 }
 
+# Terraform state is one local file. Keep a dated copy of every version; nothing is deleted here.
+function Get-StateBackupDir($c) {
+    if ($c.stateBackupDir) { return [string]$c.stateBackupDir }
+    return (Join-Path $HOME '.sec-ai-eval/state-backups')
+}
+
+function Test-StateBackedUp($c) {
+    $state = Get-Item -LiteralPath (Join-Path $Root 'terraform.tfstate')
+    $hash = (Get-FileHash -LiteralPath $state.FullName).Hash
+    $copies = @(Get-ChildItem -LiteralPath (Get-StateBackupDir $c) -Filter '*.tfstate' -File -ErrorAction SilentlyContinue | Where-Object Length -eq $state.Length)
+    return [bool]($copies | Where-Object { (Get-FileHash -LiteralPath $_.FullName).Hash -eq $hash } | Select-Object -First 1)
+}
+
+function Backup-State($c) {
+    if (-not (Test-StatePresent) -or (Test-StateBackedUp $c)) { return }
+    $dir = Get-StateBackupDir $c
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $target = Join-Path $dir ('terraform-' + [datetime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ') + '.tfstate')
+    Copy-Item -LiteralPath (Join-Path $Root 'terraform.tfstate') -Destination $target
+    if (-not (Test-StateBackedUp $c)) { throw 'State backup does not match the current state' }
+}
+
 function Get-LaunchFailureClass([string]$Text) {
     switch -Regex ($Text) {
         'InsufficientInstanceCapacity|capacity-not-available' { return 'CAPACITY_UNAVAILABLE' }
@@ -365,10 +390,26 @@ function Get-LaunchFailureClass([string]$Text) {
     }
 }
 
+# The guest writes a short reason to the EC2 console before it powers off (report.sh in
+# prepare.sh.tftpl). EC2 keeps terminated instances and their console for about an hour.
+function Show-GuestReason([string[]]$AwsArgs) {
+    $found = aws ec2 describe-instances --filters 'Name=tag:Project,Values=sec-ai-eval-infra' @AwsArgs | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { Write-Warning 'Cannot list project instances; guest reason unavailable.'; return }
+    $latest = $found.Reservations.Instances | Where-Object { $_ } | Sort-Object LaunchTime -Descending | Select-Object -First 1
+    if (-not $latest) { Write-Host 'Guest reason: no recent project instance found.'; return }
+    $console = aws ec2 get-console-output --instance-id $latest.InstanceId @AwsArgs | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { Write-Warning 'Console output unavailable (needs ec2:GetConsoleOutput).'; return }
+    $lines = @([regex]::Matches([string]$console.Output, 'LLM-REASON ([\x20-\x7e]{1,200})') | ForEach-Object { $_.Groups[1].Value })
+    Write-Host "Guest reason for $($latest.InstanceId) ($($latest.State.Name)):"
+    if ($lines.Count) { $lines | Select-Object -Last 20 | ForEach-Object { Write-Host "  $_" } }
+    else { Write-Host '  none recorded yet; EC2 can publish console output a few minutes late.' }
+}
+
 function Invoke-LaunchDiagnostics($c) {
     $awsArgs = @('--region','eu-north-1','--profile',$c.profile,'--output','json','--no-cli-pager')
     $identity = aws sts get-caller-identity @awsArgs | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or $identity.Account -ne $c.expectedAccountId) { Fail 'Cannot verify approved AWS account' }
+    Show-GuestReason $awsArgs
     $infra = Read-TfVars $c.infraVarFile
     $m = Get-Content -LiteralPath (Get-ModelVarFile $c) -Raw | ConvertFrom-Json
     $type = Get-Setting $infra $m 'instance_type' 'g7.4xlarge'
@@ -389,7 +430,9 @@ function Invoke-LaunchDiagnostics($c) {
     Write-Host 'Read-only diagnostic. No raw authorization messages or automatic retry; verify status before any new launch.'
 }
 
-function Invoke-Apply([string]$PlanFile) {
+function Invoke-Apply($c, [string]$PlanFile) {
+    # Before the paid step: without a copy, a lost state file orphans billable resources.
+    try { Backup-State $c } catch { Fail "State backup failed; nothing applied. $($_.Exception.Message)" }
     # Applies only the saved, reviewed plan. Never retried automatically.
     $PSNativeCommandUseErrorActionPreference = $false
     $classification = 'UNKNOWN'
@@ -399,7 +442,10 @@ function Invoke-Apply([string]$PlanFile) {
         if ($category -ne 'UNKNOWN') { $classification = $category }
         Write-Host $line
     }
-    if ($LASTEXITCODE -ne 0) {
+    $applyExit = $LASTEXITCODE
+    # Also after a failed apply, which may have created resources.
+    try { Backup-State $c } catch { Write-Warning "State changed but its backup failed: $($_.Exception.Message)" }
+    if ($applyExit -ne 0) {
         Write-Warning "Apply failure classification: $classification. Run llm.ps1 launch-diagnostics for recent AWS events."
         Fail 'terraform apply failed. Do not retry blindly: run llm.ps1 status and review docs/reliability.md.'
     }
@@ -422,19 +468,19 @@ function Invoke-Start($c, [switch]$RequireStorage) {
     $modelFile = Get-ModelVarFile $c
     $state = Invoke-Status $c
     if ($RequireStorage -and $state -ne 'STORAGE_ONLY') { Fail "resume requires STORAGE_ONLY (retained model volume, no compute); current: $state" }
-    if ($state -notin @('NO_STATE','STORAGE_ONLY')) { Fail "start requires NO_STATE or STORAGE_ONLY; current: $state. Run llm.ps1 stop or reconcile first." }
+    if ($state -notin @('NO_STATE','NO_STORAGE','STORAGE_ONLY')) { Fail "start requires NO_STATE, NO_STORAGE or STORAGE_ONLY; current: $state. Run llm.ps1 stop or reconcile first." }
     # Refuse before any paid step: the client launcher would reject this deployment.
     $context = [int](Get-Content -LiteralPath $modelFile -Raw | ConvertFrom-Json).context_size
     $limits = Get-ClaudeContextLimits $context
     if (-not $limits.Fits -and -not $AllowSmallContext) {
         Fail "Profile context $context is below the $($limits.Required) tokens Claude Code needs; llm.ps1 claude would refuse it. Use a 131072 profile, or -AllowSmallContext for API/evaluation use only."
     }
-    # NO_STATE only means this checkout has no state file. Do not create a second billable volume.
-    if ($state -eq 'NO_STATE' -and -not $AllowSecondDeployment) {
+    # Neither state proves that AWS is empty. Do not create a second billable volume.
+    if ($state -in @('NO_STATE','NO_STORAGE') -and -not $AllowSecondDeployment) {
         $existing = @(Get-ProjectResources $c @('instance','volume'))
         if ($existing.Count -gt 0) {
             $existing | Format-Table Type, Id, State, Detail -AutoSize | Out-Host
-            Fail 'This checkout has no Terraform state, but project resources already exist. Run from the checkout that holds the state, or restore it. -AllowSecondDeployment is only for a reviewed separate deployment (docs/reliability.md).'
+            Fail 'This checkout has no model disk in its Terraform state, but project resources already exist. Run from the checkout that holds the state, or restore it. -AllowSecondDeployment is only for a reviewed separate deployment (docs/reliability.md).'
         }
     }
     Write-Step 'preflight (read-only)'
@@ -460,7 +506,7 @@ Paid launch review
   plan          : $($reviewed.File) ($($reviewed.Changes) resource changes)
 "@
     Confirm-Paid 'START' $summary
-    Invoke-Apply $reviewed.File
+    Invoke-Apply $c $reviewed.File
     Write-Step 'waiting for EC2, EBS attachment and SSM (read-only polling)'
     if (Wait-SsmReady $c) {
         Write-Host 'Next: llm.ps1 connect (keep open), then in another terminal: llm.ps1 wait; llm.ps1 claude' -ForegroundColor Green
@@ -469,10 +515,12 @@ Paid launch review
 
 function Invoke-Stop($c) {
     if (-not (Test-StatePresent)) { Fail 'No Terraform state; nothing to stop from this checkout' }
+    # Without this, the compute-off plan would create a new billable disk.
+    if ((Invoke-Status $c -Quiet) -eq 'NO_STORAGE') { Write-Host 'No model disk and no compute in state; nothing to stop.'; return }
     $reviewed = New-ReviewedPlan $c $null $false
     if ($reviewed.Changes -eq 0) { Write-Host 'Compute already disabled in state.'; Invoke-Status $c | Out-Null; return }
     Confirm-Paid 'STOP' "Terminate compute and keep the encrypted model volume. Plan: $($reviewed.File)" -AllowYes
-    Invoke-Apply $reviewed.File
+    Invoke-Apply $c $reviewed.File
     $s = Invoke-Status $c
     if ($s -ne 'STORAGE_ONLY') { Write-Warning "Expected STORAGE_ONLY after stop; got $s. Volume detach can lag termination; rerun llm.ps1 status." }
 }
@@ -562,7 +610,7 @@ if ($Model -eq 'auto') {
     $Model = Select-AutoModel $cfg
 }
 switch ($Command) {
-    'status'      { $s = Invoke-Status $cfg; exit $(if ($s -in @('SSM_READY','STORAGE_ONLY','NO_STATE')) { 0 } elseif ($s -eq 'WAIT') { 2 } else { 1 }) }
+    'status'      { $s = Invoke-Status $cfg; exit $(if ($s -in @('SSM_READY','STORAGE_ONLY','NO_STORAGE','NO_STATE')) { 0 } elseif ($s -eq 'WAIT') { 2 } else { 1 }) }
     'preflight'   { exit (Invoke-Preflight $cfg (Get-ModelVarFile $cfg)) }
     'plan'        {
         if (-not $Compute) { Fail 'plan requires -Compute on|off' }

@@ -163,6 +163,38 @@ printf '%s\\n' "$*" >> actions
         self.assertEqual(self.invoke("WATCHDOG", UNIT_STATE="activating").returncode, 0)
         self.assertEqual(self.actions(), [])
 
+    def report(self):
+        self.stub("journalctl", r"""#!/bin/bash
+case "$*" in
+  *"-t local-llm"*) echo 'Idle timeout reached (30 min)';;
+  *"-u local-llm-prepare"*) printf 'Insufficient free model disk space\033[0m\ncurl https://example.test/file?token=abc failed\n%0300d\n' 0;;
+  *"-u local-llm"*) echo 'server line';;
+esac
+""")
+        script = re.search(r"<<'REPORT'\n(.*?)\nREPORT\n", render("prepare.sh.tftpl"), re.S).group(1)
+        (self.root / "report.sh").write_bytes(script.replace("/run/local-llm-ready", "./ready").encode("utf-8"))
+        done = subprocess.run([self.bash, "-c", 'export PATH="./fake-bin:$PATH"; exec bash ./report.sh ./console'],
+                              cwd=self.root, env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return (self.root / "console").read_text().splitlines()
+
+    def test_failure_reason_is_short_and_sanitized(self):
+        lines = self.report()
+        self.assertIn("LLM-REASON Insufficient free model disk space[0m", lines)
+        self.assertIn("LLM-REASON curl <url> failed", lines)
+        self.assertIn("LLM-REASON server line", lines)
+        self.assertTrue(all(line.startswith("LLM-REASON ") and len(line) <= 171 for line in lines))
+
+    def test_no_server_output_on_the_console_after_readiness(self):
+        # Later output could describe client requests; the console is readable in the AWS account.
+        (self.root / "ready").touch()
+        self.assertEqual(self.report(), ["LLM-REASON Idle timeout reached (30 min)"])
+
+    def test_reason_is_reported_before_every_poweroff(self):
+        unit = re.search(r"local-llm-terminate.service <<'UNIT'\n(.*?)\nUNIT\n", render(), re.S).group(1)
+        # "-" and the timeout: a stuck console must never keep a paid instance running.
+        self.assertIn("ExecStartPre=-/usr/bin/timeout 10 /opt/local-llm/report.sh\nExecStart=/usr/bin/systemctl --no-block poweroff", unit)
+
 
 if __name__ == "__main__":
     unittest.main()

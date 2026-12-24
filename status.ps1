@@ -13,13 +13,18 @@ Push-Location $PSScriptRoot
 try {
     $raw = terraform output -json
     if ($LASTEXITCODE -ne 0) { throw 'Cannot read local Terraform outputs' }
+    # Outputs keep the old disk ID after the disk leaves the state, so ask the state itself.
+    $managed = @(terraform state list)
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot list local Terraform state' }
     $outputs = $raw | ConvertFrom-Json
 } finally { Pop-Location }
 if ($outputs.expected_account_id.value -ne $ExpectedAccountId) { throw 'Expected account differs from Terraform state; no AWS requests made' }
 if (-not $Profile) { $Profile = $outputs.aws_profile.value }
 $volumeId = $outputs.models_volume_id.value
 $instanceId = $outputs.instance_id.value
-if ($volumeId -notmatch '^vol-[a-f0-9]+$') { throw 'No valid managed EBS ID in Terraform outputs' }
+$hasVolume = $managed -contains 'aws_ebs_volume.models'
+$hasInstance = $managed -contains 'aws_instance.llm[0]'
+if ($hasVolume -and $volumeId -notmatch '^vol-[a-f0-9]+$') { throw 'No valid managed EBS ID in Terraform outputs' }
 if ($instanceId -and $instanceId -notmatch '^i-[a-f0-9]+$') { throw 'Invalid instance ID in Terraform outputs' }
 function Invoke-AwsJson([string[]]$Arguments) {
     $cli = @($Arguments) + @('--region','eu-north-1','--output','json','--no-cli-pager')
@@ -39,6 +44,16 @@ $result = [ordered]@{
     detail = ''
 }
 try {
+    if (-not $hasVolume) {
+        $result.volume_state = 'not-in-state'
+        if ($hasInstance) {
+            $result.status = 'RECONCILE_REQUIRED'
+            $result.detail = 'Compute is in state without the model disk; inspect before proceeding.'
+        } else {
+            $result.status = 'NO_STORAGE'
+            $result.detail = 'No model disk and no compute in state. The next approved start creates a new disk.'
+        }
+    } else {
     $volumes = (Invoke-AwsJson @('ec2','describe-volumes','--volume-ids',$volumeId)).Volumes
     if (@($volumes).Count -ne 1 -or $volumes[0].VolumeId -ne $volumeId) { throw 'Volume identity not confirmed' }
     $v = $volumes[0]
@@ -93,6 +108,7 @@ try {
             }
         }
     }
+    }
 } catch {
     $result.status = 'UNKNOWN'
     $result.detail = 'Resource status unavailable (missing resource or permissions). Inspect privately; do not relaunch.'
@@ -102,6 +118,7 @@ else { [pscustomobject]$result | Format-List | Out-Host }
 switch ($result.status) {
     'SSM_READY' { exit 0 }
     'STORAGE_ONLY' { exit 0 }
+    'NO_STORAGE' { exit 0 }
     'WAIT' { exit 2 }
     default { exit 1 }
 }

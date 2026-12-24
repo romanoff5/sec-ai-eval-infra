@@ -150,6 +150,7 @@ class BootstrapTests(unittest.TestCase):
             scripts.append(re.search(
                 rf"<<'{marker}'\n(.*?)\n{marker}\n", rendered, re.S
             ).group(1))
+        scripts.append(re.search(r"<<'REPORT'\n(.*?)\nREPORT\n", scripts[1], re.S).group(1))
         for script in scripts:
             # Bytes, not text: Windows text-mode pipes would translate LF to CRLF.
             subprocess.run([bash, "-n"], input=script.encode("utf-8"), check=True)

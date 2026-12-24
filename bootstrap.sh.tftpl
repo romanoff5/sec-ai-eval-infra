@@ -1,6 +1,6 @@
 #!/bin/bash
 set -Eeuo pipefail
-trap 'logger -t local-llm "Cloud-init failed"; systemctl --no-block poweroff || true' ERR
+trap 'logger -t local-llm "Cloud-init failed"; echo "LLM-REASON Cloud-init failed at line $LINENO" > /dev/console || true; systemctl --no-block poweroff || true' ERR
 install -d -m 0755 /opt/local-llm /models
 install -d -m 0700 /var/lib/local-llm
 # Persist initial deadline across guest reboots.
@@ -12,6 +12,7 @@ cat > /etc/systemd/system/local-llm-terminate.service <<'UNIT'
 Description=Terminate evaluation EC2 by guest poweroff
 [Service]
 Type=oneshot
+ExecStartPre=-/usr/bin/timeout 10 /opt/local-llm/report.sh
 ExecStart=/usr/bin/systemctl --no-block poweroff
 UNIT
 cat > /etc/systemd/system/local-llm-deadline.timer <<'UNIT'

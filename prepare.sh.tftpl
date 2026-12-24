@@ -1,6 +1,22 @@
 #!/bin/bash
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
+# Runs before every poweroff. The journal is deleted with the root disk, so the reason goes to the
+# EC2 console (llm.ps1 launch-diagnostics). Unit output is included only before the server is
+# ready: later it could describe client requests.
+cat > /opt/local-llm/report.sh <<'REPORT'
+#!/bin/bash
+{
+  journalctl -b -q --no-pager -o cat -n 3 -t local-llm
+  if [[ ! -e /run/local-llm-ready ]]; then
+    journalctl -b -q --no-pager -o cat -n 8 -u local-llm-prepare
+    journalctl -b -q --no-pager -o cat -n 8 -u local-llm
+  fi
+} 2>/dev/null | LC_ALL=C tr -cd '\11\12\40-\176' |
+  sed -E 's#https?://[^[:space:]]+#<url>#g; s/^(.{160}).*/\1/; s/^/LLM-REASON /' > "$${1:-/dev/console}"
+exit 0
+REPORT
+chmod 0755 /opt/local-llm/report.sh
 volume='${volume_id}'
 serial="$${volume//-/}"
 for attempt in $(seq 1 180); do

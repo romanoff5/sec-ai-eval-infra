@@ -50,7 +50,7 @@ and launch it with `llm.ps1 start -Model <profile> -AllowOnDemand`. Both the pro
 Run from any directory, using the script's full path (or add the repository to PATH):
 
 ~~~powershell
-llm.ps1 status                    # read-only: NO_STATE, STORAGE_ONLY, WAIT, SSM_READY, RECONCILE_REQUIRED, UNSAFE
+llm.ps1 status                    # read-only: NO_STATE, NO_STORAGE, STORAGE_ONLY, WAIT, SSM_READY, RECONCILE_REQUIRED, UNSAFE
 llm.ps1 start                     # or: llm.ps1 resume -Model qwen38-27b-q6k-128k
 ~~~
 
@@ -59,7 +59,7 @@ llm.ps1 start                     # or: llm.ps1 resume -Model qwen38-27b-q6k-128
 Two further checks run before preflight, so nothing is paid for first:
 
 - **Context.** Claude Code needs at least 116384 tokens of server context, so `start` and `resume` refuse smaller profiles and `-Model auto` skips them. `-AllowSmallContext` accepts one for API or evaluation use only.
-- **Second deployment.** `NO_STATE` only means that this checkout has no state file. If project-tagged instances or volumes already exist in eu-north-1, `start` stops instead of creating a second billable volume. Run it from the checkout that holds the state. `-AllowSecondDeployment` is for a reviewed separate deployment, such as the AZ migration in reliability.md.
+- **Second deployment.** `NO_STATE` only means that this checkout has no state file, and `NO_STORAGE` that its state holds no model disk. If project-tagged instances or volumes already exist in eu-north-1, `start` stops instead of creating a second billable volume. Run it from the checkout that holds the state. `-AllowSecondDeployment` is for a reviewed separate deployment, such as the AZ migration in reliability.md.
 
 `llm.ps1 orphans` lists project-tagged instances, volumes, snapshots, security groups and launch templates that are missing from this checkout's state. It is read-only, exits 1 when it finds any, and covers eu-north-1 only.
 
@@ -111,6 +111,8 @@ The per-session compute allowance is an estimate, not a cumulative spending limi
 - `llm.ps1 diagnostics` checks local tools, AWS state, the tunnel port and runtime identity. `-Remote` adds guest service status, recent `local-llm` journal lines, GPU memory and disk usage via SSM Run Command (needs `ssm:SendCommand`; read-only commands).
 - Port in use: another tunnel or a local proxy owns `localPort`. Change `localPort` in the config.
 - `launch_dry_run FAIL ... organization SCP`: the AWS Organization forbids this launch (for example a `DenySpotMarket` statement with `ec2:InstanceMarketType = spot`). A new role or user in the member account cannot override an SCP; only the organization administrator can change the policy or exempt the account. Decode the message from a failed call with `aws sts decode-authorization-message` to see the matched statement.
+- **Why did the server shut down?** Run `llm.ps1 launch-diagnostics` within about an hour. The guest writes a short reason to the EC2 console before it powers off, and server output is included only if the model never became ready. It needs `ec2:GetConsoleOutput`. Tested offline only.
+- **State copies.** `start` and `stop` copy `terraform.tfstate` to `stateBackupDir` (default `$HOME\.sec-ai-eval\state-backups`) before and after each apply, and apply nothing if the first copy fails. `status` warns when the current state has no copy. Copies are never deleted. The default folder is on the same PC, so choose another drive to survive a disk failure. State contains account details; keep it private.
 - `RECONCILE_REQUIRED` after interruption, deadline or idle shutdown: run `llm.ps1 stop` to reconcile state, then `llm.ps1 status` (expect `STORAGE_ONLY`) before `resume`.
 - `UnsupportedOperation: Modifying 'instanceInitiatedShutdownBehavior' is not supported for spot instances`: the instance was launched but Terraform marked it tainted and did not attach the volume. Run `llm.ps1 stop` at once (the guest also powers off after its 15 min volume wait). Current main.tf sets the behavior only through a launch template.
 - Never force-detach the model volume or rerun a failed apply blindly; see reliability.md.

@@ -15,6 +15,9 @@
 - Fixed: with server reasoning `off`, Claude Code no longer sends an effort level or thinking request, which the Qwen4 template rejects with HTTP 500. Applies to both modes; run live in local mode only.
 - Added: split GGUF models (manifest schema 2, `model_parts`): identity over the ordered part checksums, per-part verification, space check for the whole model before any download, resume of missing parts only, one repository subfolder. Optional `lazy_bytes` sizing needs `--allow-lazy`. Single-file profiles and caches are unchanged; user data changes. Not run live.
 - Changed: `ci-local.ps1` runs the Python suite on 3.13 and 3.14 in parallel when installed and records the versions in the evidence file.
+- Added: before every power-off the guest writes a short, sanitized reason to the EC2 console, and `llm.ps1 launch-diagnostics` shows it. Changes user data; not run live.
+- Added: `start` and `stop` copy the Terraform state before and after each apply (`stateBackupDir`), and `status` warns when the current state has no copy.
+- Fixed: a state without a model disk is reported as `NO_STORAGE` instead of `UNKNOWN`. `start` can create a new disk after the usual checks, and `stop` no longer plans one. The runbook for replacing the disk is in docs/reliability.md.
 - Added: F1, cost per confirmed detection and cost per million output tokens in evaluation reports.
 
 ## Unreleased — integration stabilization

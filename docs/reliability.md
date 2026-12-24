@@ -22,6 +22,14 @@ The bootstrap verifies the EBS serial and actual mount major/minor, refuses othe
 ## Stop and detach behavior
 The attachment resource uses skip_destroy, so compute=false removes it from state and terminates the instance; the guest unmounts /models during its own shutdown and EC2 then detaches the volume. Status can show the volume as in-use for a short time after termination; rerun status until STORAGE_ONLY.
 
+## Replacing the model disk
+EBS is billed for its size, not its contents, and a volume cannot shrink. To move to a smaller disk or stop paying between long breaks, with separate approval because deletion is permanent:
+
+1. Confirm that `llm.ps1 status` shows `STORAGE_ONLY` and that the volume holds only models that can be downloaded again.
+2. Copy `terraform.tfstate` to a private folder.
+3. Delete exactly the volume whose ID is in the state with `aws ec2 delete-volume`, then run `terraform state rm aws_ebs_volume.models`. This leaves `prevent_destroy` in place for the next disk.
+4. `llm.ps1 status` now shows `NO_STORAGE`. Set `models_disk_gib` in the infrastructure tfvars. The next approved `start` creates the disk and downloads the model.
+
 ## Live acceptance tests (not executed automatically)
 - Verify original EBS survives Spot interruption and is reattached without formatting.
 - Check normal launch, slow model loading, persistent health failure and missing metrics.
