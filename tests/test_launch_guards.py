@@ -356,6 +356,11 @@ Show-GuestReason @('--output','json')
         before = script.replace("boot noise", "LLM-PREVIOUS Spot interruption: terminate; stopping workload")
         self.assertEqual(self.run_ps(before)[1:4], ["Reason that the guest before it left on the model disk (UTC time first):",
                                                     "  Spot interruption: terminate; stopping workload", "Guest reason for i-new (terminated):"])
+        # A running guest has nothing to explain yet, unless it has already written a reason.
+        running = '"InstanceId":"i-new","LaunchTime":"2026-01-02T00:00:00Z","State":{"Name":"running"}'
+        up = [s.replace(running.replace("running", "terminated"), running) for s in (empty, script)]
+        self.assertEqual(self.run_ps(up[0]), ["END i-new", "i-new is running, so it has no shutdown reason."])
+        self.assertEqual(self.run_ps(up[1])[1:3], ["Guest reason for i-new (running):", "  Insufficient free model disk space"])
 
     def connect(self, stable, sessions):
         """connect.ps1 with AWS replaced. The instance stops being 'running' after this many sessions."""

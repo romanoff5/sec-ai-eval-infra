@@ -441,6 +441,10 @@ function Show-GuestReason([string[]]$AwsArgs, [string]$TerminationRole = '') {
         Write-Host 'Reason that the guest before it left on the model disk (UTC time first):'
         $before | Select-Object -Last 20 | ForEach-Object { Write-Host "  $_" }
     }
+    if (-not $lines.Count -and $latest.State.Name -in @('pending','running')) {
+        Write-Host "$($latest.InstanceId) is $($latest.State.Name), so it has no shutdown reason."
+        return
+    }
     Write-Host "Guest reason for $($latest.InstanceId) ($($latest.State.Name)):"
     if ($lines.Count) { $lines | Select-Object -Last 20 | ForEach-Object { Write-Host "  $_" } }
     else {
