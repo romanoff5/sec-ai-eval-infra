@@ -7,7 +7,7 @@ Status, 2026-12-25: steps 1-4 and 9-11 are done. Step 8 is done for local mode; 
 - **AWS mode works.** Qwen4 Cyber passed a live session on 2026-12-24: API suite, enforced routing check, coding task, compaction and tunnel loss.
 - **Local mode works on Windows**, in the terminal and in VS Code.
 - **Plugins** work with a self-hosted model when `claudeConfigDir` is set ([operations](operations.md#plugins-agents-and-mcp-servers)).
-- **Not proven live:** a Spot interruption and an interactive session of several hours.
+- **Not proven live:** an interactive session of several hours (a scripted one of two hours ran), and the guest's shutdown reason in `launch-diagnostics`.
 - **No release yet.** `private/acceptance.json` does not exist, so the release gate has no live record for any commit.
 
 ## Order of work
@@ -149,6 +149,8 @@ Several statements predate the live session or later changes:
 The tests end the instance several times, so this is a series of short launches. At the configured limits, one launch costs at most USD 4.80 of compute (USD 0.60 for 8 hours). Disk, public IP, transfer and FIS charges are extra. Agree on a total budget first and stop at the first material failure.
 
 **Result, 2026-12-25.** Four launches, about USD 2.05 of compute. Two items were not run: two hours of interactive work (a scripted session of 37 minutes ran instead), and the Spot interruption, which needs one more IAM role. One item passed only in part: after the idle shutdown, `launch-diagnostics` said that the guest had ended itself, but not why, because the console copy at AWS was older than the shutdown. The guest's own deadline was not waited for; the outside deadline was tested. Everything else in the table passed. Compaction failed at first and was fixed ([details](claude-compatibility.md#text-after-a-tool-result-live-finding-2026-12-25)). The code changed during the sessions, so this is not release evidence for one commit.
+
+**Second round, 2026-12-25.** Two launches, about USD 1.90 with the FIS charge (estimate). The Spot interruption passed: the guest stopped itself, nothing was started again, and the next start used the model on the disk. A scripted session of two hours kept the connection and all recalled facts through 42 compactions, but the model undid one of its own requirements ([details](claude-compatibility.md#live-aws-sessions-llamacpp-b13681-2026-12-25)). The guest's shutdown reason was missing again.
 
 **Done when** `release_gate.py` returns `RELEASE_REVIEW_READY` for the commit. The maintainer then decides on the tag.
 

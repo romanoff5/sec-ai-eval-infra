@@ -89,8 +89,8 @@ The live sessions of 2026-12-25 showed where time and attention are lost: a laun
 
 ## Next
 
-- **Reason for a guest shutdown.** After the idle shutdown of 2026-12-25, AWS kept a console copy that was 23 minutes older than the shutdown, so the guest's reason was missing. The Spot check also writes two lines to the console every five seconds and fills its 64 KiB. These status lines are now turned off. Whether the reason arrives must still be checked on a live guest.
-- **Spot interruption.** The role, the experiment template and the steps are in [reliability](reliability.md#spot-interruption-test-manual-separately-authorized). They have not been run.
+- **Reason for a guest shutdown.** After the idle shutdown of 2026-12-25, AWS kept a console copy that was 23 minutes older than the shutdown, so the guest's reason was missing. The Spot check also writes two lines to the console every five seconds and fills its 64 KiB. These status lines are now turned off, but that did not solve it: after the Spot interruption of the same day the only copy was two hours older than the shutdown, and 14 minutes later there was still no newer one. The console is not a reliable way out for the reason; it needs another place, for example the model disk, read at the next start.
+- **Wrong hint after a Spot interruption.** The guest shuts itself down when the notice arrives, so `launch-diagnostics` reports a guest shutdown and suggests the deadline, the idle limit or a failed start. The Spot request says more (`instance-terminated-by-experiment` in the test), and the script does not read it yet.
 
 ## Not planned
 
@@ -102,6 +102,5 @@ The live sessions of 2026-12-25 showed where time and attention are lost: a laun
 
 ## Needs the operator
 
-- Export the AWS profiles again with the b13681 image, and set `routingEvidenceRef` to a new routing check.
-- The rest of the live acceptance: an interactive session of two hours and a Spot interruption through AWS FIS, which needs one more IAM role.
+- The rest of the live acceptance: an interactive session of two hours, then the release gate on one frozen commit.
 - A key for the inference server (A04): a decision on where it is stored.

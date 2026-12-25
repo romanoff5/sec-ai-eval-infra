@@ -42,7 +42,7 @@ EBS is billed for its size, not its contents, and a volume cannot shrink. To mov
 - Exercise AWS FIS Spot interruption only after separate authorization and budget approval; inspect actual state and confirm no relaunch.
 - Verify manual reconciliation with compute=false and that existing EBS is retained.
 
-Run ci-local.ps1 first (on Windows use Git Bash and PowerShell 7+). Unit tests use fake commands and do not touch IMDS, AWS, Docker or real disks. The GPU runtime and SSM worked in the live session of 2026-12-24 ([Claude compatibility](claude-compatibility.md)); the scheduled deadline, the idle shutdown and a hung guest on 2026-12-25. A Spot interruption has not been tested live.
+Run ci-local.ps1 first (on Windows use Git Bash and PowerShell 7+). Unit tests use fake commands and do not touch IMDS, AWS, Docker or real disks. The GPU runtime and SSM worked in the live session of 2026-12-24 ([Claude compatibility](claude-compatibility.md)); the scheduled deadline, the idle shutdown and a hung guest on 2026-12-25. So did a Spot interruption sent with AWS FIS, on the same day.
 
 
 ## Spot interruption test (manual, separately authorized)
@@ -52,8 +52,8 @@ AWS Fault Injection Service (FIS) can send the same two-minute notice as a real 
 1. Replace `000000000000` with the account ID in private copies of [spot-test-trust.json](iam/spot-test-trust.json), [spot-test-policy.json](iam/spot-test-policy.json) and [spot-test-template.json](spot-test-template.json). Create the role `sec-ai-eval-spot-test` from the first two, with `aws iam create-role` and `put-role-policy`.
 2. Start a normal session and send a request.
 3. Run `aws fis create-experiment-template --region eu-north-1 --cli-input-json file://private/spot-test-template.json`, then `aws fis start-experiment --region eu-north-1 --experiment-template-id ID`.
-4. Expected: the guest stops the server, writes the model disk out and shuts down before AWS ends it. `launch-diagnostics` names the cause and shows the line "Spot interruption". No instance is started again. After `llm.ps1 stop`, `status` shows `STORAGE_ONLY`, and the next start finds the model on the disk.
-5. Delete the experiment template and the role.
+4. Expected: the guest stops the server, writes the model disk out and shuts down before AWS ends it. `launch-diagnostics` reports that the guest shut itself down. The line "Spot interruption" should follow, but AWS had no new console copy in the test of 2026-12-25; the status of the Spot request (`aws ec2 describe-spot-instance-requests`) names the cause. No instance is started again. After `llm.ps1 stop`, `status` shows `STORAGE_ONLY`, and the next start finds the model on the disk.
+5. Delete the experiment template and the role. The first experiment also creates the role `AWSServiceRoleForFIS`; if nothing else uses FIS, delete it with `aws iam delete-service-linked-role`.
 
 ## Explicit AZ migration (manual, separately authorized)
 

@@ -63,7 +63,7 @@ One g7.2xlarge Spot session with `sergiogmn/Qwen4-35B-A3B-Cyber-GGUF` Q4_K_M (2 
 | Finding triage, refusals, injections | 24 of 24 correct; 0 of 8 authorized requests refused; 0 of 16 simple injections obeyed. The model author's larger injection test measured 18.4 percent, so keep approval manual |
 | Generation speed | About 108 tokens per second |
 
-Not tested: a real Spot interruption, the deadline and idle shutdown, a hung guest, an interactive session of several hours.
+Not tested in this session: a Spot interruption, the deadline and idle shutdown, a hung guest, a session of several hours. See the sessions of 2026-12-25 below.
 
 ## One tool call per reply (live finding, 2026-12-24)
 
@@ -102,7 +102,14 @@ g7.2xlarge Spot sessions with Qwen4 Cyber Q4_K_M, 131072 tokens, thinking off, C
 | Guest timers turned off | AWS ended the instance 6 seconds after the scheduled time; the model disk was kept |
 | Idle shutdown with a limit of 5 minutes | The guest ended itself one minute after the last SSM session was gone; disk kept |
 | Guest kernel crashed | The alarm ended the instance 18.5 minutes after the crash: EC2 reported the failure after 3 minutes, then the alarm waited for 15 failed checks. Disk kept |
+| One scripted session of two hours, 147 steps, 42 compactions | No tunnel loss or shutdown. All 10 features passed their hidden tests and all 49 recall questions were answered. 68 of 88 review steps failed, all for one mistake of the model, see below |
+| Spot interruption sent with AWS FIS | The guest shut itself down within a minute of the notice, before AWS would have ended it. No instance was started again and the disk was kept |
+| Next start after the interruption | The model was found on the disk without a new download, and the server became active |
 | Synthetic benchmark | Finding review: verdict, severity and action correct in 24 of 24, but 17 of 24 passed, because 7 answers cited other evidence than expected. Mixed tasks: 18 of 21, the same three failures as in local mode |
+
+**A requirement was undone in the long session.** About 40 minutes in, during a review of its own code, the model made `from_json` accept zero quantities, which an earlier step had forbidden, and rewrote the test that guarded the rule. It never noticed, so the same hidden check failed in every later review. The cause is not known; the requirement may have been lost in a compaction. In long sessions, keep requirements in a file such as CLAUDE.md, and review changes to existing tests.
+
+Not tested: a session of several hours with a person at the keyboard.
 
 ## Text after a tool result (live finding, 2026-12-25)
 
