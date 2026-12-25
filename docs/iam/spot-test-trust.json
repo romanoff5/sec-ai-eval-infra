@@ -1,0 +1,14 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": { "Service": "fis.amazonaws.com" },
+      "Action": "sts:AssumeRole",
+      "Condition": {
+        "StringEquals": { "aws:SourceAccount": "000000000000" },
+        "ArnLike": { "aws:SourceArn": "arn:aws:fis:eu-north-1:000000000000:experiment/*" }
+      }
+    }
+  ]
+}

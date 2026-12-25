@@ -228,6 +228,7 @@ iptables() { echo "iptables $*" >> calls; }"""
         self.assertLess(len(render().encode("utf-8")), 16384)
         rendered = render() + render("prepare.sh.tftpl")
         self.assertIn("OnBootSec=8h", rendered)
+        self.assertIn("\nkill -s RTMIN+21 1\n", rendered)  # Keeps the console free for the shutdown reason.
         self.assertIn("TimeoutStartSec=90min", rendered)
         self.assertIn("OnFailure=local-llm-terminate.service", rendered)
         self.assertIn("sha256sum --check --status", rendered)

@@ -45,6 +45,16 @@ EBS is billed for its size, not its contents, and a volume cannot shrink. To mov
 Run ci-local.ps1 first (on Windows use Git Bash and PowerShell 7+). Unit tests use fake commands and do not touch IMDS, AWS, Docker or real disks. The GPU runtime and SSM worked in the live session of 2026-12-24 ([Claude compatibility](claude-compatibility.md)); the scheduled deadline, the idle shutdown and a hung guest on 2026-12-25. A Spot interruption has not been tested live.
 
 
+## Spot interruption test (manual, separately authorized)
+
+AWS Fault Injection Service (FIS) can send the same two-minute notice as a real interruption. The test needs a role that may interrupt only instances with the project tag. It costs about USD 0.20 on top of the running instance, and it ends that instance.
+
+1. Replace `000000000000` with the account ID in private copies of [spot-test-trust.json](iam/spot-test-trust.json), [spot-test-policy.json](iam/spot-test-policy.json) and [spot-test-template.json](spot-test-template.json). Create the role `sec-ai-eval-spot-test` from the first two, with `aws iam create-role` and `put-role-policy`.
+2. Start a normal session and send a request.
+3. Run `aws fis create-experiment-template --region eu-north-1 --cli-input-json file://private/spot-test-template.json`, then `aws fis start-experiment --region eu-north-1 --experiment-template-id ID`.
+4. Expected: the guest stops the server, writes the model disk out and shuts down before AWS ends it. `launch-diagnostics` names the cause and shows the line "Spot interruption". No instance is started again. After `llm.ps1 stop`, `status` shows `STORAGE_ONLY`, and the next start finds the model on the disk.
+5. Delete the experiment template and the role.
+
 ## Explicit AZ migration (manual, separately authorized)
 
 A model EBS volume is AZ-scoped. Changing subnet or authorized_az in an existing state is not a migration: preflight rejects a mismatched volume and Terraform prevent_destroy plus the reviewed-plan guard reject volume replacement. Do not remove these protections.

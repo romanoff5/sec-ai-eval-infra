@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased — v1.1 groundwork
+- Changed: the guest no longer writes systemd status lines to the console, so that the reason for a shutdown is not pushed out. Not verified live yet.
+- Added: files and steps for a Spot interruption test with AWS FIS.
 - **Fixed: long sessions could fail.** llama-server puts text that follows a tool result before that result, so the model often answered Claude Code's request for a summary with a tool call. 4 of 5 automatic compactions failed on AWS (live, 2026-12-25). The adjusted chat template restores the order in both modes. The next start runs the full API check once.
 - Changed: an AWS launch verifies the model files in reverse order and downloads the container image at the same time. The server then finds the first file in memory: loading took 36 seconds instead of 3.5 minutes on a live guest. Changes user data.
 - Verified live on AWS (2026-12-25): both outside controls, the idle shutdown, the container limits and llama.cpp b13681.

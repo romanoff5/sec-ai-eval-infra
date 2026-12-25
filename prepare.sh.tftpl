@@ -1,5 +1,8 @@
 #!/bin/bash
 set -euo pipefail
+# No systemd status lines on the console: the Spot timer wrote two every five seconds, and AWS keeps
+# only 64 KiB. The reason for a shutdown must fit in there (live, 2026-12-25).
+kill -s RTMIN+21 1
 cat > /opt/local-llm/spot-check.sh <<'SPOT'
 #!/bin/bash
 set -euo pipefail

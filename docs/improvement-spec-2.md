@@ -89,7 +89,8 @@ The live sessions of 2026-12-25 showed where time and attention are lost: a laun
 
 ## Next
 
-- **Reason for a guest shutdown.** After the idle shutdown of 2026-12-25, AWS kept a console copy that was 23 minutes older than the shutdown, so the guest's reason was missing. The Spot check also writes two lines to the console every five seconds and fills its 64 KiB. Turn these status lines off (systemd `ShowStatus`), then check on a live guest whether the reason arrives.
+- **Reason for a guest shutdown.** After the idle shutdown of 2026-12-25, AWS kept a console copy that was 23 minutes older than the shutdown, so the guest's reason was missing. The Spot check also writes two lines to the console every five seconds and fills its 64 KiB. These status lines are now turned off. Whether the reason arrives must still be checked on a live guest.
+- **Spot interruption.** The role, the experiment template and the steps are in [reliability](reliability.md#spot-interruption-test-manual-separately-authorized). They have not been run.
 
 ## Not planned
 
