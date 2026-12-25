@@ -105,6 +105,7 @@ g7.2xlarge Spot sessions with Qwen4 Cyber Q4_K_M, 131072 tokens, thinking off, C
 | One scripted session of two hours, 147 steps, 42 compactions | No tunnel loss or shutdown. All 10 features passed their hidden tests and all 49 recall questions were answered. 68 of 88 review steps failed, all for one mistake of the model, see below |
 | Spot interruption sent with AWS FIS | The guest shut itself down within a minute of the notice, before AWS would have ended it. No instance was started again and the disk was kept |
 | Next start after the interruption | The model was found on the disk without a new download, and the server became active |
+| Reason for an idle shutdown | Missing from the console at AWS, but kept on the model disk; the next guest showed it with the time |
 | Synthetic benchmark | Finding review: verdict, severity and action correct in 24 of 24, but 17 of 24 passed, because 7 answers cited other evidence than expected. Mixed tasks: 18 of 21, the same three failures as in local mode |
 
 **A requirement was undone in the long session.** About 40 minutes in, during a review of its own code, the model made `from_json` accept zero quantities, which an earlier step had forbidden, and rewrote the test that guarded the rule. It never noticed, so the same hidden check failed in every later review. The cause is not known; the requirement may have been lost in a compaction. In long sessions, keep requirements in a file such as CLAUDE.md, and review changes to existing tests.

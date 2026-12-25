@@ -7,7 +7,7 @@ Status, 2026-12-25: steps 1-4 and 9-11 are done. Step 8 is done for local mode; 
 - **AWS mode works.** Qwen4 Cyber passed a live session on 2026-12-24: API suite, enforced routing check, coding task, compaction and tunnel loss.
 - **Local mode works on Windows**, in the terminal and in VS Code.
 - **Plugins** work with a self-hosted model when `claudeConfigDir` is set ([operations](operations.md#plugins-agents-and-mcp-servers)).
-- **Not proven live:** an interactive session of several hours (a scripted one of two hours ran), and the guest's shutdown reason in `launch-diagnostics`.
+- **Not proven live:** an interactive session of several hours (a scripted one of two hours ran), and the name of a Spot interruption in `launch-diagnostics`.
 - **No release yet.** `private/acceptance.json` does not exist, so the release gate has no live record for any commit.
 
 ## Order of work
