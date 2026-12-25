@@ -84,6 +84,14 @@ Thinking stays off. The duplicated calls of b12855 did not appear in these runs;
 
 The wrong order also occurs with thinking off, when a reply has text and then a tool call: the tool block starts before the text block stops. b13645 sends the same order for the same request. The API suite does not show it, because its tool prompts produce no text first. Claude Code completed its coding tasks anyway, with b13681 here and b13642 on AWS.
 
+## Text after a tool result (live finding, 2026-12-25)
+
+**Problem.** Claude Code often sends a tool result and then text in one message, for example when it asks for a summary because the conversation has become too long. llama-server (b13681, and the upstream version of that day) passes the text on before the result. The model then continues with the result and misses the text. With the full client on AWS, 4 of 5 automatic compactions failed with "summarization produced empty response", and one session ended with "Prompt is too long". A session that is not near its context limit is affected less visibly: added text reaches the model in the wrong place.
+
+**Fix.** The adjusted chat template (`chat_template.py`, used in both modes) puts the text back behind the result. Only this defect places a user message between a tool call and its result, so other conversations keep their order. Four recorded requests that had failed then returned a summary, and in two more sessions every compaction worked and all facts from eight 19,500-token files were kept.
+
+The instruction in the tool checks of the API suite is now explicit ("Do not call a tool. Answer with exactly the text of the tool result"). With the right order, the model took "return the tool result" as a request to call the tool, which is described as returning a marker. The comparison is as strict as before.
+
 ## Effort setting with thinking off (live finding, 2026-12-23)
 
 Claude Code sends `output_config.effort` and adaptive `thinking` with every request. The Qwen4 chat template rejects an effort level when thinking is off, so every request failed with HTTP 500. When the server reasoning mode is `off`, `claude-local.ps1` now sets `CLAUDE_CODE_EFFORT_LEVEL=unset` and `MAX_THINKING_TOKENS=0`, which removes both fields. Tested in local mode with Qwen4-35B-A3B; not yet run against AWS.

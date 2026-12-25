@@ -48,6 +48,26 @@ function Get-ExternalControl([string]$Id, [string]$Kind) {
         return 'MISSING'
     } catch { return 'unknown' }
 }
+# How long this instance has run, roughly what that cost, and when AWS ends it. Information only:
+# a failed query leaves its field empty.
+function Get-SessionFacts($Instance) {
+    $facts = @{ running_minutes = $null; compute_usd_estimate = $null; outside_deadline_utc = $null }
+    try {
+        $minutes = ([datetime]::UtcNow - ([datetime]$Instance.LaunchTime).ToUniversalTime()).TotalMinutes
+        $facts.running_minutes = [int][Math]::Floor($minutes)
+        $schedule = Invoke-AwsJson @('scheduler','get-schedule','--name',"sec-ai-eval-deadline-$($Instance.InstanceId)")
+        if ($schedule.ScheduleExpression -match '^at\(([0-9T:-]+)\)$') { $facts.outside_deadline_utc = $Matches[1] }
+    } catch { }
+    try {
+        if ($Instance.InstanceLifecycle -eq 'spot') {
+            $quotes = (Invoke-AwsJson @('ec2','describe-spot-price-history','--instance-types',$Instance.InstanceType,'--availability-zone',$Instance.Placement.AvailabilityZone,
+                '--product-descriptions','Linux/UNIX','--start-time',[datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))).SpotPriceHistory
+            $price = [double]::Parse(@($quotes)[0].SpotPrice, [Globalization.CultureInfo]::InvariantCulture)
+            $facts.compute_usd_estimate = [Math]::Round($minutes / 60 * $price, 2)
+        }
+    } catch { }
+    return $facts
+}
 $identity = Invoke-AwsJson @('sts','get-caller-identity')
 if ($identity.Account -ne $ExpectedAccountId) { throw 'AWS account mismatch; no resource queries made' }
 $result = [ordered]@{
@@ -58,6 +78,9 @@ $result = [ordered]@{
     ssm = 'unknown'
     external_deadline = 'n/a'
     external_health = 'n/a'
+    running_minutes = $null
+    compute_usd_estimate = $null
+    outside_deadline_utc = $null
     detail = ''
 }
 try {
@@ -104,6 +127,8 @@ try {
         } else {
             $result.external_deadline = Get-ExternalControl $instanceId 'deadline'
             $result.external_health = Get-ExternalControl $instanceId 'health'
+            $facts = Get-SessionFacts $i
+            foreach ($name in $facts.Keys) { $result[$name] = $facts[$name] }
             $attachments = @($v.Attachments | Where-Object { $_ })
             if ($attachments.Count -eq 1) { $result.attachment_state = $attachments[0].State }
             if ($i.Placement.AvailabilityZone -ne $v.AvailabilityZone -or

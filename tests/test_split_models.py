@@ -194,7 +194,15 @@ printf 200
         result, _ = self.prepare()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("failed integrity check", result.stdout)
-        self.assertEqual(self.cached(), self.NAMES[:1])  # Verified parts stay for the next attempt.
+        self.assertEqual(self.cached(), self.NAMES[2:])  # Verified parts stay for the next attempt.
+
+    def test_the_first_file_is_checked_last(self):
+        """The server loads it first and should still find it in memory."""
+        self.stub("head", '#!/bin/bash\necho "${@: -1}" >> checked\nexec /usr/bin/head "$@"\n')
+        self.prepare()
+        (self.root / "checked").unlink()
+        self.prepare()
+        self.assertEqual([p.rsplit("/", 1)[1] for p in (self.root / "checked").read_text().split()], self.NAMES[::-1])
 
     def test_single_file_model_unchanged(self):
         data = self.content[0]

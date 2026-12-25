@@ -78,6 +78,9 @@ if (-not $VerifyOnly) {
     if (-not $RoutingEvidence) {
         $evidence = Read-RoutingEvidence $RoutingEvidencePath
         Assert-RoutingEvidence $evidence $claudeExe $claudeVersion $claudeHash $alias $image $reasoning $LocalPort $firewallRule $EvidenceMaxAgeDays $clientProfile
+        if ($ClaudeConfigDir -and (Test-ClientSettingsChanged $evidence (Get-ClientSettingsHash $clientProfile))) {
+            Write-Warning 'Plugins, hooks, MCP servers or other settings in claudeConfigDir changed after the routing check. If you did not change them, review the folder; otherwise repeat llm.ps1 routing-check -EnforceOutboundBlock.'
+        }
     }
 }
 # Evidence of a full synthetic API pass is bound to model hash+context (alias), runtime image
@@ -244,6 +247,7 @@ function Invoke-RoutingEvidence {
         completed_utc = [datetime]::UtcNow.ToString('o'); claude_version = $claudeVersion
         claude_exe_sha256 = $claudeHash; claude_exe_path = $claudeExe; firewall_rule = $firewallRule
         alias = $alias; image = $image; reasoning = $reasoning; local_port = $LocalPort; client_profile = $clientProfile
+        client_settings_sha256 = $(if ($ClaudeConfigDir) { Get-ClientSettingsHash $clientProfile } else { $null })
         outbound_block_enforced = [bool]$EnforceOutboundBlock; samples = $samples
         observed_endpoints = @($observed); external_endpoints = $verdict.External; connection_attempts = @($attempts)
         timed_out = $timedOut; timeout_seconds = $TimeoutSeconds; prompt_tokens_delta = $delta; stderr_tail = $stderrTail

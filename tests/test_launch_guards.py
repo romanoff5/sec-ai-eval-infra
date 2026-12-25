@@ -1,4 +1,5 @@
 """Offline guards that run before any paid step. AWS and Terraform are replaced by stubs."""
+import datetime
 import json
 import pathlib
 import shutil
@@ -133,20 +134,75 @@ function aws { $global:LASTEXITCODE = 0
         self.assertEqual(self.status("eu-north-1b"), "UNSAFE")
         self.assertIn("-AuthorizedAz (Get-AuthorizedAz", (ROOT / "llm.ps1").read_text(encoding="utf-8"))
 
-    def running(self, scheduler, alarms):
+    def running(self, scheduler, alarms, show="$r.status; $r.external_deadline; $r.external_health", **more):
         """status.ps1 for a running instance; returns status and both outside controls."""
         volume = {"VolumeId": "vol-1", "State": "in-use", "Encrypted": True, "AvailabilityZone": "eu-north-1a",
                   "Attachments": [{"State": "attached", "InstanceId": "i-1"}], "Tags": [{"Key": "Project", "Value": "sec-ai-eval-infra"}]}
-        instance = {"InstanceId": "i-1", "State": {"Name": "running"}, "Placement": {"AvailabilityZone": "eu-north-1a"}, "Tags": volume["Tags"]}
+        instance = {"InstanceId": "i-1", "State": {"Name": "running"}, "Placement": {"AvailabilityZone": "eu-north-1a"}, "Tags": volume["Tags"],
+                    "InstanceLifecycle": "spot", "InstanceType": "g7.2xlarge", "LaunchTime": more.pop("launched", "2026-01-01T00:00:00+00:00")}
         replies = {"get-caller-identity": {"Account": "123456789012"}, "describe-volumes": {"Volumes": [volume]},
                    "describe-instances": {"Reservations": [{"Instances": [instance]}]}, "list-schedules": scheduler, "describe-alarms": alarms,
-                   "describe-instance-information": {"InstanceInformationList": [{"InstanceId": "i-1", "PingStatus": "Online"}]}}
+                   "describe-instance-information": {"InstanceInformationList": [{"InstanceId": "i-1", "PingStatus": "Online"}]},
+                   "get-schedule": None, "describe-spot-price-history": None, **more}
         script = """function terraform { $global:LASTEXITCODE = 0; if ($args[0] -eq 'state') { return @('aws_ebs_volume.models','aws_instance.llm[0]') }
   '{"expected_account_id":{"value":"123456789012"},"aws_profile":{"value":""},"models_volume_id":{"value":"vol-1"},"instance_id":{"value":"i-1"}}' }
 function aws { $r = $replies[$args[1]]; $global:LASTEXITCODE = if ($r -eq 'null') { 254 } else { 0 }; if ($r -ne 'null') { $r } }
 $replies = @{ """ + "; ".join(f"'{k}' = '{json.dumps(v)}'" for k, v in replies.items()) + " }\n"
         script += f"$r = & '{(ROOT / 'status.ps1').as_posix()}' -ExpectedAccountId 123456789012 -Json | ConvertFrom-Json\n"
-        return self.run_ps(script + "$r.status; $r.external_deadline; $r.external_health\nexit 0\n")
+        return self.run_ps(script + show + "\nexit 0\n")
+
+    def test_status_shows_time_and_cost(self):
+        launched = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=90, seconds=20)).isoformat(timespec="seconds")
+        show = "$r.status; $r.running_minutes; $r.compute_usd_estimate; ([datetime]$r.outside_deadline_utc).ToString('HH:mm')"
+        more = {"launched": launched, "get-schedule": {"ScheduleExpression": "at(2026-12-25T02:41:00)"}}
+        price = {"SpotPriceHistory": [{"SpotPrice": "0.777800"}]}
+        self.assertEqual(self.running(None, None, show, **more, **{"describe-spot-price-history": price}), ["SSM_READY", "90", "1.17", "02:41"])
+        # A failed price query leaves only the cost empty.
+        self.assertEqual(self.running(None, None, "$r.status; $r.running_minutes; \"[$($r.compute_usd_estimate)]\"", **more), ["SSM_READY", "90", "[]"])
+
+    def test_status_says_when_the_session_ends(self):
+        ends = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=75, seconds=20)).strftime("%Y-%m-%dT%H:%M:%S")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp).as_posix()
+            pathlib.Path(tmp, "status.ps1").write_text("param($ExpectedAccountId, $Profile, $AuthorizedAz, [switch]$Json)\n'"
+                                                       + json.dumps({"status": "SSM_READY", "outside_deadline_utc": ends}) + "'", encoding="utf-8")
+            out = self.run_ps(FAIL + CONFIG + f"$Root = '{root}'\nfunction Test-StatePresent {{ $true }}\nfunction Test-StateBackedUp {{ $true }}\n"
+                              "function Read-TfVars { @{} }\nfunction Get-AuthorizedAz { 'eu-north-1a' }\n" + function("llm.ps1", "Invoke-Status") + "\nInvoke-Status $c\n")
+        self.assertRegex("\n".join(out), r"ends by itself at about \d\d:\d\d local time, in 45 minutes")
+        self.assertEqual(out[-1], "SSM_READY")
+
+    def work(self, state, wait="$true", answer="", health="$false", evidence="C:/e.json", switches=""):
+        """Invoke-Work with stand-ins; returns the steps in order."""
+        script = FAIL + CONFIG + f"$c | Add-Member routingEvidenceRef '{evidence}'\n$LocalPort = 8080; $Root = '.'; $script:state = '{state}'\n$env:ANTHROPIC_BASE_URL = ''\n{switches}\n" + f"""
+function Invoke-Status($c, [switch]$Quiet) {{ $script:state }}
+function Invoke-Start($c) {{ Write-Host 'start'; $script:state = 'SSM_READY' }}
+function Invoke-Stop($c) {{ Write-Host "stop $Yes" }}
+function Invoke-Claude($c) {{ Write-Host 'claude'; throw 'client failed' }}
+function Test-LocalHealth {{ {health} }}
+function Start-Tunnel($c) {{ Write-Host 'tunnel'; $t = [pscustomobject]@{{ HasExited = $false }}; $t | Add-Member ScriptMethod Kill {{ param($all) Write-Host "closed $all" }}; $t }}
+function Wait-Model($t) {{ Write-Host 'wait'; {wait} }}
+function Read-Host($p) {{ '{answer}' }}
+function Write-Warning($m) {{ Write-Host "WARNING $m" }}
+""" + function("llm.ps1", "Assert-EvidenceRef") + "\n" + function("llm.ps1", "Invoke-Work") + "\ntry { Invoke-Work $c } catch { \"REFUSED $($_.Exception.Message)\" }\n"
+        return self.run_ps(script)
+
+    def test_work_runs_the_whole_session(self):
+        out = self.work("STORAGE_ONLY", answer="STOP")
+        # A client that fails must still close the tunnel and offer the stop.
+        self.assertEqual(out, ["start", "tunnel", "wait", "claude", "WARNING client failed", "closed True", "stop True"])
+        out = self.work("SSM_READY", answer="stop", health="$true")
+        self.assertEqual(out[:3], ["wait", "claude", "WARNING client failed"])  # An open tunnel is used, and not closed.
+        self.assertIn("still running and billable", out[-1])
+        self.assertNotIn("claude", self.work("SSM_READY", wait="$false"))
+
+    def test_work_checks_the_client_before_paying(self):
+        for blocked in (self.work("STORAGE_ONLY", evidence=""), self.work("STORAGE_ONLY", switches="$env:ANTHROPIC_BASE_URL = 'https://example.invalid'")):
+            self.assertEqual(len(blocked), 1)
+            self.assertIn("REFUSED", blocked[0])
+
+    def test_guest_log_query_matches_either_source(self):
+        text = (ROOT / "llm.ps1").read_text(encoding="utf-8")
+        self.assertIn("_SYSTEMD_UNIT=local-llm.service + SYSLOG_IDENTIFIER=local-llm", text)
 
     def test_status_reports_the_outside_controls(self):
         schedule = {"Schedules": [{"Name": "sec-ai-eval-deadline-i-1", "State": "ENABLED"}]}

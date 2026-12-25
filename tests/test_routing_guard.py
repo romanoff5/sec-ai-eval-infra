@@ -1,4 +1,5 @@
 """Offline behavioral tests for the routing boundary; no network or firewall changes."""
+import json
 import pathlib
 import shutil
 import subprocess
@@ -80,6 +81,33 @@ $e | Add-Member client_profile $home1
 CheckProfile $e $home1
 CheckProfile $e 'bare'
 """), ["PASS"] + ["FAIL"] * 21 + ["FAIL", "PASS", "FAIL"])
+
+    def test_changed_plugins_or_hooks_are_noticed(self):
+        settings = {"permissions": {"allow": ["a"]}, "enabledPlugins": {"pentest@x": True}}
+        state = {"mcpServers": {"web": {"command": "python"}}, "seenNotifications": 1, "projects": {"C:/a": {"mcpServers": {}, "history": 1}}}
+        cases = [(settings, state, 1),
+                 # Normal use: a saved permission rule and changed counters.
+                 ({**settings, "permissions": {"allow": ["a", "b"]}}, {**state, "seenNotifications": 2, "projects": {"C:/a": {"mcpServers": {}, "history": 2}}}, 1),
+                 ({**settings, "hooks": {"SessionStart": []}}, state, 1), ({**settings, "enabledPlugins": {}}, state, 1),
+                 (settings, {**state, "mcpServers": {"web": {"command": "other"}}}, 1), (settings, state, 2),
+                 (settings, {**state, "projects": {"C:/a": {"mcpServers": {"x": {"command": "y"}}}}}, 1)]
+        with tempfile.TemporaryDirectory() as tmp:
+            body = ""
+            for n, (s, c, plugins) in enumerate(cases):
+                folder = pathlib.Path(tmp) / str(n)
+                (folder / "plugins").mkdir(parents=True)
+                for name, data in (("settings.json", s), (".claude.json", c), ("plugins/installed_plugins.json", plugins)):
+                    (folder / name).write_text(json.dumps(data), encoding="utf-8")
+                body += f"Get-ClientSettingsHash '{folder}'\n"
+            (pathlib.Path(tmp) / "empty").mkdir()
+            hashes = self.run_ps(body + f"Get-ClientSettingsHash '{tmp}/empty'\n")
+        self.assertEqual(hashes[0], hashes[1])
+        self.assertEqual(len(set(hashes[1:])), len(cases))  # Every real change differs, an empty folder too.
+        self.assertEqual(self.run_ps("""
+Test-ClientSettingsChanged ([pscustomobject]@{ client_settings_sha256='a' }) 'a'
+Test-ClientSettingsChanged ([pscustomobject]@{ client_settings_sha256='a' }) 'b'
+Test-ClientSettingsChanged ([pscustomobject]@{ alias='x' }) 'b'
+"""), ["False", "True", "False"])  # Older reports have no hash.
 
     def test_missing_and_nonlocal_report_rejected(self):
         self.assertEqual(self.run_ps("""

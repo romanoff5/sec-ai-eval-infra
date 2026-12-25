@@ -87,7 +87,7 @@ locals {
     chat_template    = file("${path.module}/chat_template.py")
   }), "\r\n", "\n")
   bootstrap = replace(templatefile("${path.module}/bootstrap.sh.tftpl", {
-    prepare              = base64gzip(local.prepare)
+    prepare              = base64gzip(replace(local.prepare, "/\\n *# [^\\n]*/", "")) # Comments stay out: user data is limited to 16 KiB.
     model_filename       = local.model_cache_file
     model_alias          = local.model_api_alias
     image                = var.llama_image

@@ -1,6 +1,14 @@
 # Changelog
 
 ## Unreleased — v1.1 groundwork
+- **Fixed: long sessions could fail.** llama-server puts text that follows a tool result before that result, so the model often answered Claude Code's request for a summary with a tool call. 4 of 5 automatic compactions failed on AWS (live, 2026-12-25). The adjusted chat template restores the order in both modes. The next start runs the full API check once.
+- Changed: an AWS launch verifies the model files in reverse order and downloads the container image at the same time. The server then finds the first file in memory: loading took 36 seconds instead of 3.5 minutes on a live guest. Changes user data.
+- Added: `llm.ps1 work` runs a whole session in one terminal and offers to stop compute at the end.
+- Added: `status` shows how long the instance has run, an estimate of the compute cost and when the session ends itself.
+- Added: `client_check.py local|aws` tests the real client: a coding task, compaction and optionally a plugin agent.
+- Added: a warning when plugins, hooks or MCP servers in `claudeConfigDir` changed after the routing check.
+- Fixed: `diagnostics -Remote` showed no server log on a healthy guest.
+- Fixed: the `fetch` web tool returned PDF and image files as unreadable text; it now refuses them.
 - **Action needed before the next AWS launch:** an administrator creates one IAM role and `termination_role` is set in the infrastructure tfvars ([operations](docs/operations.md#termination-from-outside-the-guest-administrator-creates-one-role)). Preflight fails without it.
 - Added: two controls outside the guest terminate an instance whose own timers do not work: a scheduled deadline 30 minutes after `max_runtime_hours`, and an alarm on failed EC2 status checks. `status` shows both. Tested with mocked AWS only.
 - Changed: the guest installs no packages. The AMI must contain the NVIDIA driver, Docker and the container toolkit, and the guest records their versions. Changes user data; not run live yet.

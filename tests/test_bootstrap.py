@@ -58,6 +58,11 @@ VALUES = {
 SPLIT = {"prepare": "prepare.sh.tftpl"}  # Compressed inside the user data, so rendered separately.
 
 
+def without_comments(script):
+    """The same expression as in main.tf."""
+    return re.sub(r"\n *# [^\n]*", "", script)
+
+
 def render(name="bootstrap.sh.tftpl"):
     template = (ROOT / name).read_text(encoding="utf-8")
     # Unescape first: values are inserted as they are, like Terraform does. Only simple
@@ -66,7 +71,7 @@ def render(name="bootstrap.sh.tftpl"):
         if m.group(0) == "$" + "$" + "{":
             return "$" + "{"
         if m.group(1) in SPLIT:
-            data = gzip.compress(render(SPLIT[m.group(1)]).encode("utf-8"), mtime=0)
+            data = gzip.compress(without_comments(render(SPLIT[m.group(1)])).encode("utf-8"), mtime=0)
             return base64.b64encode(data).decode("ascii")
         return VALUES[m.group(1)]
     return re.sub(r"\$\$\{|\$\{([a-z_0-9]+)\}", value, template.replace("%%{", "%{"))
@@ -93,7 +98,12 @@ class BootstrapTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             (pathlib.Path(tmp) / "s.sh").write_bytes(("set -Eeuo pipefail\n" + block.replace("/opt/local-llm/", "./")).encode())
             subprocess.run([bash_path(), "./s.sh"], cwd=tmp, check=True, timeout=60)
-            self.assertEqual((pathlib.Path(tmp) / "prepare.sh").read_bytes().decode(), render("prepare.sh.tftpl"))
+            unpacked = (pathlib.Path(tmp) / "prepare.sh").read_bytes().decode()
+        full = render("prepare.sh.tftpl")
+        self.assertIn(r'base64gzip(replace(local.prepare, "/\\n *# [^\\n]*/", ""))', (ROOT / "main.tf").read_text(encoding="utf-8"))
+        # Only whole comment lines are missing.
+        self.assertEqual(unpacked.splitlines(), [line for line in full.splitlines() if not re.match(r" *# ", line)])
+        self.assertLess(len(unpacked), len(full))
 
     def test_user_data_fits_the_largest_split_model(self):
         # Checksums do not compress; everything else in these lines repeats.
@@ -105,7 +115,7 @@ class BootstrapTests(unittest.TestCase):
     def test_chat_template_step(self):
         """The template step of prepare.sh, run with a synthetic model."""
         script = render("prepare.sh.tftpl")
-        step = script[script.index("t=/opt/local-llm/template"):script.index("docker image inspect")]
+        step = script[script.index("t=/opt/local-llm/template"):script.index('wait "$image_pull"')]
         for template, expected in (("x " + chat_template.EFFORT_RULE, "TEMPLATE_ARGS=--chat-template-file /template/chat.jinja\n"),
                                    ("plain", "TEMPLATE_ARGS=\n"), (None, "TEMPLATE_ARGS=\n")):
             with tempfile.TemporaryDirectory() as tmp:
@@ -173,6 +183,18 @@ iptables() { echo "iptables $*" >> calls; }"""
         # A rule that cannot be set stops the launch.
         broken = stubs + "\niptables() { return 1; }"
         self.assertNotEqual(self.prepare_step(first, last, broken, min_host_ram_mib="16035")[0], 0)
+
+    def test_image_download_runs_beside_the_model_check(self):
+        script = render("prepare.sh.tftpl")
+        start, wait = script.index("image_pull=$!"), script.index('wait "$image_pull"')
+        self.assertLess(script.index("-i docker0"), start)  # Docker's restart would interrupt the download.
+        self.assertTrue(start < script.index("verify_model()") < wait)
+        lines = script[script.index("{ docker image inspect"):start] + "image_pull=$!\necho checking\n" + script[wait:]
+        for pull, expected in (("return 0", (0, "checking\n")),
+                               ("return 1", (1, "checking\nThe container image could not be downloaded\n"))):
+            stub = f'docker() {{ [[ "$1" == pull ]] || return 1; {pull}; }}\n'
+            done = subprocess.run([bash_path(), "-c", "set -euo pipefail\n" + stub + lines], capture_output=True, text=True, timeout=60)
+            self.assertEqual((done.returncode, done.stdout), expected)
 
     def test_reasoning_mode_reaches_llama_server(self):
         # llama.cpp b12855: "off" sets enable_thinking=false; live checks then passed without a stream shim.

@@ -87,6 +87,18 @@ Two further checks run before preflight, so nothing is paid for first:
 
 `llm.ps1 orphans` lists project-tagged instances, volumes, snapshots, security groups and launch templates, and schedules and alarms with the project's name prefix, that are missing from this checkout's state. It is read-only, exits 1 when it finds any, and covers eu-north-1 only.
 
+### One terminal
+
+~~~powershell
+llm.ps1 work                      # from the assessment workspace; arguments for Claude Code follow --
+~~~
+
+`work` starts the instance if it is not running (with the same plan review and `START`), opens the tunnel, waits for the model, runs Claude Code, and closes its tunnel when Claude Code ends. Then it asks whether to stop compute: type `STOP`, or press Enter to keep it running. A tunnel that is already open is used and left open. It checks `routingEvidenceRef` before anything is paid for. After a change of the model, image, server options or Claude Code, open a tunnel, run `routing-check`, and update `routingEvidenceRef` first.
+
+`status` shows how long the instance has been running, the compute cost so far at the current Spot price, and the local time at which the session ends itself. Disk, public IP and transfer are not included.
+
+### Two terminals
+
 Terminal 1 (keep open):
 
 ~~~powershell
@@ -117,6 +129,7 @@ Claude Code, its plugins and its tools always run on your PC; only the model run
 
 - The normal `~/.claude` folder is refused, because its sign-in, hooks and personal notes would reach the session.
 - Set the option before `routing-check`: evidence taken with `--bare` does not cover it, and the launcher asks for a new check. The check starts no MCP servers.
+- The routing evidence records a hash of the hooks, plugins, MCP servers and other settings in the folder. If they change later, `claude` warns before it starts. Saved permission rules do not count.
 - The firewall rule still blocks only the Claude executable. MCP servers and shell tools keep their own network access, and the web tools in that folder run without a prompt. For client data that must not reach the internet, leave the option empty.
 - Claude Code's own WebSearch and WebFetch do not work with a self-hosted model. Plugin agents that name only those tools have no web access.
 

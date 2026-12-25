@@ -74,7 +74,7 @@ Local mode pins a build in [local-runtime.json](../models/local-runtime.json); A
 
 1. Put the new build and its checksums into `models/local-runtime.json`, then run `llm_local.py fetch`. The previous build stays in `homeDir\runtime-bNNNNN`.
 2. Run `llm_local.py start`, `wait`, and `verify` three times. Then set `"reasoning": "auto"` in a copy of the profile and repeat. Every check must pass each time; `multiple_tools` also fails on duplicated tool calls.
-3. Do one coding task with `llm_local.py claude`.
+3. Run `python client_check.py local`, with `--agent pentest:injection-tester` if you use plugins. It lets Claude Code fix a small module and work through a compaction, and checks the results itself. For AWS, use `client_check.py aws` with an open tunnel.
 4. Export the AWS profiles again with the digest of the same build, and run the API suite in the next approved session.
 5. To go back, restore `models/local-runtime.json` from Git. The old build is still on disk, so nothing is downloaded.
 

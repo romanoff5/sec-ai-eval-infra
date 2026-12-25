@@ -4,7 +4,7 @@
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('help','status','preflight','plan','start','resume','connect','wait','verify','claude','stop','models','diagnostics','launch-diagnostics','routing-check','orphans')]
+    [ValidateSet('help','status','preflight','plan','start','resume','connect','wait','verify','claude','stop','models','diagnostics','launch-diagnostics','routing-check','orphans','work')]
     [string]$Command = 'help',
     # Private configuration (never in Git). See docs/operations.md.
     [string]$Config = (Join-Path $HOME '.sec-ai-eval/llm.config.json'),
@@ -53,6 +53,11 @@ Daily workflow (from any directory):
   llm.ps1 connect                SSM tunnel with keepalive (keep this terminal open)
   llm.ps1 claude [-- claude args] In another terminal, from the assessment workspace
   llm.ps1 stop                   Reviewed plan -> confirmation -> terminate compute, keep model EBS
+
+The same in one terminal, from the assessment workspace:
+  llm.ps1 work [-Model NAME] [-- claude args]
+                                 start if needed (still asks for START), open the tunnel, wait for the
+                                 model, run Claude Code, close the tunnel, then offer to stop compute
 
 Other:
   llm.ps1 resume [-Model NAME]   Like start, but requires existing retained storage
@@ -223,6 +228,11 @@ function Invoke-Status($c, [switch]$Quiet) {
     $s = ($json | Out-String | ConvertFrom-Json)
     if (-not $Quiet) {
         $s | Format-List | Out-Host
+        if ($s.outside_deadline_utc) {
+            # main.tf sets the outside deadline 30 minutes after the guest's own.
+            $ends = [datetime]::SpecifyKind([datetime]$s.outside_deadline_utc, 'Utc').AddMinutes(-30)
+            Write-Host ("This session ends by itself at about {0:HH:mm} local time, in {1} minutes. Save your work before that." -f $ends.ToLocalTime(), [Math]::Max(0, [int]($ends - [datetime]::UtcNow).TotalMinutes))
+        }
         if (@($s.external_deadline, $s.external_health) | Where-Object { $_ -in @('MISSING','unknown') }) {
             Write-Warning 'Termination from outside the guest is not confirmed; only the timers inside the guest limit the cost. Run llm.ps1 stop if you do not need the instance.'
         }
@@ -551,11 +561,15 @@ function Invoke-Stop($c) {
     if ($s -ne 'STORAGE_ONLY') { Write-Warning "Expected STORAGE_ONLY after stop; got $s. Volume detach can lag termination; rerun llm.ps1 status." }
 }
 
-function Invoke-Claude($c) {
+function Assert-EvidenceRef($c) {
     if (-not $c.routingEvidenceRef -or [string]$c.routingEvidenceRef -notmatch '^[A-Za-z]:[\\/]' -or
         [IO.Path]::GetExtension([string]$c.routingEvidenceRef) -ine '.json') {
         Fail 'routingEvidenceRef must be an existing absolute local JSON file. Run llm.ps1 routing-check again.'
     }
+}
+
+function Invoke-Claude($c) {
+    Assert-EvidenceRef $c
     # The lower-level launcher validates evidence and active firewall itself; direct invocation is not a bypass.
     $p = @{ ApprovedLocalRouting = $true; NetworkIsolationVerified = $true; RoutingEvidencePath = [string]$c.routingEvidenceRef; LocalPort = $LocalPort; ClaudeArgs = $Rest }
     if ($c.localClaudeExe) { $p.ClaudeExe = [string]$c.localClaudeExe }
@@ -571,6 +585,63 @@ function Get-ModelDiskReport([string]$Text, [string[]]$KnownIds) {
         $used = $name -cmatch '^([a-f0-9]{64})(-[0-9]{5}-of-[0-9]{5})?[.]gguf$' -and $KnownIds -contains $Matches[1]
         [pscustomobject]@{ GiB = [Math]::Round([long]$m.Groups[1].Value / 1GB, 1); Profile = $(if ($used) { 'used' } else { 'NOT USED' }); File = $name }
     }
+}
+
+# The tunnel as a child of this console: closing the window or leaving 'work' ends it, so a forgotten
+# tunnel cannot keep the instance on the longer connected idle limit. Input comes from an empty file,
+# because a shared console input would take keystrokes from Claude Code.
+function Start-Tunnel($c) {
+    $dir = Join-Path $Root 'private/tunnel'
+    $null = New-Item -ItemType Directory -Force -Path $dir
+    $none = Join-Path $dir 'no-input.txt'
+    Set-Content -LiteralPath $none -Value '' -NoNewline
+    $quoted = @((Join-Path $Root 'connect.ps1'), $c.profile) | ForEach-Object { "'" + ($_ -replace "'","''") + "'" }
+    $command = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("& $($quoted[0]) -Profile $($quoted[1]) -LocalPort $LocalPort"))
+    return Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand',$command) -PassThru -NoNewWindow `
+        -RedirectStandardInput $none -RedirectStandardOutput (Join-Path $dir 'output.txt') -RedirectStandardError (Join-Path $dir 'errors.txt')
+}
+
+function Test-LocalHealth {
+    try { return (Invoke-RestMethod -Uri "http://127.0.0.1:$LocalPort/health" -NoProxy -TimeoutSec 5 -MaximumRedirection 0).status -eq 'ok' } catch { return $false }
+}
+
+# False when the model is not ready in time, is not the expected one, or the tunnel ended.
+function Wait-Model($Tunnel) {
+    # A process of its own, because the script ends with exit.
+    $wait = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @('-NoProfile','-File',('"' + (Join-Path $Root 'wait-ready.ps1') + '"'),'-LocalPort',$LocalPort) -PassThru -NoNewWindow
+    $null = $wait.Handle  # Without it, .NET does not keep the exit code.
+    while (-not $wait.WaitForExit(1000)) {
+        if ($Tunnel -and $Tunnel.HasExited) { $wait.Kill($true); return $false }
+    }
+    return $wait.ExitCode -eq 0
+}
+
+function Invoke-Work($c) {
+    Assert-EvidenceRef $c  # Before anything paid.
+    if ($env:ANTHROPIC_BASE_URL -and $env:ANTHROPIC_BASE_URL.TrimEnd('/') -ne "http://127.0.0.1:$LocalPort") { Fail 'ANTHROPIC_BASE_URL points somewhere else; unset it first. Nothing started.' }
+    $state = Invoke-Status $c -Quiet
+    if ($state -ne 'SSM_READY') { Invoke-Start $c }
+    if ((Invoke-Status $c) -ne 'SSM_READY') { Fail 'The instance is not reachable; inspect llm.ps1 status. Compute may be running and billable.' }
+    $tunnel = $null
+    try {
+        if (Test-LocalHealth) { Write-Step 'using the tunnel that is already open' }
+        else {
+            Write-Step 'opening the tunnel and waiting for the model'
+            $tunnel = Start-Tunnel $c
+        }
+        if (-not (Wait-Model $tunnel)) {
+            Get-Content -LiteralPath (Join-Path $Root 'private/tunnel/errors.txt') -Tail 5 -ErrorAction SilentlyContinue | Out-Host
+            Write-Warning 'The model is not reachable. Compute is still running and billable.'
+        } else {
+            try { Invoke-Claude $c } catch { Write-Warning $_.Exception.Message }
+        }
+    } finally {
+        if ($tunnel -and -not $tunnel.HasExited) { $tunnel.Kill($true) }
+    }
+    $null = Invoke-Status $c
+    if ($Yes) { Write-Warning 'Compute is still running and billable. Run llm.ps1 stop when you are done.'; return }
+    if ((Read-Host 'Type STOP to stop compute now, or press Enter to keep it running') -ceq 'STOP') { $script:Yes = $true; Invoke-Stop $c }
+    else { Write-Warning 'Compute is still running and billable. Run llm.ps1 stop when you are done.' }
 }
 
 function Invoke-Models($c) {
@@ -612,7 +683,8 @@ function Invoke-Diagnostics($c) {
         # Output is filtered to ASCII on the guest: AWS CLI v2 on Windows truncated the JSON
         # when systemctl printed non-ASCII status glyphs (live, 2026-11-30).
         $cmds = @('systemctl --no-pager --lines=0 status local-llm-prepare local-llm local-llm-watchdog.timer local-llm-deadline.timer',
-            'journalctl --no-pager -o short-iso -n 60 -u local-llm-prepare -u local-llm -t local-llm',
+            # '-u' and '-t' together show only entries that match both, which hid the server log.
+            'journalctl --no-pager -o short-iso -n 60 _SYSTEMD_UNIT=local-llm-prepare.service + _SYSTEMD_UNIT=local-llm.service + SYSLOG_IDENTIFIER=local-llm',
             'nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv',
             'df -h /models; find /models -maxdepth 1 -type f -printf "MODEL-FILE %s %f\n"; free -m',
             'cat /var/lib/local-llm/versions; docker inspect --format "user {{.Config.User}} read-only {{.HostConfig.ReadonlyRootfs}} memory {{.HostConfig.Memory}}" local-llm; iptables -S DOCKER-USER; iptables -S INPUT',
@@ -661,6 +733,7 @@ switch ($Command) {
     }
     'start'       { Invoke-Start $cfg }
     'resume'      { Invoke-Start $cfg -RequireStorage }
+    'work'        { Invoke-Work $cfg }
     'connect'     { & (Join-Path $Root 'connect.ps1') -Profile $cfg.profile -LocalPort $LocalPort; exit $LASTEXITCODE }
     'wait'        { & (Join-Path $Root 'wait-ready.ps1') -LocalPort $LocalPort; exit $LASTEXITCODE }
     'verify'      {

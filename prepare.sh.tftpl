@@ -143,6 +143,9 @@ systemctl restart docker
 for chain in DOCKER-USER INPUT; do
   iptables -I "$chain" -i docker0 -m conntrack --ctstate NEW -j DROP
 done
+# The image goes to the root disk while the model is read from its own disk, so both run together.
+{ docker image inspect '${image}' >/dev/null 2>&1 || docker pull -q '${image}'; } &
+image_pull=$!
 # One line per file: sha256 size cache-name url
 downloads='${model_downloads}'
 verify_model() {
@@ -151,7 +154,9 @@ verify_model() {
 }
 need=0
 todo=''
-# Check every file before downloading any, so a bad cache or a full disk fails early.
+# Check every file before downloading any, so a bad cache or a full disk fails early. The last file
+# goes first: the server loads the first one first, and then finds it in memory. In file order a
+# model larger than the free memory was read from the disk twice (4 paid minutes, live 2026-12-25).
 while read -r sha size name url; do
   model="/models/$name"
   for p in "$model" "$model.part" "$model.part.sha256"; do
@@ -177,7 +182,7 @@ while read -r sha size name url; do
   fi
   need=$(( need + size - partial_size ))
   todo+="$sha $size $name $url"$'\n'
-done <<< "$downloads"
+done < <(tac <<< "$downloads")
 if [[ -n "$todo" ]]; then
   free_bytes=$(df -PB1 /models | awk 'NR==2 {print $4}')
   [[ "$free_bytes" =~ ^[0-9]+$ ]] || exit 1
@@ -219,4 +224,4 @@ ADJUST
 python3 $t/adjust.py '/models/${model_filename}' $t/chat.jinja || { rm -f $t/chat.jinja; logger -t local-llm 'Chat template not adjusted'; }
 echo "TEMPLATE_ARGS=$([[ ! -s $t/chat.jinja ]] || echo --chat-template-file /template/chat.jinja)" > $t/server.env
 echo "MEMORY_ARGS=--memory $${container_mib}m" >> $t/server.env
-docker image inspect '${image}' >/dev/null 2>&1 || docker pull '${image}'
+wait "$image_pull" || { echo 'The container image could not be downloaded'; exit 1; }

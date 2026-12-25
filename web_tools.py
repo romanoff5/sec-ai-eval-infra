@@ -124,6 +124,8 @@ def get(url, accept="*/*", opener=None):
         raw = response.read(MAX_BYTES)
         kind = response.headers.get_content_type()
         charset = response.headers.get_content_charset() or "utf-8"
+        if raw.startswith(b"%PDF-") or (b"\0" in raw[:8192] and not charset.lower().startswith("utf-16")):
+            raise ValueError(f"Not a text page ({kind}); fetch reads only text and HTML")
         try:
             return response.geturl(), kind, raw.decode(charset, "replace")
         except LookupError:

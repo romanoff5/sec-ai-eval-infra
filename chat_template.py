@@ -3,9 +3,9 @@
 
 Claude clients send an effort level with most requests and may return tool-search results. The Qwen4
 template stops with an error on both: on any effort while thinking is off, on the levels "medium"
-and "max", and on tool_reference items. This reads the template from the GGUF file and writes an
-adjusted copy for llama-server --chat-template-file. A template without these exact rules is left
-alone, and the model file is never changed.
+and "max", and on tool_reference items. llama-server itself puts text that follows a tool result
+before that result. This reads the template from the GGUF file and writes an adjusted copy for
+llama-server --chat-template-file. The model file is never changed.
 
 llm_local.py imports this file. The AWS guest gets a copy inside its user data, which is limited to
 16 KiB, so keep it small and free of imports from this repository.
@@ -28,6 +28,25 @@ CONTENT_RULE = """            {%- else -%}
                 {{- raise_exception('Unexpected content part type '"""
 CONTENT_FIX = """            {%- elif item.get('type') == 'tool_reference' -%}
                 {{- 'Tool available: ' ~ item.get('tool_name', '') ~ '\\n' -}}
+"""
+# Claude clients send tool results and then text in one message; llama-server (b13681) passes the text on
+# first. The model then answers the result and misses the text: 4 of 5 requests to summarize a long
+# conversation got a tool call instead (live, 2026-12-25). Only that defect puts a user message between a
+# tool call and its result, so other conversations keep their order.
+ORDER_FIX = """{%- set fix = namespace(out=[], held=[], called=false) -%}
+{%- for m in messages -%}
+    {%- if m.role == 'user' and fix.called -%}
+        {%- set fix.held = [m] -%}
+        {%- set fix.called = false -%}
+    {%- elif m.role == 'tool' -%}
+        {%- set fix.out = fix.out + [m] -%}
+    {%- else -%}
+        {%- set fix.out = fix.out + fix.held + [m] -%}
+        {%- set fix.held = [] -%}
+        {%- set fix.called = m.role == 'assistant' and m.tool_calls is defined and m.tool_calls -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- set messages = fix.out + fix.held -%}
 """
 
 
@@ -56,6 +75,8 @@ def adjust(template):
         result = EFFORT_FIX + result
     if template.count(CONTENT_RULE) == 1 and "'tool_reference'" not in template:
         result = result.replace(CONTENT_RULE, CONTENT_FIX + CONTENT_RULE)
+    if "tool_calls" in template and "messages" in template:
+        result = ORDER_FIX + result
     return None if result == template else result
 
 

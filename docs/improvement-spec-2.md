@@ -1,0 +1,81 @@
+# Improvement specification 2: daily use
+
+Status, 2026-12-25: steps 1-8 are built and tested offline. The "Live" column says what a real session has shown. It follows the [first specification](improvement-spec.md), whose step 7 (live acceptance) is still open.
+
+The live sessions of 2026-12-25 showed where time and attention are lost: a launch needed 10 to 11 paid minutes, a session needed three terminals, and the checks with the real client were done by hand.
+
+| Step | What | Live |
+|---|---|---|
+| 1 | Faster AWS startup | Not yet |
+| 2 | One command for a session | Not yet |
+| 3 | Time, cost and end of a session | Not yet |
+| 4 | Who ended the instance | Not yet |
+| 5 | Server log in the remote diagnostics | The new query was run on a live guest |
+| 6 | Repeatable check with the real client | Not yet |
+| 7 | Notice changed plugins, hooks and MCP servers | Not applicable |
+| 8 | Refuse binary files in `fetch` | Not applicable |
+
+## Steps
+
+### 1. Faster AWS startup
+
+**Problem.** Of the 10 minutes from boot to ready on 2026-12-25, 4 went into verifying the 33 GB model, 47 seconds into the container image and 3.5 into loading the model. The disk delivers about 130 MB/s, and the model was read twice: verified in file order, the first file had left the memory again when the server wanted it.
+
+**Change.** The guest verifies the last file first, so the first file is still in memory when the server loads it. The image is downloaded while the files are verified. Every checksum is still verified at every launch.
+
+**Done when** a live launch is ready clearly faster, and a wrong checksum or a failed image download still stops the launch.
+
+### 2. One command for a session
+
+**Problem.** A session needs `start`, `connect`, `wait` and `claude` in at least two terminals, and `stop` is easy to forget.
+
+**Change.** `llm.ps1 work` runs all of it in the assessment folder. It checks the client settings before anything paid, still asks for `START`, uses a tunnel that is already open, and closes its own tunnel at the end. Then it offers to stop compute. The single commands stay.
+
+**Done when** a session works from one terminal, a failing client still closes the tunnel, and compute never stops without a confirmation.
+
+### 3. Time, cost and end of a session
+
+**Problem.** `status` did not say how long an instance had been running, what it had cost, or when it would end itself.
+
+**Change.** `status` shows the running minutes, an estimate from the current Spot price, and the local time at which the session ends. The estimate covers compute only. A failed query leaves its field empty and does not change the status.
+
+### 4. Who ended the instance
+
+**Problem.** `launch-diagnostics` shows the guest's own reason. If AWS ends a hung guest, there is none, and the operator cannot tell a scheduled end from a fault.
+
+**Change.** `launch-diagnostics` also reads the termination event from CloudTrail and names the cause: the operator, the scheduled deadline, the hung-guest alarm or an unknown caller.
+
+### 5. Server log in the remote diagnostics
+
+**Problem.** `diagnostics -Remote` printed "No entries" on a healthy server. The query asked for entries that match a unit and a tag; it should be either.
+
+### 6. Repeatable check with the real client
+
+**Problem.** The API suite sends single requests. Whether Claude Code can edit files, start a plugin agent and survive a compaction was tested by hand after every change.
+
+**Change.** `client_check.py local|aws` runs these tasks through the normal launcher in a temporary folder and checks the files and facts itself. The model may run only the unit tests. The report holds counts and results, no answers.
+
+**Limits.** The model's code runs on the operator's computer, as in normal use. One pass does not prove that every session works.
+
+### 7. Notice changed plugins, hooks and MCP servers
+
+**Threat.** Routing evidence names the folder in `claudeConfigDir`, not its contents. A plugin update or a changed hook could start programs that the check never saw.
+
+**Change.** The evidence records a hash of the hooks, plugins, MCP servers and other settings. A later difference gives a warning before the client starts. Saved permission rules do not count, because Claude Code adds them during normal work. It is a warning, not a block: the evidence itself never covered MCP servers.
+
+### 8. Refuse binary files in `fetch`
+
+**Problem.** A PDF or image was returned as up to 20,000 unreadable characters. `fetch` now says that it reads only text and HTML.
+
+## Not planned
+
+| Idea | Why not |
+|---|---|
+| Skip the checksums on a known disk | They protect against a changed or damaged model; step 1 saves most of the time without giving that up |
+| Faster model disk | More throughput is billed every month, also without sessions |
+| A warning in `verify` about the block order after text | llama.cpp has the defect, Claude Code copes with it, and the operator cannot act on it |
+
+## Needs the operator
+
+- The rest of the live acceptance: an interactive session of two hours and a Spot interruption through AWS FIS, which needs one more IAM role.
+- A key for the inference server (A04): a decision on where it is stored.

@@ -2,6 +2,7 @@
 import contextlib
 import hashlib
 import http.server
+import importlib.util
 import io
 import json
 import os
@@ -188,7 +189,8 @@ class WebToolTests(unittest.TestCase):
                              {"title": f"T{n}", "url": f"https://e/{n}", "content": "c"} for n in range(30)]})),
                          "/page": ("text/html; charset=utf-8", "<html><head><title>Ti</title><style>no</style></head><body>"
                                    "<nav>menu</nav><p>Hello   \u017b</p><script>bad()</script><p>World</p></body></html>"),
-                         "/long": ("text/plain", "x" * 45000)}
+                         "/long": ("text/plain", "x" * 45000), "/pdf": ("application/pdf", "%PDF-1.7 text"),
+                         "/image": ("application/octet-stream", "\x89PNG\0\0")}
                 kind, text = pages.get(self.path.split("?")[0], (None, ""))
                 moved = {"/moved": "/page", "/ftp": "ftp://127.0.0.1/x", "/file": "file:///etc/passwd"}.get(self.path)
                 self.send_response(302 if moved else 200 if kind else 404)
@@ -225,6 +227,14 @@ class WebToolTests(unittest.TestCase):
         self.assertTrue(replies[2]["result"]["isError"])
         self.assertIn("not a public internet address", replies[2]["result"]["content"][0]["text"])
         self.assertEqual(replies[3]["error"]["code"], -32601)
+
+    def test_binary_files_are_refused(self):
+        """Their bytes, read as text, would fill the context with noise."""
+        with patch.object(web_tools, "is_public", return_value=True):
+            for path in ("/pdf", "/image"):
+                reply = web_tools.call("", "fetch", {"url": self.base + path})
+                self.assertTrue(reply["isError"])
+                self.assertIn("Not a text page", reply["content"][0]["text"])
 
     def test_page_text(self):
         with patch.object(web_tools, "is_public", return_value=True):
@@ -310,6 +320,23 @@ class ChatTemplateTests(unittest.TestCase):
     def test_other_models_keep_their_template(self):
         for template in ("{{ messages }}", None):  # The key as a mere value is not a match.
             self.assertEqual(self.run_on(template), (False, None))
+
+    @unittest.skipUnless(importlib.util.find_spec("jinja2"), "jinja2 is not installed")
+    def test_text_after_a_tool_result_stays_after_it(self):
+        import jinja2
+        template = chat_template.adjust("{% for m in messages %}{{ m.role[0] }}{{ m.content }}{% if m.tool_calls %}!{% endif %} {% endfor %}")
+        call = {"role": "assistant", "content": "", "tool_calls": [1]}
+        user, tool = (lambda c: {"role": "user", "content": c}), (lambda c: {"role": "tool", "content": c})
+        def order(*messages):
+            return jinja2.Template(template).render(messages=list(messages)).split()
+        # llama-server moved the text (2) in front of the results of the same message.
+        self.assertEqual(order(user(1), call, user(2), tool("a"), tool("b")), ["u1", "a!", "ta", "tb", "u2"])
+        self.assertEqual(order(user(1), call, user(2), tool("a"), call, user(3), tool("b"), {"role": "system", "content": 9}),
+                         ["u1", "a!", "ta", "u2", "a!", "tb", "u3", "s9"])
+        # Every other order is kept, also of a call that was never answered.
+        for kept in ([user(1), call, tool("a"), user(2), user(3)], [user(1), call, user(2), user(3)], [call, user(2), {"role": "assistant", "content": 5}],
+                     [user(1), {"role": "assistant", "content": 5}, user(2), tool("a")], []):
+            self.assertEqual(order(*kept), [m["role"][0] + str(m["content"]) + "!" * ("tool_calls" in m) for m in kept])
 
     def test_damaged_file_is_an_error(self):
         for damage in (lambda d: d[:-5], lambda d: b"NOPE" + d[4:]):

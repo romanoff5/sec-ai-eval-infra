@@ -52,7 +52,7 @@ def check_tool(api, alias, stream=False):
     followup["messages"] = request["messages"] + [
         {"role": "assistant", "content": result["content"]},
         {"role": "user", "content": [{"type": "tool_result", "tool_use_id": calls[0]["id"], "content": receipt},
-                                     {"type": "text", "text": "Return exactly the tool result text and nothing else."}]}
+                                     {"type": "text", "text": "Do not call a tool. Answer with exactly the text of the tool result and nothing else."}]}
     ]
     reply = message(api.post("/v1/messages", followup), alias)
     require(reply["stop_reason"] == "end_turn" and text_content(reply).strip() == receipt, "tool result roundtrip mismatch")

@@ -165,6 +165,36 @@ function Resolve-ClaudeConfigDir([string]$Path) {
     }
     return $full
 }
+# What can start programs or connections in that folder: hooks and other settings, plugins and MCP servers.
+# Permission rules are left out, because Claude Code adds to them during normal work.
+function Get-ClientSettingsHash([string]$Folder) {
+    $parts = [ordered]@{}
+    foreach ($name in 'settings.json', 'settings.local.json') {
+        $path = Join-Path $Folder $name
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            $parts[$name] = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json | Select-Object -Property * -ExcludeProperty permissions
+        }
+    }
+    $path = Join-Path $Folder '.claude.json'
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+        $state = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -AsHashtable
+        $parts['mcp'] = $state['mcpServers']
+        $projects = $state['projects']
+        foreach ($project in @(if ($projects) { $projects.Keys | Sort-Object })) {
+            if ($projects[$project]['mcpServers'].Count) { $parts["mcp $project"] = $projects[$project]['mcpServers'] }
+        }
+    }
+    $path = Join-Path $Folder 'plugins/installed_plugins.json'
+    if (Test-Path -LiteralPath $path -PathType Leaf) { $parts['plugins'] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash }
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($parts | ConvertTo-Json -Depth 30 -Compress))
+    return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+}
+
+# The evidence stays valid for the client and model. The operator decides whether the change matters.
+function Test-ClientSettingsChanged($Evidence, [string]$CurrentHash) {
+    return [bool]($Evidence.PSObject.Properties.Name -contains 'client_settings_sha256' -and $Evidence.client_settings_sha256 -and $Evidence.client_settings_sha256 -cne $CurrentHash)
+}
+
 function Read-RoutingEvidence([string]$Path) {
     if (-not $Path -or -not [IO.Path]::IsPathFullyQualified($Path) -or [IO.Path]::GetExtension($Path) -ine '.json' -or
         $Path -notmatch '^[A-Za-z]:[\\/]' -or $Path.Substring(2).Contains(':')) {
