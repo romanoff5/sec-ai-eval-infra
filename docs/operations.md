@@ -156,7 +156,7 @@ The per-session compute allowance is an estimate, not a cumulative spending limi
 
 ## Troubleshooting
 
-- **The tunnel closed by itself.** `connect` reopens it up to three times in a row; a tunnel that worked for five minutes starts the count again. It never starts or replaces compute. If the instance is gone, use `launch-diagnostics`.
+- **The tunnel closed by itself.** `connect` reopens it up to three times in a row; a tunnel that worked for five minutes starts the count again. End it with Ctrl+C: if you close the window instead, AWS keeps the session for 20 more minutes and the idle shutdown comes later. It never starts or replaces compute. If the instance is gone, use `launch-diagnostics`.
 
 - `llm.ps1 diagnostics` checks local tools, AWS state, the tunnel port and runtime identity. `-Remote` adds guest service status, recent `local-llm` journal lines, GPU memory, the container restrictions and disk usage via SSM Run Command. It also lists the files on the model disk and marks those that no profile uses; it deletes nothing (needs `ssm:SendCommand`; read-only commands).
 - Port in use: another tunnel or a local proxy owns `localPort`. Change `localPort` in the config.
@@ -169,4 +169,4 @@ The per-session compute allowance is an estimate, not a cumulative spending limi
 
 ## Validation status
 
-A complete session was run live on 2026-12-24; [Claude compatibility](claude-compatibility.md) lists the results and what has not been tested. A release still needs the live acceptance in release-validation.md.
+Live sessions were run on 2026-12-24 and 2026-12-25; [Claude compatibility](claude-compatibility.md) lists the results. Not tested: a real Spot interruption and an interactive session of several hours. A release still needs the live acceptance in release-validation.md.

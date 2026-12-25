@@ -437,7 +437,11 @@ function Show-GuestReason([string[]]$AwsArgs, [string]$TerminationRole = '') {
     $lines = @([regex]::Matches([string]$console.Output, 'LLM-REASON ([\x20-\x7e]{1,200})') | ForEach-Object { $_.Groups[1].Value })
     Write-Host "Guest reason for $($latest.InstanceId) ($($latest.State.Name)):"
     if ($lines.Count) { $lines | Select-Object -Last 20 | ForEach-Object { Write-Host "  $_" } }
-    else { Write-Host '  none recorded yet; EC2 can publish console output a few minutes late.' }
+    else {
+        # AWS keeps a copy from some moment, which can be older than the shutdown (23 minutes, live 2026-12-25).
+        $copied = if ($console.Timestamp) { ([datetime]$console.Timestamp).ToUniversalTime().ToString('HH:mm:ssZ') } else { 'an unknown time' }
+        Write-Host "  none in the console copy that AWS made at $copied. A copy older than the shutdown cannot contain the reason; it may be updated later."
+    }
 }
 
 # Who ended an instance. EC2 names a shutdown from inside and a Spot interruption; anything else is a
@@ -628,8 +632,8 @@ function Start-Tunnel($c) {
         -RedirectStandardInput $none -RedirectStandardOutput (Join-Path $dir 'output.txt') -RedirectStandardError (Join-Path $dir 'errors.txt')
 }
 
-# Ending the process alone leaves the session open at AWS, and the guest then waits for the longer connected
-# idle limit (live, 2026-12-25). So the session is closed there too.
+# Ending the process alone leaves the session open at AWS for 20 more minutes, and the guest counts it as a
+# connected operator (live, 2026-12-25). So the session is closed there too.
 function Close-Tunnel($Tunnel, $c) {
     if (-not $Tunnel.HasExited) { $Tunnel.Kill($true); $null = $Tunnel.WaitForExit(5000) }
     $PSNativeCommandUseErrorActionPreference = $false

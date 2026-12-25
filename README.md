@@ -14,6 +14,7 @@ llm.ps1 start         # preflight -> reviewed plan -> type START (paid)
 llm.ps1 connect       # terminal 1: SSM tunnel, keep open
 llm.ps1 claude        # terminal 2, from the authorized assessment workspace
 llm.ps1 stop          # terminate compute, keep the model disk; later: llm.ps1 resume
+llm.ps1 work          # or all of this in one terminal
 ~~~
 
 See [Daily operations](docs/operations.md) for one-time setup (private `llm.config.json`, model profiles), runtime limits and troubleshooting. The individual scripts below remain available and are what `llm.ps1` calls.

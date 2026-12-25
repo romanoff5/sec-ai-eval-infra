@@ -42,7 +42,7 @@ EBS is billed for its size, not its contents, and a volume cannot shrink. To mov
 - Exercise AWS FIS Spot interruption only after separate authorization and budget approval; inspect actual state and confirm no relaunch.
 - Verify manual reconciliation with compute=false and that existing EBS is retained.
 
-Run ci-local.ps1 first (on Windows use Git Bash and PowerShell 7+). Unit tests use fake commands and do not touch IMDS, AWS, Docker or real disks. The GPU runtime and SSM worked in the live session of 2026-12-24 ([Claude compatibility](claude-compatibility.md)); a Spot interruption, the deadline and idle shutdown and a hung guest have not been tested live.
+Run ci-local.ps1 first (on Windows use Git Bash and PowerShell 7+). Unit tests use fake commands and do not touch IMDS, AWS, Docker or real disks. The GPU runtime and SSM worked in the live session of 2026-12-24 ([Claude compatibility](claude-compatibility.md)); the scheduled deadline, the idle shutdown and a hung guest on 2026-12-25. A Spot interruption has not been tested live.
 
 
 ## Explicit AZ migration (manual, separately authorized)

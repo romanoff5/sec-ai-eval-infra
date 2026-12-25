@@ -349,6 +349,8 @@ function aws { $global:LASTEXITCODE = 0
 Show-GuestReason @('--output','json')
 """
         self.assertEqual(self.run_ps(script), ["END i-new", "Guest reason for i-new (terminated):", "  Insufficient free model disk space", "  second"])
+        empty = script.replace("LLM-REASON", "OTHER").replace('{"Output"', '{"Timestamp":"2026-01-02T03:55:04+00:00","Output"')
+        self.assertIn("made at 03:55:04Z", self.run_ps(empty)[-1])
 
     def connect(self, stable, sessions):
         """connect.ps1 with AWS replaced. The instance stops being 'running' after this many sessions."""

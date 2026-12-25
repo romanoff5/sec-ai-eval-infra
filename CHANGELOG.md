@@ -3,6 +3,7 @@
 ## Unreleased — v1.1 groundwork
 - **Fixed: long sessions could fail.** llama-server puts text that follows a tool result before that result, so the model often answered Claude Code's request for a summary with a tool call. 4 of 5 automatic compactions failed on AWS (live, 2026-12-25). The adjusted chat template restores the order in both modes. The next start runs the full API check once.
 - Changed: an AWS launch verifies the model files in reverse order and downloads the container image at the same time. The server then finds the first file in memory: loading took 36 seconds instead of 3.5 minutes on a live guest. Changes user data.
+- Verified live on AWS (2026-12-25): both outside controls, the idle shutdown, the container limits and llama.cpp b13681.
 - Added: `llm.ps1 work` runs a whole session in one terminal and offers to stop compute at the end.
 - Added: `status` shows how long the instance has run, an estimate of the compute cost and when the session ends itself.
 - Added: `client_check.py local|aws` tests the real client: a coding task, compaction and optionally a plugin agent.

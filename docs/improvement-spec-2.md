@@ -10,12 +10,12 @@ The live sessions of 2026-12-25 showed where time and attention are lost: a laun
 | 1 | Faster AWS startup | Yes: 6 minutes from boot to ready, before 10 |
 | 2 | One command for a session | Yes; the test found that the SSM session stayed open, which is fixed |
 | 3 | Time, cost and end of a session | Yes |
-| 4 | Who ended the instance | Yes: the schedule and the alarm were named correctly |
+| 4 | Who ended the instance | Yes: the schedule, the alarm and the guest were named correctly |
 | 5 | Server log in the remote diagnostics | The new query was run on a live guest |
 | 6 | Repeatable check with the real client | Yes: coding, compaction and plugin agent passed on AWS |
 | 7 | Notice changed plugins, hooks and MCP servers | Not applicable |
 | 8 | Web pages: binary files, size and links | Not applicable |
-| 9 | Reconnects over a whole day | Not yet |
+| 9 | Reconnects over a whole day | No |
 
 ## Steps
 
@@ -43,7 +43,7 @@ The live sessions of 2026-12-25 showed where time and attention are lost: a laun
 
 **Done when** a session works from one terminal, a failing client still closes the tunnel, and compute never stops without a confirmation.
 
-**Found live.** `work` ended its tunnel process, but the SSM session stayed open at AWS. The guest then treated the operator as connected and waited for the connected idle limit (2 hours) instead of the normal one. `work` now also closes the session at AWS.
+**Found live.** `work` ended its tunnel process, but the SSM session stayed open at AWS. The guest treated the operator as still connected until AWS closed the session after 20 minutes, so the idle shutdown came that much later. `work` now also closes the session at AWS. Closing the terminal window still costs these 20 minutes.
 
 ### 3. Time, cost and end of a session
 
@@ -87,6 +87,10 @@ The live sessions of 2026-12-25 showed where time and attention are lost: a laun
 
 **Change.** A tunnel that worked for five minutes starts the count again. A tunnel that keeps failing still stops after three attempts, and a stopped instance is never started again.
 
+## Next
+
+- **Reason for a guest shutdown.** After the idle shutdown of 2026-12-25, AWS kept a console copy that was 23 minutes older than the shutdown, so the guest's reason was missing. The Spot check also writes two lines to the console every five seconds and fills its 64 KiB. Turn these status lines off (systemd `ShowStatus`), then check on a live guest whether the reason arrives.
+
 ## Not planned
 
 | Idea | Why not |
@@ -97,5 +101,6 @@ The live sessions of 2026-12-25 showed where time and attention are lost: a laun
 
 ## Needs the operator
 
+- Export the AWS profiles again with the b13681 image, and set `routingEvidenceRef` to a new routing check.
 - The rest of the live acceptance: an interactive session of two hours and a Spot interruption through AWS FIS, which needs one more IAM role.
 - A key for the inference server (A04): a decision on where it is stored.

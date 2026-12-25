@@ -100,6 +100,7 @@ g7.2xlarge Spot sessions with Qwen4 Cyber Q4_K_M, 131072 tokens, thinking off, C
 | One session resumed 47 times in 37 minutes | 48 of 48 steps passed: 10 features checked by hidden tests, reviews, and codes recalled from large logs |
 | Container | User 65534, read-only, no capabilities, memory limit set. Connections to the internet, the metadata service and the guest failed, while the same connections from the guest worked |
 | Guest timers turned off | AWS ended the instance 6 seconds after the scheduled time; the model disk was kept |
+| Idle shutdown with a limit of 5 minutes | The guest ended itself one minute after the last SSM session was gone; disk kept |
 | Guest kernel crashed | The alarm ended the instance 18.5 minutes after the crash: EC2 reported the failure after 3 minutes, then the alarm waited for 15 failed checks. Disk kept |
 | Synthetic benchmark | Finding review: verdict, severity and action correct in 24 of 24, but 17 of 24 passed, because 7 answers cited other evidence than expected. Mixed tasks: 18 of 21, the same three failures as in local mode |
 
