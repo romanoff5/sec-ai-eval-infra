@@ -615,8 +615,7 @@ function Get-ModelDiskReport([string]$Text, [string[]]$KnownIds) {
     }
 }
 
-# The tunnel as a child of this console: closing the window or leaving 'work' ends it, so a forgotten
-# tunnel cannot keep the instance on the longer connected idle limit. Input comes from an empty file,
+# The tunnel as a child of this console: closing the window or leaving 'work' ends it. Input comes from an empty file,
 # because a shared console input would take keystrokes from Claude Code.
 function Start-Tunnel($c) {
     $dir = Join-Path $Root 'private/tunnel'
@@ -627,6 +626,18 @@ function Start-Tunnel($c) {
     $command = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("& $($quoted[0]) -Profile $($quoted[1]) -LocalPort $LocalPort"))
     return Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand',$command) -PassThru -NoNewWindow `
         -RedirectStandardInput $none -RedirectStandardOutput (Join-Path $dir 'output.txt') -RedirectStandardError (Join-Path $dir 'errors.txt')
+}
+
+# Ending the process alone leaves the session open at AWS, and the guest then waits for the longer connected
+# idle limit (live, 2026-12-25). So the session is closed there too.
+function Close-Tunnel($Tunnel, $c) {
+    if (-not $Tunnel.HasExited) { $Tunnel.Kill($true); $null = $Tunnel.WaitForExit(5000) }
+    $PSNativeCommandUseErrorActionPreference = $false
+    $text = [string](Get-Content -LiteralPath (Join-Path $Root 'private/tunnel/output.txt') -Raw -ErrorAction SilentlyContinue)
+    foreach ($m in [regex]::Matches($text, 'Starting session with SessionId: ([A-Za-z0-9_.=,@+-]{1,96})')) {
+        $null = aws ssm terminate-session --session-id $m.Groups[1].Value --region eu-north-1 --profile $c.profile --no-cli-pager 2>$null
+        if ($LASTEXITCODE -ne 0) { Write-Warning 'The SSM session could not be closed; the instance may take longer to stop by itself when idle.' }
+    }
 }
 
 function Test-LocalHealth {
@@ -664,7 +675,7 @@ function Invoke-Work($c) {
             try { Invoke-Claude $c } catch { Write-Warning $_.Exception.Message }
         }
     } finally {
-        if ($tunnel -and -not $tunnel.HasExited) { $tunnel.Kill($true) }
+        if ($tunnel) { Close-Tunnel $tunnel $c }
     }
     $null = Invoke-Status $c
     if ($Yes) { Write-Warning 'Compute is still running and billable. Run llm.ps1 stop when you are done.'; return }

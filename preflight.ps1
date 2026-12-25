@@ -179,7 +179,7 @@ if (($checks | Where-Object name -eq 'account').status -eq 'PASS') {
             $usage = Invoke-AwsJson (@('cloudwatch','get-metric-statistics','--namespace',$m.MetricNamespace,'--metric-name',$m.MetricName,'--dimensions') + $dimensions + @('--start-time',$end.AddMinutes(-15).ToString('o'),'--end-time',$end.ToString('o'),'--period','300','--statistics','Maximum'))
             $latest = $usage.Datapoints | Sort-Object Timestamp -Descending | Select-Object -First 1
             if (-not $latest -or ([datetime]$latest.Timestamp).ToUniversalTime() -lt $end.AddMinutes(-10)) { Add-Check quota_remaining UNKNOWN 'No recent usage datapoint' }
-            elseif ([double]$quota.Value - [double]$latest.Maximum -lt $required) { Add-Check quota_remaining FAIL "Insufficient remaining $PurchaseOption quota" }
+            elseif ([double]$quota.Value - [double]$latest.Maximum -lt $required) { Add-Check quota_remaining FAIL "Insufficient remaining $PurchaseOption quota. An instance that has just ended still counts; if there was one, try again in 10 minutes" }
             else { Add-Check quota_remaining PASS 'Recent usage leaves estimated quota; concurrent requests may change it' }
         } catch { Add-Check quota_remaining UNKNOWN 'Usage metric query failed' }
     }

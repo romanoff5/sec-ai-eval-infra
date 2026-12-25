@@ -179,7 +179,8 @@ function Invoke-Start($c) {{ Write-Host 'start'; $script:state = 'SSM_READY' }}
 function Invoke-Stop($c) {{ Write-Host "stop $Yes" }}
 function Invoke-Claude($c) {{ Write-Host 'claude'; throw 'client failed' }}
 function Test-LocalHealth {{ {health} }}
-function Start-Tunnel($c) {{ Write-Host 'tunnel'; $t = [pscustomobject]@{{ HasExited = $false }}; $t | Add-Member ScriptMethod Kill {{ param($all) Write-Host "closed $all" }}; $t }}
+function Start-Tunnel($c) {{ Write-Host 'tunnel'; $t = [pscustomobject]@{{ HasExited = $false }}; $t }}
+function Close-Tunnel($Tunnel, $c) {{ Write-Host "closed $($Tunnel.HasExited)" }}
 function Wait-Model($t) {{ Write-Host 'wait'; {wait} }}
 function Read-Host($p) {{ '{answer}' }}
 function Write-Warning($m) {{ Write-Host "WARNING $m" }}
@@ -189,11 +190,30 @@ function Write-Warning($m) {{ Write-Host "WARNING $m" }}
     def test_work_runs_the_whole_session(self):
         out = self.work("STORAGE_ONLY", answer="STOP")
         # A client that fails must still close the tunnel and offer the stop.
-        self.assertEqual(out, ["start", "tunnel", "wait", "claude", "WARNING client failed", "closed True", "stop True"])
+        self.assertEqual(out, ["start", "tunnel", "wait", "claude", "WARNING client failed", "closed False", "stop True"])
         out = self.work("SSM_READY", answer="stop", health="$true")
         self.assertEqual(out[:3], ["wait", "claude", "WARNING client failed"])  # An open tunnel is used, and not closed.
         self.assertIn("still running and billable", out[-1])
         self.assertNotIn("claude", self.work("SSM_READY", wait="$false"))
+
+    def test_closing_the_tunnel_ends_the_session_at_aws(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = pathlib.Path(tmp) / "private/tunnel"
+            folder.mkdir(parents=True)
+            # A reconnect starts a second session. The last line is not a session of this tunnel.
+            (folder / "output.txt").write_text("Starting session with SessionId: user-0a1\nPort 8080 opened for sessionId user-0a1.\n"
+                                               "Starting session with SessionId: user-0b2\nsession [user-0c3]\n", encoding="utf-8")
+            out = self.run_ps(CONFIG + f"$Root = '{pathlib.Path(tmp).as_posix()}'\n" + function("llm.ps1", "Close-Tunnel") + r"""
+function Write-Warning($m) { "WARNING $m" }
+function aws { Write-Host "$($args[1]) $($args[3])"; $global:LASTEXITCODE = [int]($args[3] -eq 'user-0b2') }
+$t = [pscustomobject]@{ HasExited = $false }
+$t | Add-Member ScriptMethod Kill { param($all) Write-Host "kill $all" }
+$t | Add-Member ScriptMethod WaitForExit { param($ms) $true }
+Close-Tunnel $t $c
+""")
+        self.assertEqual(out[:3], ["kill True", "terminate-session user-0a1", "terminate-session user-0b2"])
+        self.assertEqual(len(out), 4)
+        self.assertIn("could not be closed", out[3])
 
     def test_work_checks_the_client_before_paying(self):
         for blocked in (self.work("STORAGE_ONLY", evidence=""), self.work("STORAGE_ONLY", switches="$env:ANTHROPIC_BASE_URL = 'https://example.invalid'")):

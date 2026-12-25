@@ -84,13 +84,34 @@ Thinking stays off. The duplicated calls of b12855 did not appear in these runs;
 
 The wrong order also occurs with thinking off, when a reply has text and then a tool call: the tool block starts before the text block stops. b13645 sends the same order for the same request. The API suite does not show it, because its tool prompts produce no text first. Claude Code completed its coding tasks anyway, with b13681 here and b13642 on AWS.
 
+## Live AWS sessions, llama.cpp b13681 (2026-12-25)
+
+g7.2xlarge Spot sessions with Qwen4 Cyber Q4_K_M, 131072 tokens, thinking off, Claude Code with the plugin folder (20 agents, 54 skills, two MCP servers). All prompts and files were synthetic.
+
+| Test | Result |
+|---|---|
+| Launch to ready | 10 to 11 minutes with the model on the disk |
+| Launch to ready with the faster startup | 6 minutes 8 seconds; loading the model took 25 seconds instead of 3.5 minutes |
+| A whole session with `llm.ps1 work` | Start, tunnel, full API check, three compactions, and the tunnel closed at the end |
+| API suite | 7 of 7 |
+| Routing check with the plugin folder and the firewall rule | PASS |
+| Coding task, plugin agent | Passed; the agent found the planted SQL injection |
+| Compaction | Failed at first, see the next section. With the fix all 30 compactions worked, 15 of them in the session of the next row |
+| One session resumed 47 times in 37 minutes | 48 of 48 steps passed: 10 features checked by hidden tests, reviews, and codes recalled from large logs |
+| Container | User 65534, read-only, no capabilities, memory limit set. Connections to the internet, the metadata service and the guest failed, while the same connections from the guest worked |
+| Guest timers turned off | AWS ended the instance 6 seconds after the scheduled time; the model disk was kept |
+| Guest kernel crashed | The alarm ended the instance 18.5 minutes after the crash: EC2 reported the failure after 3 minutes, then the alarm waited for 15 failed checks. Disk kept |
+| Synthetic benchmark | Finding review: verdict, severity and action correct in 24 of 24, but 17 of 24 passed, because 7 answers cited other evidence than expected. Mixed tasks: 18 of 21, the same three failures as in local mode |
+
 ## Text after a tool result (live finding, 2026-12-25)
 
 **Problem.** Claude Code often sends a tool result and then text in one message, for example when it asks for a summary because the conversation has become too long. llama-server (b13681, and the upstream version of that day) passes the text on before the result. The model then continues with the result and misses the text. With the full client on AWS, 4 of 5 automatic compactions failed with "summarization produced empty response", and one session ended with "Prompt is too long". A session that is not near its context limit is affected less visibly: added text reaches the model in the wrong place.
 
-**Fix.** The adjusted chat template (`chat_template.py`, used in both modes) puts the text back behind the result. Only this defect places a user message between a tool call and its result, so other conversations keep their order. Four recorded requests that had failed then returned a summary, and in two more sessions every compaction worked and all facts from eight 19,500-token files were kept.
+**Fix.** The adjusted chat template (`chat_template.py`, used in both modes) puts the text back behind the result. Only this defect places a user message between a tool call and its result, so other conversations keep their order. Four recorded requests that had failed then returned a summary, and in five sessions that each read eight large files, every compaction worked and all facts were kept.
 
 The instruction in the tool checks of the API suite is now explicit ("Do not call a tool. Answer with exactly the text of the tool result"). With the right order, the model took "return the tool result" as a request to call the tool, which is described as returning a marker. The comparison is as strict as before.
+
+The API suite does not detect this defect: it also passed with the original template, and so did other short requests. It appears in long conversations. After a change of the model, llama.cpp or the template, run `client_check.py`, which includes a compaction.
 
 ## Effort setting with thinking off (live finding, 2026-12-23)
 

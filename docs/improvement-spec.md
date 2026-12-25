@@ -18,10 +18,10 @@ Status, 2026-12-25: steps 1-4 and 9-11 are done. Step 8 is done for local mode; 
 | 2 | Repeat the API suite when server options change | New | Done |
 | 3 | Run the Linux tests on this PC | A18 | Done |
 | 4 | Bring the documents up to date | New | Done |
-| 5 | Terminate compute from outside the guest | A03 | Built; an IAM role, then step 7 |
-| 6 | Pin guest packages and restrict the container | A09, A10 | Built; proven in step 7 |
+| 5 | Terminate compute from outside the guest | A03 | Done; both controls ended a real instance |
+| 6 | Pin guest packages and restrict the container | A09, A10 | Done; confirmed live |
 | 7 | One live acceptance session, then release v1.0 | Release gate | Decision 3, a budget |
-| 8 | Update llama.cpp and retest thinking | A07 follow-up | Local mode done, thinking stays off; AWS in step 7 |
+| 8 | Update llama.cpp and retest thinking | A07 follow-up | Done in both modes; thinking stays off |
 | 9 | Extend the evaluation | A14, TTFT | Done |
 | 10 | Runtime profiles | A12 | Done; live check of each new profile |
 | 11 | Show disk use and delete saved conversations | A20 | Done |

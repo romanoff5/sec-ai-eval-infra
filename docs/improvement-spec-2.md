@@ -7,10 +7,10 @@ The live sessions of 2026-12-25 showed where time and attention are lost: a laun
 | Step | What | Live |
 |---|---|---|
 | 0 | Text after a tool result | Yes: compaction failed before and works now |
-| 1 | Faster AWS startup | Not yet |
-| 2 | One command for a session | Not yet |
-| 3 | Time, cost and end of a session | Not yet |
-| 4 | Who ended the instance | Not yet |
+| 1 | Faster AWS startup | Yes: 6 minutes from boot to ready, before 10 |
+| 2 | One command for a session | Yes; the test found that the SSM session stayed open, which is fixed |
+| 3 | Time, cost and end of a session | Yes |
+| 4 | Who ended the instance | Yes: the schedule and the alarm were named correctly |
 | 5 | Server log in the remote diagnostics | The new query was run on a live guest |
 | 6 | Repeatable check with the real client | Yes: coding, compaction and plugin agent passed on AWS |
 | 7 | Notice changed plugins, hooks and MCP servers | Not applicable |
@@ -42,6 +42,8 @@ The live sessions of 2026-12-25 showed where time and attention are lost: a laun
 **Change.** `llm.ps1 work` runs all of it in the assessment folder. It checks the client settings before anything paid, still asks for `START`, uses a tunnel that is already open, and closes its own tunnel at the end. Then it offers to stop compute. The single commands stay.
 
 **Done when** a session works from one terminal, a failing client still closes the tunnel, and compute never stops without a confirmation.
+
+**Found live.** `work` ended its tunnel process, but the SSM session stayed open at AWS. The guest then treated the operator as connected and waited for the connected idle limit (2 hours) instead of the normal one. `work` now also closes the session at AWS.
 
 ### 3. Time, cost and end of a session
 
