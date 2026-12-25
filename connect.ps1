@@ -4,7 +4,10 @@ param(
     [string]$Profile,
     [ValidateRange(1024,65535)][int]$LocalPort = 8080,
     # Tunnel-only reconnects after an SSM disconnect; never starts or replaces compute.
+    # A session that worked for StableMinutes starts the count again: a working day has more than three
+    # short network drops.
     [ValidateRange(0,10)][int]$MaxReconnects = 3,
+    [ValidateRange(0,60)][double]$StableMinutes = 5,
     # Periodic loopback /health requests keep tunnel traffic flowing so the account's
     # Session Manager idle-session timeout does not drop it during long tool-only work.
     # /health does not change llama.cpp token counters, so the guest idle watchdog is unaffected.
@@ -51,12 +54,14 @@ try {
         Write-Host "Opening SSM tunnel 127.0.0.1:$LocalPort -> ${id}:8080. Keep this window open; Ctrl+C to disconnect."
         $awsArgs = @('ssm','start-session','--target',$id,'--document-name','AWS-StartPortForwardingSession',
             '--parameters',"portNumber=8080,localPortNumber=$LocalPort") + $authArgs
+        $opened = [datetime]::UtcNow
         aws @awsArgs
         $code = $LASTEXITCODE
+        if (([datetime]::UtcNow - $opened).TotalMinutes -ge $StableMinutes) { $attempt = 0 }
         if ($attempt -ge $MaxReconnects) { break }
         $state = aws ec2 describe-instances --instance-ids $id @authArgs --query 'Reservations[0].Instances[0].State.Name' --output text
         if ($LASTEXITCODE -ne 0 -or $state -ne 'running') {
-            throw "SSM session ended and instance state is '$state'; not reconnecting. Run status."
+            throw "SSM session ended and instance state is '$state'; not reconnecting. Run llm.ps1 status, or llm.ps1 launch-diagnostics for the reason."
         }
         $attempt++
         Write-Warning "SSM session ended (exit $code); tunnel reconnect $attempt of $MaxReconnects in 5 seconds. Ctrl+C to stop."

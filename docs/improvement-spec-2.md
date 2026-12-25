@@ -1,21 +1,31 @@
 # Improvement specification 2: daily use
 
-Status, 2026-12-25: steps 1-8 are built and tested offline. The "Live" column says what a real session has shown. It follows the [first specification](improvement-spec.md), whose step 7 (live acceptance) is still open.
+Status, 2026-12-25: all steps are built and have offline tests. The "Live" column says what a real session has shown. It follows the [first specification](improvement-spec.md), whose step 7 (live acceptance) is still open.
 
 The live sessions of 2026-12-25 showed where time and attention are lost: a launch needed 10 to 11 paid minutes, a session needed three terminals, and the checks with the real client were done by hand.
 
 | Step | What | Live |
 |---|---|---|
+| 0 | Text after a tool result | Yes: compaction failed before and works now |
 | 1 | Faster AWS startup | Not yet |
 | 2 | One command for a session | Not yet |
 | 3 | Time, cost and end of a session | Not yet |
 | 4 | Who ended the instance | Not yet |
 | 5 | Server log in the remote diagnostics | The new query was run on a live guest |
-| 6 | Repeatable check with the real client | Not yet |
+| 6 | Repeatable check with the real client | Yes: coding, compaction and plugin agent passed on AWS |
 | 7 | Notice changed plugins, hooks and MCP servers | Not applicable |
-| 8 | Refuse binary files in `fetch` | Not applicable |
+| 8 | Web pages: binary files, size and links | Not applicable |
+| 9 | Reconnects over a whole day | Not yet |
 
 ## Steps
+
+### 0. Text after a tool result
+
+**Problem.** 4 of 5 automatic compactions failed on AWS, and one session ended with "Prompt is too long". llama-server passes text that follows a tool result on before that result, so the model missed the request for a summary.
+
+**Change.** The adjusted chat template puts the text back behind the result, in both modes. Details are in [Claude compatibility](claude-compatibility.md#text-after-a-tool-result-live-finding-2026-12-25).
+
+**Upstream.** The current llama.cpp code has the same defect. A draft report exists but has not been posted. The template can stay after a fix, because it changes only the wrong order.
 
 ### 1. Faster AWS startup
 
@@ -63,9 +73,17 @@ The live sessions of 2026-12-25 showed where time and attention are lost: a laun
 
 **Change.** The evidence records a hash of the hooks, plugins, MCP servers and other settings. A later difference gives a warning before the client starts. Saved permission rules do not count, because Claude Code adds them during normal work. It is a warning, not a block: the evidence itself never covered MCP servers.
 
-### 8. Refuse binary files in `fetch`
+### 8. Web pages: binary files, size and links
 
-**Problem.** A PDF or image was returned as up to 20,000 unreadable characters. `fetch` now says that it reads only text and HTML.
+**Problem.** `fetch` returned a PDF or image as up to 20,000 unreadable characters, cut a page over 3 MiB without saying so, and dropped every link, so an agent could not follow documentation.
+
+**Change.** It refuses binary files and oversized pages with a clear message, and lists the links of a page on request. The checks against private addresses apply to every page as before.
+
+### 9. Reconnects over a whole day
+
+**Problem.** `connect` allowed three reconnects in total. In a session of eight hours, the fourth short network drop closed the tunnel.
+
+**Change.** A tunnel that worked for five minutes starts the count again. A tunnel that keeps failing still stops after three attempts, and a stopped instance is never started again.
 
 ## Not planned
 

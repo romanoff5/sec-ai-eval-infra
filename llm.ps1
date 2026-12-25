@@ -420,11 +420,12 @@ function Get-LaunchFailureClass([string]$Text) {
 
 # The guest writes a short reason to the EC2 console before it powers off (report.sh in
 # prepare.sh.tftpl). EC2 keeps terminated instances and their console for about an hour.
-function Show-GuestReason([string[]]$AwsArgs) {
+function Show-GuestReason([string[]]$AwsArgs, [string]$TerminationRole = '') {
     $found = aws ec2 describe-instances --filters 'Name=tag:Project,Values=sec-ai-eval-infra' @AwsArgs | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { Write-Warning 'Cannot list project instances; guest reason unavailable.'; return }
     $latest = $found.Reservations.Instances | Where-Object { $_ } | Sort-Object LaunchTime -Descending | Select-Object -First 1
     if (-not $latest) { Write-Host 'Guest reason: no recent project instance found.'; return }
+    Show-EndCause $latest $TerminationRole $AwsArgs
     # Boot output is not valid text in every Windows code page; without this the AWS CLI stops
     # halfway (live, 2026-12-24).
     $previous = $env:PYTHONUTF8
@@ -439,12 +440,39 @@ function Show-GuestReason([string[]]$AwsArgs) {
     else { Write-Host '  none recorded yet; EC2 can publish console output a few minutes late.' }
 }
 
+# Who ended an instance. EC2 names a shutdown from inside and a Spot interruption; anything else is a
+# TerminateInstances call, and CloudTrail knows the caller.
+function Get-EndCause($Instance, $Events, [string]$TerminationRole) {
+    switch -Wildcard ([string]$Instance.StateReason.Code) {
+        'Client.InstanceInitiatedShutdown' { return 'the guest shut itself down (its own deadline, idle limit or a failed start; see the guest reason)' }
+        'Server.SpotInstance*' { return 'AWS took the Spot capacity back' }
+    }
+    $call = @($Events | Where-Object { -not $_.errorCode -and @($_.requestParameters.instancesSet.items.instanceId) -contains $Instance.InstanceId }) |
+        Sort-Object eventTime | Select-Object -First 1
+    if (-not $call) { return 'a TerminateInstances call, not yet visible in CloudTrail (it can take 15 minutes)' }
+    $role = [string]$call.userIdentity.sessionContext.sessionIssuer.userName
+    $at = ([datetime]$call.eventTime).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ssZ')
+    if ($TerminationRole -and $role -ceq $TerminationRole) { return "the AWS schedule at $at; the guest had missed its own deadline" }
+    if ($role -like 'AWSServiceRoleForCloudWatch*') { return "the hung-guest alarm at $at; the guest had stopped answering" }
+    $name = $role ? "role $role" : "$($call.userIdentity.type) $($call.userIdentity.userName)".Trim()
+    return "$name at $at (llm.ps1 stop, or someone else with access to the account)"
+}
+
+function Show-EndCause($Instance, [string]$TerminationRole, [string[]]$AwsArgs) {
+    if ($Instance.State.Name -notin @('shutting-down','terminated')) { return }
+    $since = ([datetime]$Instance.LaunchTime).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $found = aws cloudtrail lookup-events --lookup-attributes AttributeKey=EventName,AttributeValue=TerminateInstances --start-time $since @AwsArgs | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { Write-Warning 'CloudTrail lookup failed; cannot tell who ended the instance.'; return }
+    $events = @($found.Events | Where-Object { $_ } | ForEach-Object { $_.CloudTrailEvent | ConvertFrom-Json })
+    Write-Host "Ended by: $(Get-EndCause $Instance $events $TerminationRole)"
+}
+
 function Invoke-LaunchDiagnostics($c) {
     $awsArgs = @('--region','eu-north-1','--profile',$c.profile,'--output','json','--no-cli-pager')
     $identity = aws sts get-caller-identity @awsArgs | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or $identity.Account -ne $c.expectedAccountId) { Fail 'Cannot verify approved AWS account' }
-    Show-GuestReason $awsArgs
     $infra = Read-TfVars $c.infraVarFile
+    Show-GuestReason $awsArgs $infra['termination_role']
     $m = Get-Content -LiteralPath (Get-ModelVarFile $c) -Raw | ConvertFrom-Json
     $type = Get-Setting $infra $m 'instance_type' 'g7.4xlarge'
     $since = [datetime]::UtcNow.AddMinutes(-60).ToString('yyyy-MM-ddTHH:mm:ssZ')

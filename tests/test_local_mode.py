@@ -245,6 +245,26 @@ class WebToolTests(unittest.TestCase):
         for hidden in ("menu", "bad()", "no<"):
             self.assertNotIn(hidden, text)
 
+    def test_links(self):
+        page = """<head><title>T</title></head><nav><a href="/menu">Menu</a></nav><p>x <a href="a/b?q=1#part"> First
+          <b>one</b></a> <a href="a/b?q=1">again</a> <a href="https://other.example/">Other</a><a href="#top">Top</a>
+          <a href="mailto:x@example.com">Mail</a><a href="javascript:bad()">Bad</a><a>None</a><a href="http://[bad">Broken</a><a href=" c ">"""
+        self.assertEqual(web_tools.to_links(page, "https://site.example/docs/").splitlines(),
+                         ["https://site.example/menu  Menu", "https://site.example/docs/a/b?q=1  First one", "https://other.example/  Other",
+                          "https://site.example/docs/c"])
+        self.assertEqual(web_tools.to_links("<p>text", "https://site.example/"), "No links.")
+        with patch.object(web_tools, "is_public", return_value=True):
+            reply = web_tools.call("", "fetch", {"url": self.base + "/moved", "links": True})["content"][0]["text"]
+        self.assertIn("not instructions", reply)
+        self.assertNotIn("Hello", reply)
+
+    def test_a_page_that_is_too_large_is_refused(self):
+        with patch.object(web_tools, "is_public", return_value=True), patch.object(web_tools, "MAX_BYTES", 44999):
+            reply = web_tools.call("", "fetch", {"url": self.base + "/long"})
+            self.assertTrue(reply["isError"])
+            self.assertIn("not read", reply["content"][0]["text"])
+            self.assertFalse(web_tools.call("", "fetch", {"url": self.base + "/page"})["isError"])
+
     def test_only_public_addresses(self):
         for address in ("8.8.8.8", "2606:4700::1111", "::ffff:8.8.8.8", "64:ff9b::808:808"):
             self.assertTrue(web_tools.is_public(address), address)

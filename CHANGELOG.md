@@ -7,6 +7,9 @@
 - Added: `status` shows how long the instance has run, an estimate of the compute cost and when the session ends itself.
 - Added: `client_check.py local|aws` tests the real client: a coding task, compaction and optionally a plugin agent.
 - Added: a warning when plugins, hooks or MCP servers in `claudeConfigDir` changed after the routing check.
+- Added: `launch-diagnostics` says who ended the instance: the guest, the AWS schedule, the hung-guest alarm, a Spot interruption, or a person or tool with its role.
+- Added: `fetch` can return the links of a page, so an agent can follow documentation. A page over 3 MiB is refused instead of cut without a notice.
+- Fixed: `connect.ps1` allowed three reconnects for the whole day. The count now starts again after a tunnel has worked for five minutes.
 - Fixed: `diagnostics -Remote` showed no server log on a healthy guest.
 - Fixed: the `fetch` web tool returned PDF and image files as unreadable text; it now refuses them.
 - **Action needed before the next AWS launch:** an administrator creates one IAM role and `termination_role` is set in the infrastructure tfvars ([operations](docs/operations.md#termination-from-outside-the-guest-administrator-creates-one-role)). Preflight fails without it.

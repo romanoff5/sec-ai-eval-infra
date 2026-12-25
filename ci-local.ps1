@@ -95,7 +95,7 @@ try {
         if ($LASTEXITCODE -ne 0 -or -not $version -or $suites.Contains([string]$version)) { continue }
         $log = Join-Path $temp "python-$version"
         $suites[[string]$version] = @{ Log = $log; Process = Start-Process -FilePath $c.File -WorkingDirectory $source -NoNewWindow -PassThru `
-            -ArgumentList ($c.Prefix + @((Join-Path 'tests' 'run_parallel.py'))) `
+            -ArgumentList ($c.Prefix + @('-m','unittest','discover','-s','tests','-p','test_*.py','-v')) `
             -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err" }
         $null = $suites[[string]$version].Process.Handle  # Keeps ExitCode readable after exit.
     }
@@ -121,7 +121,7 @@ try {
             $suites["linux-$v"] = @{ Log = $log; Process = Start-Process -FilePath 'docker' -NoNewWindow -PassThru -ArgumentList @(
                 'run','--rm','--init','--name',$name,'--network','none','--user','1000:1000','--read-only','--tmpfs','/tmp:exec,mode=1777',
                 '--cap-drop','ALL','--security-opt','no-new-privileges','-e','HOME=/tmp','-v',"`"${linuxArchive}:/source.zip:ro`"",$linuxImages[$v],
-                'sh','-c','"python -m zipfile -e /source.zip /tmp/work && cd /tmp/work && exec python tests/run_parallel.py"') `
+                'sh','-c','"python -m zipfile -e /source.zip /tmp/work && cd /tmp/work && exec python -m unittest discover -s tests -p ''test_*.py'' -v"') `
                 -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err" }
             $null = $suites["linux-$v"].Process.Handle
         }

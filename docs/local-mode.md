@@ -59,7 +59,7 @@ Its third-party inference mode removes every model whose name does not refer to 
 A model cannot open connections; its tools do. `claude` starts [web_tools.py](../web_tools.py), which gives the model two tools:
 
 - `search` uses a [SearXNG](https://docs.searxng.org/) instance at `searchUrl`. It must allow the `json` format. Leave `searchUrl` empty to go without search. With `searchContainer` set to the name of its Docker container, `vscode` starts that container (and Docker Desktop) when search does not answer. `stop` leaves the container running.
-- `fetch` reads any public web page or text file as plain text. It refuses this PC, the local network and other addresses that are not public, also after a redirect, and does not use the system proxy. To read an internal address in an authorized test, let the model use a shell command, which asks first.
+- `fetch` reads any public web page or text file as plain text, or lists its links with `links: true`. PDF, images and pages over 3 MiB are refused. It refuses this PC, the local network and other addresses that are not public, also after a redirect, and does not use the system proxy. To read an internal address in an authorized test, let the model use a shell command, which asks first.
 
 Both are allowed without a prompt. Claude Code's own WebSearch runs on Anthropic's servers, so it does not work with a local model. Shell commands keep their normal permission prompts and network access.
 

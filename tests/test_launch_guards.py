@@ -321,14 +321,63 @@ function New-ReviewedPlan { throw 'PLANNED' }
         self.assertTrue(any("nothing applied" in x for x in out))
 
     def test_guest_reason_comes_from_the_newest_instance(self):
-        script = function("llm.ps1", "Show-GuestReason") + r"""
+        script = "function Show-EndCause($Instance) { Write-Host \"END $($Instance.InstanceId)\" }\n" + function("llm.ps1", "Show-GuestReason") + r"""
 function aws { $global:LASTEXITCODE = 0
   if ($args[1] -eq 'describe-instances') { '{"Reservations":[{"Instances":[{"InstanceId":"i-old","LaunchTime":"2026-01-01T00:00:00Z","State":{"Name":"terminated"}}]},{"Instances":[{"InstanceId":"i-new","LaunchTime":"2026-01-02T00:00:00Z","State":{"Name":"terminated"}}]}]}' }
   elseif ($args -contains 'i-new' -and $env:PYTHONUTF8 -eq '1') { '{"Output":"boot noise\r\nLLM-REASON Insufficient free model disk space\r\n[ 12.3] LLM-REASON second\u001b[0m\r\n"}' }
   else { throw 'WRONG_INSTANCE' } }
 Show-GuestReason @('--output','json')
 """
-        self.assertEqual(self.run_ps(script), ["Guest reason for i-new (terminated):", "  Insufficient free model disk space", "  second"])
+        self.assertEqual(self.run_ps(script), ["END i-new", "Guest reason for i-new (terminated):", "  Insufficient free model disk space", "  second"])
+
+    def connect(self, stable, sessions):
+        """connect.ps1 with AWS replaced. The instance stops being 'running' after this many sessions."""
+        out = self.run_ps(f"$sessions = {sessions}\n" + r"""
+$global:opened = 0
+function global:terraform { $global:LASTEXITCODE = 0; @{ instance_id = 'i-0a'; expected_account_id = '123456789012'; aws_profile = 'p' }[$args[-1]] }
+function global:session-manager-plugin { }
+function global:Start-Sleep { }
+function global:aws { $global:LASTEXITCODE = 0
+  if ($args[0] -eq 'sts') { '123456789012' }
+  elseif ($args[0] -eq 'ssm') { $global:opened++; $global:LASTEXITCODE = 1 }
+  elseif ($global:opened -lt $sessions) { 'running' } else { 'terminated' } }
+$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $listener.Start(); $port = $listener.LocalEndpoint.Port; $listener.Stop()
+""" + f"try {{ & '{ROOT / 'connect.ps1'}' -LocalPort $port -KeepAliveSeconds 0 -StableMinutes {stable} 3>$null 6>$null }} catch {{ $_.Exception.Message }}\n$global:opened")
+        return out[0], int(out[-1])
+
+    def test_reconnects_are_limited_only_while_the_tunnel_keeps_failing(self):
+        message, opened = self.connect(5, 9)
+        self.assertEqual(opened, 4)
+        self.assertIn("failed or disconnected", message)
+        message, opened = self.connect(0, 9)  # Every session counts as stable; only the end of the instance stops it.
+        self.assertEqual(opened, 9)
+        self.assertIn("'terminated'", message)
+
+    def test_end_cause_names_who_ended_the_instance(self):
+        script = function("llm.ps1", "Get-EndCause") + function("llm.ps1", "Show-EndCause") + r"""
+function aws { $global:LASTEXITCODE = 0
+  if ($args[$args.IndexOf('--start-time') + 1] -ne '2026-01-02T00:00:00Z') { throw 'WRONG_START' }
+  @{ Events = @($script:calls | ForEach-Object { @{ CloudTrailEvent = ($_ | ConvertTo-Json -Depth 9) } }) } | ConvertTo-Json -Depth 9 }
+function Call($Role, $Id = 'i-new', $Failed, $Type = 'AssumedRole') {
+  @{ eventTime = '2026-01-02T03:00:00Z'; errorCode = $Failed; requestParameters = @{ instancesSet = @{ items = @(@{ instanceId = $Id }) } }
+     userIdentity = @{ type = $Type; userName = 'anna'; sessionContext = @{ sessionIssuer = @{ userName = $Role } } } } }
+function End($Calls, $Code = 'Client.UserInitiatedShutdown', $State = 'terminated') {
+  $script:calls = @($Calls)
+  $i = @{ InstanceId = 'i-new'; LaunchTime = '2026-01-02T00:00:00Z'; State = @{ Name = $State }; StateReason = @{ Code = $Code } } | ConvertTo-Json | ConvertFrom-Json
+  Show-EndCause $i 'end-role' @('--output','json') }
+End (Call 'end-role')
+End (Call 'AWSServiceRoleForCloudWatchEvents')
+End (Call 'Admin')
+End (Call $null -Type 'IAMUser')
+End @((Call 'Admin' 'i-old'), (Call 'Admin' 'i-new' 'Client.UnauthorizedOperation'))
+End @() 'Client.InstanceInitiatedShutdown'
+End @() 'Server.SpotInstanceTermination'
+End (Call 'Admin') '' 'running'
+"""
+        out = self.run_ps(script)
+        self.assertEqual(len(out), 7)  # A running instance has no end.
+        for line, text in zip(out, ("AWS schedule at 2026-01-02 03:00:00Z", "hung-guest alarm at", "role Admin at", "IAMUser anna at", "not yet visible", "shut itself down", "Spot capacity")):
+            self.assertIn(text, line)
 
 
 if __name__ == "__main__":
