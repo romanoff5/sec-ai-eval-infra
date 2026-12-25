@@ -173,7 +173,8 @@ esac
 """)
         script = re.search(r"<<'REPORT'\n(.*?)\nREPORT\n", render("prepare.sh.tftpl"), re.S).group(1)
         (self.root / "state/versions").write_text("Driver 595.10; Docker version 29.1\n")
-        script = script.replace("/run/local-llm-ready", "./ready").replace("/var/lib/local-llm", "./state")
+        script = script.replace("/run/local-llm-ready", "./ready").replace("/var/lib/local-llm", "./state").replace("/models", "./models")
+        (self.root / "models").mkdir(exist_ok=True)
         (self.root / "report.sh").write_bytes(script.encode("utf-8"))
         done = subprocess.run([self.bash, "-c", 'export PATH="./fake-bin:$PATH"; exec bash ./report.sh ./console'],
                               cwd=self.root, env=self.env, capture_output=True, text=True, timeout=15)
@@ -191,6 +192,45 @@ esac
         # Later output could describe client requests; the console is readable in the AWS account.
         (self.root / "ready").touch()
         self.assertEqual(self.report(), ["LLM-REASON Driver 595.10; Docker version 29.1", "LLM-REASON Idle timeout reached (30 min)"])
+
+    def test_reason_survives_on_the_verified_model_disk_only(self):
+        (self.root / "ready").touch()
+        kept = self.root / "models/last-shutdown"
+        self.report()
+        self.assertFalse(kept.exists())  # Not mounted: this would be the root disk.
+        self.stub("mountpoint", "#!/bin/bash\nexit 0\n")
+        self.report()
+        self.assertFalse(kept.exists())  # Mounted, but prepare.sh has not verified the device.
+        (self.root / "state/model-device").write_text("259:1\n")
+        self.assertEqual(self.report()[-1], "LLM-REASON Idle timeout reached (30 min)")
+        self.assertEqual(kept.read_text().splitlines(), ["1000", "Driver 595.10; Docker version 29.1", "Idle timeout reached (30 min)"])
+
+    def next_guest(self):
+        script = render("prepare.sh.tftpl")
+        step = script[script.index("last=/models/last-shutdown"):script.index("\nnvidia-smi\n")]
+        step = step.replace("/dev/console", "./console").replace("/var/lib/local-llm", "./state").replace("/models", "./models")
+        (self.root / "step.sh").write_bytes(("set -euo pipefail\n" + step + "\necho went on\n").encode("utf-8"))
+        done = subprocess.run([self.bash, "step.sh"], cwd=self.root, env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual((done.returncode, done.stdout), (0, "went on\n"), done.stderr)
+
+    def test_next_guest_shows_the_reason_once(self):
+        (self.root / "models").mkdir()
+        kept = self.root / "models/last-shutdown"
+        kept.write_bytes(b"2026-12-25T13:28:30Z\nSpot interruption: terminate; stopping workload\n")
+        self.next_guest()
+        shown = ["LLM-PREVIOUS 2026-12-25T13:28:30Z", "LLM-PREVIOUS Spot interruption: terminate; stopping workload"]
+        self.assertEqual((self.root / "console").read_text().splitlines(), shown)
+        self.assertFalse(kept.exists())
+        self.assertTrue((self.root / "state/previous-shutdown").exists())
+        (self.root / "console").write_text("")
+        self.next_guest()
+        self.assertEqual((self.root / "console").read_text(), "")
+
+    def test_unwritable_console_does_not_end_the_launch(self):
+        (self.root / "models").mkdir()
+        (self.root / "models/last-shutdown").write_bytes(b"x\n")
+        (self.root / "console").mkdir()
+        self.next_guest()
 
     def test_automatic_upgrades_cannot_restart_the_model_server(self):
         script = render("prepare.sh.tftpl")

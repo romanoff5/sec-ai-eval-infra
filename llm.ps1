@@ -435,12 +435,28 @@ function Show-GuestReason([string[]]$AwsArgs, [string]$TerminationRole = '') {
     } finally { $env:PYTHONUTF8 = $previous }
     if ($LASTEXITCODE -ne 0) { Write-Warning 'Console output unavailable (needs ec2:GetConsoleOutput).'; return }
     $lines = @([regex]::Matches([string]$console.Output, 'LLM-REASON ([\x20-\x7e]{1,200})') | ForEach-Object { $_.Groups[1].Value })
+    # At its start a guest repeats what the one before it left on the model disk.
+    $before = @([regex]::Matches([string]$console.Output, 'LLM-PREVIOUS ([\x20-\x7e]{1,200})') | ForEach-Object { $_.Groups[1].Value })
+    if ($before.Count) {
+        Write-Host 'Reason that the guest before it left on the model disk (UTC time first):'
+        $before | Select-Object -Last 20 | ForEach-Object { Write-Host "  $_" }
+    }
     Write-Host "Guest reason for $($latest.InstanceId) ($($latest.State.Name)):"
     if ($lines.Count) { $lines | Select-Object -Last 20 | ForEach-Object { Write-Host "  $_" } }
     else {
         # AWS keeps a copy from some moment, which can be older than the shutdown (23 minutes, live 2026-12-25).
         $copied = if ($console.Timestamp) { ([datetime]$console.Timestamp).ToUniversalTime().ToString('HH:mm:ssZ') } else { 'an unknown time' }
         Write-Host "  none in the console copy that AWS made at $copied. A copy older than the shutdown cannot contain the reason; it may be updated later."
+        Write-Host '  A guest that shuts itself down also leaves the reason on the model disk. After the next start, this command and diagnostics -Remote show it.'
+    }
+}
+
+# The guest shuts itself down when the two-minute notice arrives, so EC2 reports a normal guest
+# shutdown. Only the Spot request knows about the interruption (live, 2026-12-25).
+function Get-SpotCause([string]$Code) {
+    switch -Regex ($Code) {
+        '^instance-terminated-by-experiment$' { return 'a Spot interruption sent by an AWS FIS experiment' }
+        '^(marked-for-termination|instance-terminated-(by-price|no-capacity|capacity-oversubscribed|launch-group-constraint))$' { return "AWS took the Spot capacity back ($Code)" }
     }
 }
 
@@ -464,6 +480,11 @@ function Get-EndCause($Instance, $Events, [string]$TerminationRole) {
 
 function Show-EndCause($Instance, [string]$TerminationRole, [string[]]$AwsArgs) {
     if ($Instance.State.Name -notin @('shutting-down','terminated')) { return }
+    if ($Instance.SpotInstanceRequestId) {
+        $code = aws ec2 describe-spot-instance-requests --spot-instance-request-ids $Instance.SpotInstanceRequestId --query 'SpotInstanceRequests[0].Status.Code' @AwsArgs | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0) { Write-Warning 'Spot request unavailable; a Spot interruption can look like a normal guest shutdown.' }
+        elseif ($cause = Get-SpotCause $code) { Write-Host "Ended by: $cause"; return }
+    }
     $since = ([datetime]$Instance.LaunchTime).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     $found = aws cloudtrail lookup-events --lookup-attributes AttributeKey=EventName,AttributeValue=TerminateInstances --start-time $since @AwsArgs | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { Write-Warning 'CloudTrail lookup failed; cannot tell who ended the instance.'; return }
@@ -731,7 +752,8 @@ function Invoke-Diagnostics($c) {
             'nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv',
             'df -h /models; find /models -maxdepth 1 -type f -printf "MODEL-FILE %s %f\n"; free -m',
             'cat /var/lib/local-llm/versions; docker inspect --format "user {{.Config.User}} read-only {{.HostConfig.ReadonlyRootfs}} memory {{.HostConfig.Memory}}" local-llm; iptables -S DOCKER-USER; iptables -S INPUT',
-            'cat /var/lib/local-llm/deadline; date +%s') | ForEach-Object { "{ $_ ; } 2>&1 | LC_ALL=C tr -cd '\11\12\40-\176' || true" }
+            'cat /var/lib/local-llm/deadline; date +%s',
+            'test ! -f /var/lib/local-llm/previous-shutdown || { echo "Why the guest before this one shut down (UTC time first):"; cat /var/lib/local-llm/previous-shutdown; }') | ForEach-Object { "{ $_ ; } 2>&1 | LC_ALL=C tr -cd '\11\12\40-\176' || true" }
         $paramJson = @{ commands = $cmds } | ConvertTo-Json -Compress
         $paramFile = Join-Path ([IO.Path]::GetTempPath()) ("llm-diag-" + [guid]::NewGuid().ToString('N') + '.json')
         Set-Content -LiteralPath $paramFile -Value $paramJson -Encoding utf8

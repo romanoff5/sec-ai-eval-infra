@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased — v1.1 groundwork
+- Fixed: `launch-diagnostics` names a Spot interruption. It called one a normal guest shutdown, because the guest shuts itself down when the notice arrives. Needs the read-only permission `ec2:DescribeSpotInstanceRequests`. Not verified live yet.
+- Fixed: the reason for a guest shutdown is also kept on the model disk, and the next guest shows it. Changes user data. Not verified live yet.
 - Changed: the guest no longer writes systemd status lines to the console, so that the reason for a shutdown is not pushed out. In a live test the reason was still missing, because AWS had no new console copy.
 - Added: files and steps for a Spot interruption test with AWS FIS. Passed live on 2026-12-25: clean stop, no relaunch, disk reused.
 - **Fixed: long sessions could fail.** llama-server puts text that follows a tool result before that result, so the model often answered Claude Code's request for a summary with a tool call. 4 of 5 automatic compactions failed on AWS (live, 2026-12-25). The adjusted chat template restores the order in both modes. The next start runs the full API check once.

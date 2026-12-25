@@ -35,11 +35,12 @@ systemctl --no-block start local-llm-terminate.service
 SPOT
 chmod 0755 /opt/local-llm/spot-check.sh
 # Runs before every poweroff. The journal is deleted with the root disk, so the reason goes to the
-# EC2 console (llm.ps1 launch-diagnostics). Unit output is included only before the server is
-# ready: later it could describe client requests.
+# model disk, where the next guest finds it, and to the EC2 console (llm.ps1 launch-diagnostics).
+# AWS often has only a console copy from before the shutdown (live, 2026-12-25). Unit output is
+# included only before the server is ready: later it could describe client requests.
 cat > /opt/local-llm/report.sh <<'REPORT'
 #!/bin/bash
-{
+report=$({
   cat /var/lib/local-llm/versions
   journalctl -b -q --no-pager -o cat -n 3 -t local-llm
   if [[ ! -e /run/local-llm-ready ]]; then
@@ -47,7 +48,12 @@ cat > /opt/local-llm/report.sh <<'REPORT'
     journalctl -b -q --no-pager -o cat -n 8 -u local-llm
   fi
 } 2>/dev/null | LC_ALL=C tr -cd '\11\12\40-\176' |
-  sed -E 's#https?://[^[:space:]]+#<url>#g; s/^(.{160}).*/\1/; s/^/LLM-REASON /' > "$${1:-/dev/console}"
+  sed -E 's#https?://[^[:space:]]+#<url>#g; s/^(.{160}).*/\1/')
+# Only on the disk that prepare.sh has verified. The disk goes first: the console may hang.
+if [[ -s /var/lib/local-llm/model-device ]] && mountpoint -q /models; then
+  { date -u +%FT%TZ; echo "$report"; } > /models/last-shutdown && sync /models/last-shutdown
+fi
+sed 's/^/LLM-REASON /' <<< "$report" > "$${1:-/dev/console}"
 exit 0
 REPORT
 chmod 0755 /opt/local-llm/report.sh
@@ -128,6 +134,13 @@ else
 fi
 [[ $(findmnt -rn -M /models -o MAJ:MIN) == "$dev_mm" ]] || exit 1
 printf '%s\n' "$dev_mm" > /var/lib/local-llm/model-device
+# Why the guest before this one shut down (report.sh). Moved off the disk, so that it is never shown
+# for a later guest. It is only information: a problem here must not end the launch.
+last=/models/last-shutdown
+if [[ -f "$last" && ! -L "$last" ]]; then
+  { head -c 4096 "$last" | sed 's/^/LLM-PREVIOUS /' > /dev/console; } || true
+  mv -f "$last" /var/lib/local-llm/previous-shutdown || true
+fi
 nvidia-smi
 echo "Driver $(nvidia-smi --query-gpu=driver_version --format=csv,noheader); $(docker --version); $(nvidia-ctk --version | sed -n 1p)" | tee /var/lib/local-llm/versions
 # Fail before model download if observed capacity is below the reviewed estimate.

@@ -89,8 +89,8 @@ The live sessions of 2026-12-25 showed where time and attention are lost: a laun
 
 ## Next
 
-- **Reason for a guest shutdown.** After the idle shutdown of 2026-12-25, AWS kept a console copy that was 23 minutes older than the shutdown, so the guest's reason was missing. The Spot check also writes two lines to the console every five seconds and fills its 64 KiB. These status lines are now turned off, but that did not solve it: after the Spot interruption of the same day the only copy was two hours older than the shutdown, and 14 minutes later there was still no newer one. The console is not a reliable way out for the reason; it needs another place, for example the model disk, read at the next start.
-- **Wrong hint after a Spot interruption.** The guest shuts itself down when the notice arrives, so `launch-diagnostics` reports a guest shutdown and suggests the deadline, the idle limit or a failed start. The Spot request says more (`instance-terminated-by-experiment` in the test), and the script does not read it yet.
+- **Reason for a guest shutdown.** AWS often has no console copy from after a shutdown: it was 23 minutes too old after the idle shutdown and two hours too old after the Spot interruption of 2026-12-25, although the status lines that filled the console were turned off. The guest now also leaves its reason on the model disk, and the next guest shows it. Tested offline; it must still be checked on two live starts.
+- **Cause of a Spot interruption.** The guest shuts itself down when the notice arrives, so `launch-diagnostics` suggested the deadline, the idle limit or a failed start. It now reads the Spot request first. Tested offline with the status seen in the live test (`instance-terminated-by-experiment`); the codes of a real interruption come from the AWS documentation.
 
 ## Not planned
 

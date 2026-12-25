@@ -350,7 +350,12 @@ Show-GuestReason @('--output','json')
 """
         self.assertEqual(self.run_ps(script), ["END i-new", "Guest reason for i-new (terminated):", "  Insufficient free model disk space", "  second"])
         empty = script.replace("LLM-REASON Insufficient", "Insufficient").replace("LLM-REASON second", "second").replace('{"Output"', '{"Timestamp":"2026-01-02T03:55:04+00:00","Output"')
-        self.assertIn("made at 03:55:04Z", self.run_ps(empty)[-1])
+        out = self.run_ps(empty)
+        self.assertIn("made at 03:55:04Z", out[-2])
+        self.assertIn("After the next start", out[-1])
+        before = script.replace("boot noise", "LLM-PREVIOUS Spot interruption: terminate; stopping workload")
+        self.assertEqual(self.run_ps(before)[1:4], ["Reason that the guest before it left on the model disk (UTC time first):",
+                                                    "  Spot interruption: terminate; stopping workload", "Guest reason for i-new (terminated):"])
 
     def connect(self, stable, sessions):
         """connect.ps1 with AWS replaced. The instance stops being 'running' after this many sessions."""
@@ -399,6 +404,22 @@ End (Call 'Admin') '' 'running'
         out = self.run_ps(script)
         self.assertEqual(len(out), 7)  # A running instance has no end.
         for line, text in zip(out, ("AWS schedule at 2026-01-02 03:00:00Z", "hung-guest alarm at", "role Admin at", "IAMUser anna at", "not yet visible", "shut itself down", "Spot capacity")):
+            self.assertIn(text, line)
+
+    def test_spot_interruption_is_named_although_the_guest_shut_itself_down(self):
+        script = "".join(function("llm.ps1", n) + "\n" for n in ("Get-SpotCause", "Get-EndCause", "Show-EndCause")) + r"""
+function aws { $global:LASTEXITCODE = 0
+  if ($args[1] -ne 'describe-spot-instance-requests') { return '{"Events":[]}' }
+  if ($args -notcontains 'sir-1') { throw 'WRONG_REQUEST' }
+  if (-not $script:code) { $global:LASTEXITCODE = 254; return }
+  ConvertTo-Json $script:code }
+foreach ($c in 'instance-terminated-by-experiment', 'instance-terminated-no-capacity', 'marked-for-termination', 'instance-terminated-by-user', '') {
+  $script:code = $c
+  Show-EndCause ('{"InstanceId":"i-1","SpotInstanceRequestId":"sir-1","LaunchTime":"2026-01-02T00:00:00Z","State":{"Name":"terminated"},"StateReason":{"Code":"Client.InstanceInitiatedShutdown"}}' | ConvertFrom-Json) '' @('--output','json') 3>$null }
+"""
+        out = self.run_ps(script)
+        self.assertEqual(len(out), 5)
+        for line, text in zip(out, ("AWS FIS experiment", "(instance-terminated-no-capacity)", "(marked-for-termination)", "shut itself down", "shut itself down")):
             self.assertIn(text, line)
 
 
